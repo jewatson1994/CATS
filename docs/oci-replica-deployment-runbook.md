@@ -83,7 +83,7 @@ Deliver the published, verified full Linux amd64 CATS image into the disconnecte
 From the repository root:
 
 ```powershell
-Copy-Item templates/replica.external-ingress.env.example .env.replica
+Copy-Item templates/replica.env.example .env.replica
 # Replace YOUR_CATS_IMAGE with the full release image already loaded on this host.
 docker run --rm --pull never --entrypoint python YOUR_CATS_IMAGE -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```

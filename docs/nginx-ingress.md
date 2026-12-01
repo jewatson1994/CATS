@@ -88,7 +88,7 @@ Enter the machine account's secret at the password prompt. Replace the repositor
 
 The local HTTP stack now lives at `templates/compose.local.yaml`. Add `templates/compose.local-nginx.yaml` for HTTPS routing when retaining this stack instead of using the integrated main template. This override needs Docker Compose **2.24.4 or newer** because its `!reset` entries remove previously published backend ports.
 
-Keep `deploy/nginx/nginx.conf.template` and `deploy/nginx/start-nginx.sh` in the checkout. Merge the certificate, DNS and hostname settings from `deploy/nginx/.env.example` into your existing `.env` without replacing credentials. From the repository root, use:
+Keep `deploy/nginx/nginx.conf.template` and `deploy/nginx/start-nginx.sh` in the checkout. Add the [four hostname and certificate settings](#prepare-certificates-dns-and-settings) to your existing `.env` and keep its credentials. From the repository root, use:
 
 ```sh
 docker compose --project-directory . --env-file .env -f templates/compose.local.yaml -f templates/compose.local-nginx.yaml config --quiet

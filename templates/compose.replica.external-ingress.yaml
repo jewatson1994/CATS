@@ -1,5 +1,5 @@
 # Standalone replica with a portal, signed-release polling worker, read-only OCI proxy and database.
-# Setup: docs/oci-replica-deployment-runbook.md; settings: templates/replica.external-ingress.env.example.
+# Setup: docs/oci-replica-deployment-runbook.md; settings: templates/replica.env.example.
 # Run from the repository root with --project-directory . --env-file .env.replica.
 # docker compose --project-directory . --env-file .env.replica -f templates/compose.replica.external-ingress.yaml up -d --wait
 # Uses the same prebuilt CATS image as main. For HTTPS ingress, use templates/compose.replica.yaml.

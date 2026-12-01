@@ -9,7 +9,7 @@ Choose the appropriate deployment below. The example commands run from the repos
 | Full CATS: assessment, remediation, approval and OCI access | [compose.main.yaml](compose.main.yaml) | [main.env.example](main.env.example) |
 | Replica: retained evidence and local OCI access | [compose.replica.yaml](compose.replica.yaml) | [replica.env.example](replica.env.example) |
 | Local HTTP stack or separately managed main ingress | [compose.local.yaml](compose.local.yaml) | [local.env.example](local.env.example) |
-| Replica with separately managed HTTPS ingress | [compose.replica.external-ingress.yaml](compose.replica.external-ingress.yaml) | [replica.external-ingress.env.example](replica.external-ingress.env.example) |
+| Replica with separately managed HTTPS ingress | [compose.replica.external-ingress.yaml](compose.replica.external-ingress.yaml) | [replica.env.example](replica.env.example) |
 | Separate validator sandbox | [compose.validator.yaml](compose.validator.yaml) | [validator.env.example](validator.env.example) |
 
 Main and replica use the same published full CATS image, selected with `CATS_IMAGE`, on Linux amd64. The replica is its own stack, with `CATS_MODE=replica` fixed in its Compose file. Do not combine its Compose file with the main or validator templates. Existing replica environment files may use `CATS_REPLICA_IMAGE` as a fallback when `CATS_IMAGE` is unset or blank; when both are set, `CATS_IMAGE` takes precedence.
@@ -23,7 +23,7 @@ The former root Compose definitions and deployment environment examples now live
 | `compose.yaml` | `templates/compose.local.yaml` |
 | `.env.example` | `templates/local.env.example` |
 | `compose.replica.yaml` | `templates/compose.replica.external-ingress.yaml` |
-| `.env.replica.example` | `templates/replica.external-ingress.env.example` |
+| `.env.replica.example` | `templates/replica.env.example` |
 | `compose.nginx.yml` | `templates/compose.local-nginx.yaml` |
 | `compose.validator.yml` | `templates/compose.validator.yaml` |
 | `compose.oci-proxy.yml` | Removed: this was an empty compatibility overlay; OCI is included in main/local. |
@@ -37,7 +37,9 @@ docker compose --project-directory . --env-file .env -f templates/compose.local.
 docker compose --project-directory . --env-file .env -f templates/compose.local.yaml up -d --wait
 ```
 
-The portal defaults to HTTP port 8080 and the OCI proxy to loopback port 5000. The optional [local Nginx override](../docs/nginx-ingress.md#legacy-root-stack-override) adds HTTPS. For a replica with separately managed HTTPS ingress, copy `templates/replica.external-ingress.env.example` to `.env.replica`, configure it, and use:
+The portal defaults to HTTP port 8080 and the OCI proxy to loopback port 5000. The optional [local Nginx override](../docs/nginx-ingress.md#legacy-root-stack-override) adds HTTPS.
+
+Both replica modes use `templates/replica.env.example`. For separately managed HTTPS ingress, copy it to `.env.replica`, set the CATS image, passwords, encryption key and registry hostname, then run the following commands from the repository root.
 
 ```sh
 docker compose --project-directory . --env-file .env.replica -f templates/compose.replica.external-ingress.yaml config --quiet
