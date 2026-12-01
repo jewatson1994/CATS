@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import logging
+from itertools import chain
 from datetime import datetime, timezone
 from .scan_intelligence import pin_databases, intelligence_status
 from . import scan_runtime
@@ -47,6 +48,20 @@ def workspace_bytes(directory):
         if stat.S_ISREG(metadata.st_mode):
             total += metadata.st_size
     return total
+
+
+def _assign_job_owner(directory, uid, private_layers):
+    if uid is None:
+        return
+    for path in chain((directory,), directory.rglob("*")):
+        if path.is_symlink():
+            continue
+        mode = 0o770 if path.is_dir() else 0o660
+        if path == private_layers or path.parent == private_layers:
+            mode &= 0o700
+        os.chown(path, 0, 0)
+        path.chmod(mode)
+        os.chown(path, uid, 0)
 
 
 class Worker:
@@ -204,7 +219,7 @@ class Worker:
                     target.write_text(content, encoding="utf-8")
                     target.chmod(0o600)
                 environment["CATS_HELM_OPERATOR_VALUES_DIR"] = str(layers)
-            discovery_assessments = (payload.get("definition_context") or {}).get("helm_assessments")
+            discovery_assessments = job.get("helm_assessments")
             if discovery_assessments:
                 target = directory / "discovery-assessments.json"
                 target.write_text(json.dumps(discovery_assessments), encoding="utf-8")
@@ -248,13 +263,7 @@ class Worker:
                     environment.pop(key)
             runtime = scan_runtime.identity(uid, environment)
             runtime.__enter__()
-            if uid is not None:
-                for path in [directory, *directory.rglob("*")]:
-                    if not path.is_symlink():
-                        os.chown(path, 0, 0)
-                        private_layer = path == layers or path.parent == layers
-                        path.chmod((0o700 if private_layer else 0o770) if path.is_dir() else (0o600 if private_layer else 0o660))
-                        os.chown(path, uid, 0)
+            _assign_job_owner(directory, uid, layers)
 
             trust = inputs / ".cats-trust" / "ca-bundle.pem"
             certificates = [{"pem": trust.read_text(encoding="utf-8")}] if trust.exists() else []
@@ -305,12 +314,7 @@ class Worker:
             if trust.exists():
                 for key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
                     environment[key] = str(trust)
-            if uid is not None:
-                for path in directory.rglob("*"):
-                    if not path.is_symlink():
-                        os.chown(path, 0, 0)
-                        path.chmod(0o770 if path.is_dir() else 0o660)
-                        os.chown(path, uid, 0)
+            _assign_job_owner(directory, uid, layers)
             runner = os.getenv("CATS_SCANNER_RUNNER", "cats-scan")
             for tool in ("syft", "grype", "trivy", "dockle", "helm"):
                 authorized()
