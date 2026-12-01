@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 from datetime import datetime
 from .frontend_compose import compose_data
+from .helm_coverage import public_assessments
 
 
 def project_secondary(data, name, context, can=None, formatters=None):
@@ -23,6 +24,7 @@ def project_secondary(data, name, context, can=None, formatters=None):
         result["warnings"] = rows(_field(value, "warnings", []), ("message", "chart", "source", "original_error"))
         for projected, warning in zip(result["warnings"], _field(value, "warnings", []) or []):
             projected["unrecognized_images"] = strings(_field(warning, "unrecognized_images", []))
+        result["helm_assessments"] = public_assessments(value)
         result["compose"] = compose_data(_field(value, "compose"))
         return result
     def chart_graph(value):

@@ -166,6 +166,26 @@ def test_lost_administrator_and_archived_service_are_fenced():
             intake._binding(db, revision.id)
 
 
+def test_topic_scan_requires_and_carries_chart_evidence():
+    identity = SimpleNamespace(id='source', commit_sha=SHA)
+    data = dict(completeness='complete', roots=[dict(id='r', completeness='complete', technology='helm',
+                                                      chart_name='app', state='rendered')],
+                images=[dict(root_id='r', reference='app:1', completeness='complete')])
+    inventory = SimpleNamespace(inventory=data, id='inventory', content_hash='a', source_hash='b')
+    with pytest.raises(intake.IntakeError, match='exact assessment'):
+        intake._scan_selection(inventory)
+    data['helm_assessments'] = [dict(root_id='r', component_id='r', status='exact', coverage='complete',
+                                     complete=True, images=[dict(reference='app:1'), dict(reference='sidecar:1')])]
+    assert intake._scan_selection(inventory) == (['r'], ['app:1'])
+    binding = intake._scan_binding(identity, identity, identity, inventory, identity, 1)
+    result = dict(complete=True, sbom_images=['app:1'])
+    intake.bind_result(result, dict(image_list='app:1', topic_intake=binding, returncode=0), {'status':'complete'})
+    assert not result['complete'] and result['scan_scope'] == 'evidence'
+    assert result['service_overview']['helm_assessments'][0]['unscanned_images'] == ['sidecar:1']
+    assert 'unscanned_images' not in data['helm_assessments'][0]
+    assert 'helm_assessments' not in result['service_overview']['topic_intake']
+
+
 def test_version_label_changes_never_replace_commit_identity_or_missing_coverage():
     inventory = SimpleNamespace(inventory={"roots": [{"id": "r", "technology": "helm", "chart_version": "1.4.3",
         "completeness": "complete"}], "nodes": [{"kind": "HelmRelease", "provenance": [{"reference": "oci://repo/apps/app",

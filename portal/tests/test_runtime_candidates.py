@@ -188,13 +188,14 @@ def test_confirmed_discovery_chart_source_and_dependency_evidence(runtime, tmp_p
     uploads = tmp_path / 'discovery'
     monkeypatch.setenv('CATS_DISCOVERY_UPLOAD_ROOT', str(uploads))
     files = {'api/Chart.yaml': 'apiVersion: v2\nname: api\nversion: 1.3.0\ndependencies:\n- name: library\n  version: 2.0.0\n'}
+    files['api/templates/pod.yaml'] = ('apiVersion: v1\nkind: Pod\nmetadata: {name: api}\n'
+                                       'spec: {containers: [{name: api, image: "' + PIN + '"}]}\n')
     library = _tar({'library/Chart.yaml': 'apiVersion: v2\nname: library\nversion: 2.0.0\ntype: library\n'})
     content = _tar({**files, 'api/charts/library-2.0.0.tgz': library})
     original = tmp_path / 'api.tgz'
     original.write_bytes(content)
     digest = hashlib.sha256(content).hexdigest()
-    inventory = run_discovery(original, runner=lambda *args: 'apiVersion: v1\nkind: Pod\nmetadata: {name: api}\n'
-                              'spec: {containers: [{name: api, image: "' + PIN + '"}]}')
+    inventory = run_discovery(original, runner=lambda *args: files['api/templates/pod.yaml'])
     assert inventory['completeness'] == 'complete', inventory['diagnostics']
     inventory['archive_hash'] = digest
     folder = uploads / ('d' * 32)
@@ -237,7 +238,10 @@ def test_confirmed_discovery_chart_source_and_dependency_evidence(runtime, tmp_p
     confirmation.root_ids = eligible
     db.flush()
     complete(db, db.get(ScanJob, candidate.jobs[PIN]), service)
-    execution = complete(db, chart, service, artifact_type='helm', helm_source_files=files, findings=[])
+    execution = complete(db, chart, service, artifact_type='helm', helm_source_files=files, findings=[],
+                         service_overview={'images': [{'image': PIN}], 'rendered_resources': [
+                             {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': 'api'},
+                              'spec': {'containers': [{'name': 'api', 'image': PIN}]}}]})
     source_job.result = {**source_job.result, 'source_expired': True}
     target.unlink()
     chart_matches = []

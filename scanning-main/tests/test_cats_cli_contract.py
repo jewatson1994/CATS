@@ -101,6 +101,21 @@ def test_submit_sends_the_same_project_contract_for_refs_and_streamed_files(tmp_
             submit(args)
     assert len(requests) == 2
 
+    values = [tmp_path / "private values.yaml", tmp_path / "second.yaml"]
+    for path in values:
+        path.write_text("apiToken: assessment-cli-canary")
+    args = ["--values-file", str(values[0]), "--values-file", str(values[1]), "--key", "example:42"]
+    for source in (["--file", str(chart)], ["--reference", "oci://registry.example/team/chart:2"]):
+        assert submit([*source, *args]) == 0
+        parts = [arg for arg in requests[-1] if arg.startswith("values_files=")]
+        assert len(parts) == 2 and all(path.name in part for path, part in zip(values, parts))
+        assert all(part.endswith(";filename=values.yaml") for part in parts)
+        assert "assessment-cli-canary" not in " ".join(requests[-1])
+    assert "reference=oci://registry.example/team/chart:2" in requests[-1]
+    with pytest.raises(SystemExit):
+        submit(["--reference", "registry.example/team/image:2", *args])
+    assert len(requests) == 4
+
 
 def test_push_scopes_assessment_delivery_and_preserves_legacy_destinations(tmp_path, monkeypatch):
     assert 'exec python3 "$SCRIPT_DIR/push_result.py" "$kind" "$input"' in CLI.read_text()

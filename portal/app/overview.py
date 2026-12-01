@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from typing import Any, Callable, Iterable
 
+from .helm_coverage import assessments, coverage_gaps
 from .ppsm import enrich_ports
 
 
@@ -451,6 +452,7 @@ def normalize_overview(
     missing = [missing_evidence_entry(enrich_skipped_image(v), "Image") for v in skipped_images if _valid_image_reference(v)]
     missing += [missing_evidence_entry(v, "Chart") for v in skipped_charts]
     missing += [missing_evidence_entry(v, _text(v.get("type"), "Other") if isinstance(v, dict) else "Other") for v in _list(raw.get("missing_evidence") or raw.get("evidence")) if _valid_missing_item(v)]
+    missing.extend(coverage_gaps(raw))
     if incomplete and not missing:
         missing.append({"type": "Other", "item": "Assessment", "reason": "Latest assessment did not provide complete evidence"})
 
@@ -486,6 +488,7 @@ def normalize_overview(
         **({"compose": raw["compose"]} if isinstance(raw.get("compose"), dict) else {}),
         "source": _text(raw.get("source"), "Submitted scan evidence"),
         "description": _text(raw.get("description")),
+        "helm_assessments": assessments(raw),
         "missing_evidence": _unique(missing, ("type", "item", "reason", "source_file")),
         "ports": _unique(enrich_ports([normalize_port(value) for value in _list(raw.get("ports"))], raw),
                          ("port", "protocol", "service", "declared_by", "namespace", "source_file", "boundary", "fqdn")),

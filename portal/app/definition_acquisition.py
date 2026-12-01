@@ -82,17 +82,22 @@ def _collect_helm_source_files(charts_dir: Path) -> dict[str, str]:
     limit = int(os.getenv("CATS_ARTIFACT_SOURCE_MAX_BYTES", str(100 * 1024 * 1024)))
     total = 0
     files: dict[str, str] = {}
-    allowed_names = {"Chart.yaml", "Chart.lock", "values.yaml", "values.yml"}
-    allowed_suffixes = {".yaml", ".yml", ".tpl", ".txt"}
+    chart_roots = {marker.parent for marker in charts_dir.rglob("Chart.yaml")
+                   if marker.is_file() and not marker.is_symlink()}
+    chart_documents = {"chart.lock", ".helmignore", "values.schema.json",
+                       "readme", "readme.md", "license", "license.md", "licence", "licence.md"}
     for path in sorted(charts_dir.rglob("*")):
-        if not path.is_file() or (path.name not in allowed_names and path.suffix.lower() not in allowed_suffixes):
+        if path.is_symlink() or not path.is_file() or chart_roots.isdisjoint(path.parents):
+            continue
+        if (path.suffix.lower() not in {".yaml", ".yml", ".tpl", ".txt"}
+                and not (path.parent in chart_roots and path.name.lower() in chart_documents)):
             continue
         if path.stat().st_size + total > limit:
             raise HTTPException(413, detail="Retained Helm text sources exceed CATS_ARTIFACT_SOURCE_MAX_BYTES; scan archive size and retained-source size are separate limits")
         raw = path.read_bytes()
         total += len(raw)
         try:
-            files[path.relative_to(charts_dir).as_posix()] = raw.decode("utf-8-sig")
+            files[path.relative_to(charts_dir).as_posix()] = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
     return files

@@ -199,7 +199,33 @@ def _dependency_enabled(dependency, values):
             return any(flags)
     return None
 
-def run_discovery(source_path, options=None, runner=None, progress=None, artifact_resolver=None, supplemental_inputs=None, check_cancelled=None, *, gitlab_archive=False):
+def inventory_helm_assessments(inventory):
+    """Carry a receipt for each intended independent chart, including failures before Helm ran."""
+    rows = [dict(row) for row in inventory.get('helm_assessments', []) if isinstance(row, dict)]
+    receipts = {row.get('component_id') or row.get('root_id'): row for row in rows}
+    configurable = {item.get('id') for item in inventory.get('configurable_components', []) if item.get('technology') == 'helm'}
+    targets = [(root['id'], root['id'], root.get('chart_name'), root.get('state')) for root in inventory.get('roots', [])
+               if root.get('technology') == 'helm' and root.get('state') != 'library'
+               and root.get('chart_type') != 'library' and (root.get('state') or root.get('chart_name') or root['id'] in configurable)]
+    for node in inventory.get('nodes', []):
+        if node.get('kind') not in ('ChartReference', 'HelmRelease'):
+            continue
+        provenance = next(iter(node.get('provenance', [])), {})
+        if provenance.get('enabled') is False or node.get('state') in ('suspended', 'disabled'):
+            continue
+        targets.append((node['id'], node['root_id'], node.get('name'), node.get('state')))
+    for component_id, root_id, label, state in targets:
+        row = receipts.get(component_id)
+        if row is None:
+            rows.append(dict(chart=label or 'Helm chart', chart_instance_id=component_id, root_id=root_id,
+                             component_id=component_id, status='static', complete=False, coverage='unsuccessful',
+                             warnings=['assessment_unavailable'], images=[], dependencies=[], synthetic_paths=[]))
+        elif state == 'unresolved' and row.get('complete') is True:
+            row.update(complete=False, coverage='partial', warnings=[*row.get('warnings', []), 'chart_source_incomplete'])
+    return rows
+
+
+def run_discovery(source_path, options=None, runner=None, progress=None, artifact_resolver=None, supplemental_inputs=None, check_cancelled=None, *, gitlab_archive=False, private_helm_values=()):
     options = options or {}
     if not isinstance(options, dict):
         raise DiscoveryError('Options must be a mapping.')
@@ -222,7 +248,7 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
     if progress:
         progress({'stage': 'reading'})
     result = dict(schema_version=SCHEMA_VERSION, source_hash='', roots=[], nodes=[], edges=[], images=[],
-                  diagnostics=[], completeness='complete', metrics={}, tool_versions={}, configurable_components=[])
+                  diagnostics=[], completeness='complete', metrics={}, tool_versions={}, configurable_components=[], helm_assessments=[])
     secret_values = set()
     roots_by_id, nodes_by_id, image_ids = {}, {}, set()
     pending_refs, definitions, workloads, services, edge_ids = [], {}, [], [], set()
@@ -368,6 +394,37 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                 raise DiscoveryError('Edge limit exceeded.')
             edge_ids.add(identity)
             result['edges'].append(dict(source=source, target=target, kind=kind))
+    def private_render_inventory(documents, assessment, rid, owner, path):
+        # Helm can transform any private field into a resource name, a Flux source
+        # coordinate, or metadata. Publish only image identities verified by the
+        # assessment. Even an unkeyed digest of the manifest can expose a short value.
+        from .deployment_bundle import workload_images
+        safe_refs = {obs['reference'] for obs in assessment['images']
+                     if obs['source'] in ('exact_render', 'assessment_render')}
+        actual_refs = set(workload_images(documents))
+        verified = actual_refs & safe_refs
+        def needs_controller(doc):
+            if doc.get('kind') == 'List':
+                return any(needs_controller(item) for item in doc.get('items', []))
+            group = str(doc.get('apiVersion', '')).partition('/')[0]
+            return (group not in {'v1', 'apps', 'batch', 'rbac.authorization.k8s.io', 'networking.k8s.io',
+                                  'policy', 'autoscaling', 'storage.k8s.io', 'admissionregistration.k8s.io',
+                                  'apiextensions.k8s.io'} and doc.get('kind') not in _NONWORKLOAD_CUSTOM_RESOURCES.get(group, ()))
+        if actual_refs - safe_refs or any(needs_controller(doc) for doc in documents):
+            assessment.update(complete=False, coverage='partial')
+            assessment['warnings'].append('private_render_followup_unverified')
+            issue('private_render_followup_unverified', rid, path, component_id=owner or rid)
+            result['diagnostics'][-1]['message'] = 'Additional controller or post-rendered images could not be independently verified from this private configuration.'
+        assessment['images'] = [obs for obs in assessment['images'] if obs['source'] not in ('exact_render', 'assessment_render')
+                                or obs['reference'] in verified]
+        for ref in sorted(verified):
+            start = len(result['images'])
+            image(ref, rid, owner or rid, path)
+            for item in result['images'][start:]:
+                item['provenance'][0].update(tool='helm', assessment_status=assessment['status'])
+                if not assessment['complete']:
+                    item['completeness'] = 'partial'
+
     def reference(source, kind, name, namespace, rid, path, relation='references'):
         if not isinstance(name, str) or not name:
             return
@@ -485,7 +542,8 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     with tempfile.TemporaryDirectory(prefix='cats-discovery-mirror-') as mirror:
                         staged_artifact = artifact.stage(Path(mirror), check=check_cancelled)
                         nested_options = {k: v for k, v in options.items() if k not in ('reference', 'reference_kind', 'reference_version')}
-                        resolved = run_discovery(staged_artifact['root'], nested_options, runner, progress, artifact_resolver, supplemental_inputs, check_cancelled)
+                        resolved = run_discovery(staged_artifact['root'], nested_options, runner, progress, artifact_resolver, supplemental_inputs, check_cancelled,
+                                                 private_helm_values=private_helm_values)
                         resolved['artifact_provenance'] = [staged_artifact['provenance'], *resolved.get('artifact_provenance', [])]
                         if not supplemental_inputs:
                             package = Path(staged_artifact['root'])
@@ -503,6 +561,8 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                         result['diagnostics'][-1]['message'] = clean(str(exc))
             issue('remote_chart_requires_local_artifact', rid, 'reference')
             result['completeness'] = 'blocked'
+            roots_by_id[rid]['state'] = 'unresolved'
+            result['helm_assessments'] = inventory_helm_assessments(result)
         else:
             nid = node(rid, 'Image', reference if _image(reference) else '[unresolved]', 'reference')
             image(reference, rid, nid, 'reference')
@@ -566,6 +626,30 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
             if len(entries) != 1 or not entries[0].is_dir():
                 raise DiscoveryError('The GitLab archive did not contain a repository directory.')
             base = entries[0]
+        # Stage operator material beside the source so chart .Files and repository
+        # discovery never see it. Paths are only passed to the isolated Helm action.
+        private_layers = []
+        private_services = False
+        private_catalog = False
+        for index, content in enumerate(private_helm_values):
+            layer = staging / f"private-values-{index}.yaml"
+            layer.write_text(content, encoding="utf-8")
+            layer.chmod(0o600)
+            private_layers.append(layer)
+            def collect_private(value, sensitive=False):
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        collect_private(child, sensitive or bool(compose._SECRET_NAME.search(str(key))))
+                elif isinstance(value, list):
+                    for child in value:
+                        collect_private(child, sensitive)
+                elif sensitive and isinstance(value, str) and value:
+                    secret_values.add(value)
+            for document in _documents(content):
+                collect_private(document)
+                if isinstance(document, dict) and 'services' in document:
+                    private_services = True
+                    private_catalog = private_catalog or _legacy_match('', [document])
         if supplemental_inputs:
             from .discovery_supplements import apply_supplements
             try:
@@ -910,7 +994,8 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     ready = False
             return ready
 
-        def render(tool, args, rid, path, postrenderers=None, output_transform=None, owner=None, catalog_scope=None):
+        def render(tool, args, rid, path, postrenderers=None, output_transform=None, owner=None, catalog_scope=None,
+                   service_catalog=False):
             check()
             active_tool = tool
             input_results = []
@@ -921,13 +1006,54 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                         record = dict(root_id=rid, component_id=owner or rid, success=False)
                         render_input_results.setdefault(source_file.relative_to(base).as_posix(), []).append(record)
                         input_results.append(record)
-            if runner is None:
+            if runner is None and tool != 'helm':
                 issue('native_renderer_unavailable', rid, path)
                 return
             try:
-                if tool == 'helm' and not prepare_chart(Path(args[2]), rid, path, owner or rid, args[3:]):
-                    return
-                output = runner(tool, args, str(base))
+                assessment = None
+                if tool == 'helm':
+                    from .rendering import assess_helm_action
+                    private_args = [part for layer in private_layers for part in ('-f', str(layer))]
+                    ready = prepare_chart(Path(args[2]), rid, path, owner or rid, [*args[3:], *private_args])
+                    output = assess_helm_action(args, str(base), runner if ready else None, check_cancelled=check,
+                                                private_values=private_layers, action_root=str(staging) if private_layers else None,
+                                                service_catalog=service_catalog, observe_secrets=collect_secrets)
+                    assessment = dict(output['assessment'], chart=clean(args[1]), chart_identity=output['assessment']['chart'],
+                                      chart_instance_id=owner or rid,
+                                      root_id=rid, component_id=owner or rid)
+                    if private_layers:
+                        assessment['private_operator_values'] = True
+                    if Path(args[2]) in private_catalog_roots:
+                        assessment.update(complete=False, coverage='partial')
+                        assessment['warnings'].append('private_catalog_selection_unverified')
+                    result['helm_assessments'].append(assessment)
+                    if 'sensitive_image_reference_withheld' in assessment['warnings']:
+                        issue('secret_derived_image_not_retained', rid, path, component_id=owner or rid)
+                        result['diagnostics'][-1]['message'] = 'An image reference overlapped confidential values and was withheld.'
+                    if 'invalid_rendered_document' in assessment['warnings']:
+                        issue('native_render_failed', rid, path, component_id=owner or rid, reason='invalid_rendered_document')
+                        result['diagnostics'][-1]['message'] = 'Helm output could not be read as workload YAML. Check its syntax, duplicate keys and workload structure.'
+                    if (not assessment['complete'] and not output.get('render_failure')
+                            and not {'invalid_rendered_document', 'sensitive_image_reference_withheld'}.intersection(assessment['warnings'])):
+                        issue('helm_assessment_partial', rid, path, component_id=owner or rid)
+                        result['diagnostics'][-1]['message'] = 'Chart assessment coverage is ' + assessment['coverage'] + '. See the chart assessment for image provenance and missing evidence.'
+                    if assessment['status'] != 'exact':
+                        for observation in assessment['images']:
+                            if observation['source'] == 'assessment_render':
+                                continue
+                            start = len(result['images'])
+                            image(observation['reference'], rid, owner or rid, path)
+                            for item in result['images'][start:]:
+                                item.update(completeness='partial')
+                                item['provenance'][0].update(source=observation['source'], field_path=observation['path'], assessment_status=assessment['status'])
+                    if assessment['status'] == 'static':
+                        if output.get('render_failure'):
+                            raise output['render_failure']
+                        if runner is None:
+                            issue('native_renderer_unavailable', rid, path)
+                        return
+                else:
+                    output = runner(tool, args, str(base))
                 if isinstance(output, dict):
                     result['tool_versions'][tool] = _text(output.get('version', 'unknown'))
                     output = output['stdout']
@@ -959,11 +1085,25 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                             result['tool_versions'].setdefault('kustomize', 'unknown')
                         documents = _documents(output)
                 collect_secrets(documents)
+                if private_layers and assessment:
+                    private_render_inventory(documents, assessment, rid, owner, path)
+                    for record in input_results:
+                        record['success'] = True
+                    return True
                 evidence_hash = hashlib.sha256(yaml.safe_dump_all(documents).encode()).hexdigest()
                 before_nodes, before_images = len(result['nodes']), len(result['images'])
                 manifests(documents, rid, path, 'rendered', owner)
                 for item in result['nodes'][before_nodes:] + result['images'][before_images:]:
                     item['provenance'][0].update(rendered_sha256=evidence_hash, tool=tool)
+                    if assessment:
+                        item['provenance'][0]['assessment_status'] = assessment['status']
+                        if not assessment['complete']:
+                            item['completeness'] = 'partial'
+                if assessment and (output_transform or postrenderers):
+                    # The final workload set can change under a Flux image patch.
+                    assessment['images'] = [obs for obs in assessment['images'] if obs['source'] not in ('exact_render', 'assessment_render')] + [
+                                            dict(reference=item['reference'], source='postrendered', path=path)
+                                            for item in result['images'][before_images:]]
                 for document in documents:
                     if not isinstance(document, dict):
                         continue
@@ -987,6 +1127,14 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     invalidate = getattr(runner, 'invalidate_last', None)
                     if callable(invalidate):
                         invalidate()
+                if tool == 'helm' and assessment is None:
+                    assessment = dict(chart=clean(args[1]), chart_instance_id=owner or rid, root_id=rid, component_id=owner or rid,
+                                      status='static', complete=False, coverage='unsuccessful', warnings=['assessment_unavailable'],
+                                      images=[], dependencies=[], synthetic_paths=[])
+                    result['helm_assessments'].append(assessment)
+                elif assessment and assessment['status'] != 'static':
+                    assessment.update(complete=False, coverage='partial')
+                    assessment['warnings'].append('postrender_or_inventory_failed')
                 issue('native_render_failed', rid, path)
                 diagnostic = result['diagnostics'][-1]
                 diagnostic['renderer'] = active_tool
@@ -1017,6 +1165,7 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     diagnostic['value_paths'] = [clean(value) for value in exc.value_paths]
 
         applied_catalog_inputs = set()
+        private_catalog_roots = set()
         inline_origins = {}
         product_directories = set()
         catalog_entries = 0
@@ -1042,7 +1191,16 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                 if len(docs) == 1 and isinstance(docs[0], dict) and 'services' in docs[0]:
                     catalog = _merge(catalog, {'services': docs[0]['services']})
                     catalog_files.append(value_file)
-            if not catalog_files or not _legacy_match('', [catalog]):
+            recognized = bool(catalog_files and _legacy_match('', [catalog]))
+            if private_catalog or (recognized and private_services):
+                # A private services mapping can change the chart sources themselves.
+                # Never fetch an override coordinate or attribute default children to it.
+                product_directories.add(directory)
+                private_catalog_roots.add(directory)
+                issue('private_catalog_selection_unverified', rid, component_id=parent)
+                result['diagnostics'][-1]['message'] = 'The private configuration affects service catalog selection. Supply public chart coordinates for independent discovery.'
+                return True
+            if not recognized:
                 return False
             product_directories.add(directory)
             origin = catalog_files[0].relative_to(base).as_posix()
@@ -1151,10 +1309,11 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     arguments += overrides
                     release = name if re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]{0,51}[a-z0-9])?', name) else 'discovery-' + nid
                     chart_path = (local / 'Chart.yaml').relative_to(base).as_posix()
-                    if render('helm', ['template', release, str(local), *arguments], rid, chart_path, postrenderers, owner=nid):
-                        item['state'] = 'rendered'
                     layers = [Path(p) for p in arguments[1::2]]
-                    discover_chart_values(local, layers, child_source, rid, nid, (*ancestry, identity))
+                    product = discover_chart_values(local, layers, child_source, rid, nid, (*ancestry, identity))
+                    if render('helm', ['template', release, str(local), *arguments], rid, chart_path, postrenderers,
+                              owner=nid, service_catalog=product):
+                        item['state'] = 'rendered'
                 finally:
                     if inline_path is not None:
                         inline_path.unlink()
@@ -1229,7 +1388,7 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                     args += overrides
                 nodes_before_render = len(nodes_by_id)
                 product = adapter.tool == 'helm' and discover_chart_values(directory, [Path(p) for p in args[4::2]], upload_root, rid, rid, ())
-                rendered = render(adapter.tool, args, rid, path, owner=rid if product else None)
+                rendered = render(adapter.tool, args, rid, path, owner=rid if product else None, service_catalog=product)
                 if adapter.tool == 'helm':
                     if rendered:
                         roots_by_id[rid]['state'] = 'rendered'
@@ -1824,6 +1983,12 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
             else:
                 retained_images.append(item)
         result['images'] = retained_images
+        result['helm_assessments'] = inventory_helm_assessments(result)
+        for row in result['helm_assessments']:
+            row['chart'] = clean(row['chart'])
+            kept = [i for i in row['images'] if not any(secret in i['reference'] for secret in secret_values)]
+            if len(kept) != len(row['images']):
+                row.update(images=kept, complete=False, coverage='partial')
         # Group repeated observations without merging distinct roots, components,
         # resource kinds, paths or failure details. Counts retain their occurrence.
         grouped = {}
@@ -1839,8 +2004,8 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
         blocking_roots = {diagnostic['root_id'] for diagnostic in blocking}
         for item in result['roots']:
             item['completeness'] = 'partial' if item['id'] in blocking_roots else 'complete'
-        if blocking and not result['images'] and all(
-                n['kind'] == 'HelmDependency' and n['state'] == 'unresolved' for n in result['nodes']):
+        if (blocking and not result['images'] and not any(d['code'] == 'secret_derived_image_not_retained' for d in blocking)
+                and all(n['kind'] == 'HelmDependency' and n['state'] == 'unresolved' for n in result['nodes'])):
             result['completeness'] = 'invalid' if any(d['code'] == 'invalid_or_unsupported_document' for d in blocking) else 'blocked'
         partial_roots = {item['id'] for item in result['roots'] if item['completeness'] != 'complete'}
         for item in result['nodes'] + result['images']:

@@ -260,7 +260,7 @@ if [ -s helm-discovery.jsonl ]; then
   fi
 fi
 if [ -s .cats-helm-graph.json ]; then
-  if jq -s -c 'map(select(type == "object"))[0] // {}' .cats-helm-graph.json > "$HELM_CHART_GRAPH_FILE.tmp" 2>/dev/null; then
+  if jq -s -c '(map(select(type == "object"))[0] // {}) | del(.charts[]?.context, .references[]?.context)' .cats-helm-graph.json > "$HELM_CHART_GRAPH_FILE.tmp" 2>/dev/null; then
     mv "$HELM_CHART_GRAPH_FILE.tmp" "$HELM_CHART_GRAPH_FILE"
   else
     rm -f "$HELM_CHART_GRAPH_FILE.tmp"
@@ -295,11 +295,15 @@ SERVICE_OVERVIEW=$(jq --slurpfile helm_warnings_input "$HELM_RENDER_WARNINGS_FIL
 # Architecture evidence can make this payload exceed the OS argument limit.
 SERVICE_OVERVIEW_FILE="$REPORT_TMP_DIR/service-overview.json"
 printf '%s\n' "$SERVICE_OVERVIEW" > "$SERVICE_OVERVIEW_FILE"
-python3 "$(dirname "$0")/retain-helm-render-settings.py" . "$SERVICE_OVERVIEW_FILE"
-python3 "$(dirname "$0")/extract-image-identities.py" sboms "$SERVICE_OVERVIEW_FILE"
-cp "$SERVICE_OVERVIEW_FILE" service-overview.json
 SBOM_COMPONENTS_FILE="$REPORT_TMP_DIR/sbom-components.json"
 python3 "$(dirname "$0")/extract-sbom-components.py" sboms "$SBOM_COMPONENTS_FILE"
+jq -c '.images' "$SBOM_COMPONENTS_FILE" > "$REPORT_TMP_DIR/sbom-images.json"
+python3 "$(dirname "$0")/retain-helm-render-settings.py" . "$SERVICE_OVERVIEW_FILE" "$REPORT_TMP_DIR/sbom-images.json"
+if ! jq -e 'all(.helm_assessments[]?; .complete == true and .coverage == "complete" and .status == "exact")' "$SERVICE_OVERVIEW_FILE" >/dev/null; then
+  COMPLETE=false
+fi
+python3 "$(dirname "$0")/extract-image-identities.py" sboms "$SERVICE_OVERVIEW_FILE"
+cp "$SERVICE_OVERVIEW_FILE" service-overview.json
 EXPORT_EVIDENCE_FILE="$REPORT_TMP_DIR/export-evidence.json"
 python3 "$(dirname "$0")/retain-export-evidence.py" . "$EXPORT_EVIDENCE_FILE"
 

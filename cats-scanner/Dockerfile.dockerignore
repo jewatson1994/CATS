@@ -5,6 +5,12 @@
 !portal/
 !portal/app/
 !portal/app/rendering.py
+!portal/app/helm_assessment.py
+!portal/app/helm_coverage.py
+!portal/app/helm_assessment_rules.py
+!portal/app/helm_assessment_sources.py
+!portal/app/oci_transport.py
+!portal/app/deployment_bundle.py
 !portal/app/action_supervisor.py
 !portal/app/scan_runtime.py
 !portal/app/scanner_actions.py

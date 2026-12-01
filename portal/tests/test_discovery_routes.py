@@ -216,7 +216,8 @@ def test_comparison_is_read_only(api):
 
 def test_confirmed_scan_uses_existing_admission_once(api,monkeypatch):
     client,db,_=api
-    _,item=job(db)
+    _,item=job(db, completeness='partial', nodes=[dict(id='missing', kind='HelmRelease', root_id='root',
+                                                       name='missing', state='unresolved')])
     calls=[]
     async def prepare(images,**kwargs):
         calls.append((images,kwargs))
@@ -226,7 +227,7 @@ def test_confirmed_scan_uses_existing_admission_once(api,monkeypatch):
     monkeypatch.setitem(sys.modules,'app.main',fake)
     monkeypatch.setattr(app,'main',fake,raising=False)
     assert post(client,'/own/scan').status_code == 409
-    confirmation=post(client,'/own/confirm',{'service_id':1,'root_ids':['root']})
+    confirmation=post(client,'/own/confirm',{'service_id':1,'root_ids':['root'],'acknowledge_partial':True})
     assert confirmation.status_code == 200,confirmation.text
     first=post(client,'/own/scan')
     assert first.status_code == 200,first.text
@@ -234,6 +235,8 @@ def test_confirmed_scan_uses_existing_admission_once(api,monkeypatch):
     assert len(calls) == 1 and calls[0][0] == 'nginx:1.2'
     assert calls[0][1]['ingest_service_id'] == 'one'
     assert calls[0][1]['definition_context']['content_hash'] == item.content_hash
+    [receipt] = calls[0][1]['definition_context']['helm_assessments']
+    assert (receipt['chart'], receipt['coverage'], receipt['complete']) == ('missing', 'unsuccessful', False)
 
 
 @pytest.mark.parametrize('token,filename',[('../escape','images.txt'),('a'*32,'../outside.txt')])
@@ -838,3 +841,34 @@ def test_forget_source_reports_cache_cleanup_failure(api, monkeypatch):
     response = post(client, '/own/forget-source')
     assert response.status_code == 503 and 'storage access' in response.text
     assert source.exists() and 'private filesystem path' not in response.text
+
+def test_private_values_survive_refinement_and_are_forgotten_with_source(api):
+    from app.helm_assessment_values import PRIVATE_INPUT, load_job_values
+
+    client, db, _ = api
+    form = {'group_id': '1', 'reference': 'oci://registry.example/charts/app:1', 'csrf_token': 'csrf',
+            'assessment_values': 'password: pasted-canary'}
+    uploaded = client.post('/api/discovery', data=form, files=[
+        ('assessment_values_files', ('private-override.yaml', b'apiToken: first-canary'))])
+    assert uploaded.status_code == 200, uploaded.text
+    job_id = uploaded.json()['job_id']
+    initial = db.get(DurableJob, job_id)
+    source_id = initial.payload['source_id']
+    directory = worker.upload_root() / source_id
+    assert load_job_values(directory, source_id) == ['apiToken: first-canary', 'password: pasted-canary']
+    initial.status = 'completed'
+    db.commit()
+    rerun = post(client, '/' + job_id + '/retry')
+    assert rerun.status_code == 200, rerun.text
+    next_job = db.get(DurableJob, rerun.json()['job_id'])
+    assert next_job.payload['helm_values_configured'] is True and next_job.payload['source_id'] == source_id
+    views = [next_job.payload, initial.payload, client.get('/api/discovery/' + job_id).json()]
+    views.extend(event.detail for event in db.scalars(select(AuditEvent)))
+    for phrase in ('pasted-canary', 'first-canary', 'private-override.yaml'):
+        assert phrase not in json.dumps(views)
+        assert phrase.encode() not in (directory / PRIVATE_INPUT).read_bytes()
+    next_job.status = 'completed'
+    db.commit()
+    assert post(client, '/' + job_id + '/forget-source').status_code == 200
+    assert not (directory / PRIVATE_INPUT).exists()
+    assert post(client, '/' + job_id + '/retry').status_code == 410

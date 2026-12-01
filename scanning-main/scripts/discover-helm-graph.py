@@ -609,7 +609,8 @@ def main() -> int:
         warnings.append({"type": "Helm Discovery", "item": "chart limit", "reason": f"Discovery limit {MAX_CHARTS} reached"})
     if len(references) >= MAX_REFS:
         warnings.append({"type": "Helm Discovery", "item": "reference limit", "reason": f"Discovery limit {MAX_REFS} references reached"})
-    graph = {"schema_version": "1.0", "root": str(root), "charts": list(charts.values()), "references": references,
+    graph = {"schema_version": "1.0", "root": str(root), "charts": [{k: v for k, v in row.items() if k != "context"} for row in charts.values()],
+             "references": [{k: v for k, v in row.items() if k != "context"} for row in references],
              "unresolved": unresolved, "warnings": warnings}
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(graph, indent=2), encoding="utf-8")

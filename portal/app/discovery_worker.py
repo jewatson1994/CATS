@@ -88,6 +88,13 @@ def handle(ctx, payload):
         if args and isinstance(args[0], str):
             ctx.stage(args[0], kwargs.get('progress'))
     selected = dict(payload.get('options', {}))
+    render_inputs = {}
+    if payload.get('helm_values_configured'):
+        from .helm_assessment_values import load_job_values
+        try:
+            render_inputs['private_helm_values'] = load_job_values(source.parent, token)
+        except (ValueError, OSError):
+            raise JobError('Saved Helm assessment values are unavailable.') from None
     # Read current global configuration at execution time, never from uploaded input.
     with ctx.session_factory() as db:
         settings = {row.key: row.value for row in db.scalars(select(models.PortalSetting).where(
@@ -95,7 +102,7 @@ def handle(ctx, payload):
             models.PortalSetting.key.in_(['oci_registries', 'trusted_ca_certificates'])))}
     artifact_resolver = configured_artifact_resolver(settings)
     runner = partial(render_action, check_cancelled=ctx.check, max_output=limit('RENDERED_BYTES'))
-    if os.getenv('CATS_DISCOVERY_RENDER_CACHE', 'true').lower() == 'true':
+    if not render_inputs and os.getenv('CATS_DISCOVERY_RENDER_CACHE', 'true').lower() == 'true':
         runner = RenderCache(runner, cache_directory(),
                              str(payload['group_id']) + ':' + token + ':output-limit=' + str(limit('RENDERED_BYTES')),
                              tool_version, source_id=token)
@@ -118,7 +125,7 @@ def handle(ctx, payload):
                 input_path = None
             inventory = run_discovery(input_path, options=selected, runner=runner, progress=progress,
                 artifact_resolver=artifact_resolver, supplemental_inputs=supplements, check_cancelled=ctx.check,
-                gitlab_archive='gitlab_source' in payload)
+                gitlab_archive='gitlab_source' in payload, **render_inputs)
     except (OSError, MemoryError) as exc:
         import errno
         if isinstance(exc, MemoryError) or getattr(exc, 'errno', None) == errno.ENOMEM:

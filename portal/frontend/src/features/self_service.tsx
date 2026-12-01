@@ -1,3 +1,4 @@
+import {HelmAssessmentValues} from '../components/HelmAssessmentValues';
 import {PageHeader} from '../components/ui';
 import {WorkspaceGuide} from '../components/WorkspaceGuide';
 import { useEffect, useRef, useState } from 'react';
@@ -167,6 +168,7 @@ function Workspace({ initial }: { initial: SelfServiceData }) {
           <h3 className="form-group-title">Helm charts</h3>
           <label htmlFor="chart-url">Helm chart or repository URLs <span className="muted">(archive, Helm index/repository, or public OCI reference; one per line)</span></label><textarea id="chart-url" name="chart_url" rows={3} defaultValue={data.chart_url || ''} placeholder={'https://prometheus-community.github.io/helm-charts\nhttps://example.invalid/chart-two.tgz'} />
           <label htmlFor="chart-archive">Helm chart archives <span className="muted">(select one or more .tgz, .tar.gz, .tar, or .zip files)</span></label><input id="chart-archive" name="chart_archives" type="file" accept=".tgz,.tar.gz,.tar,.zip" multiple />
+          <HelmAssessmentValues key={data.job_id || 'new'} />
           {!!data.archive_names?.length && <p className="muted upload-summary">Submitted archives: {data.archive_names.join(', ')}. Select files again only if starting a new scan.</p>}
           <h3 className="form-group-title">Docker Compose</h3>
           <ComposeFiles initialOrder={data.compose_files} profiles={composeProfiles} onStateChange={setComposeInputError} />

@@ -55,6 +55,11 @@ def distribution_case(tmp_path, monkeypatch, request):
                 'reference': 'oci://charts.example/' + name, 'chart_sha256': checksum * 64, 'chart_digest_kind': 'archive'}]})
         inventory['edges'].append({'kind': 'declares', 'source': 'product', 'target': name})
         inventory['images'].append({'root_id': 'product', 'component_id': name, 'reference': reference})
+        inventory.setdefault('helm_assessments', []).append({
+            'chart': name, 'root_id': 'product', 'component_id': name, 'status': 'exact',
+            'coverage': 'complete', 'complete': True,
+            'images': [{'reference': reference, 'source': 'exact_render', 'path': 'rendered'}],
+        })
     with SessionLocal() as db:
         service = db.scalar(select(Service))
         group_id = service.groups[0].id
@@ -88,6 +93,7 @@ def distribution_case(tmp_path, monkeypatch, request):
         body['service_overview'] = {'images': [{'image': ref, 'digest': pin} for ref, pin in images]}
         body['sbom_components'] = [{'image': ref, 'image_digest': pin, 'name': 'openssl', 'version': '1'}
                                    for ref, pin in images]
+        body['sbom_images'] = [ref for ref, _ in images]
         report_images = [ref for ref, _ in images]
         if extra_report_image:
             report_images.append(extra_report_image)
@@ -777,7 +783,7 @@ def test_image_only_candidate_retains_archive_and_findings_without_runtime_pass(
         assert any('No Helm charts' in note for note in snapshot['review_notes'])
 
 
-def test_absent_rendered_output_is_review_note_when_chart_sources_are_retained():
+def test_chart_sources_alone_cannot_authorize_chart_publication():
     seeded()
     with SessionLocal() as db:
         execution = db.scalar(select(Execution))
@@ -786,6 +792,6 @@ def test_absent_rendered_output_is_review_note_when_chart_sources_are_retained()
         execution.raw_payload = body
         db.commit()
         ready = evidence.readiness(db, db.scalar(select(Service)))
-        assert ready['ready'], ready['blockers']
-        assert 'Rendered deployment evidence is unavailable.' in ready['review_notes']
+        assert not ready['ready']
+        assert 'Verified Helm rendering evidence is required for chart publication.' in ready['blockers']
         assert any(item['kind'] == 'chart' for item in ready['artifacts'])

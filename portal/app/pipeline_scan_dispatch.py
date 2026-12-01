@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from .compose_ingestion import PRIMARY_NAMES
+from .helm_assessment_values import checked_values, save_job_values
 from .helm_sources import normalize_chart_reference
 from .models import Service, ServiceGroup
 from .oci_transport import valid_image_reference
@@ -139,8 +140,7 @@ def _package_kind(names):
 def prepare_scan(db, service, job_id, work_dir, *, kind="auto", reference=None, version=None, filename=None, values=None):
     """Return an uncommitted durable job. The caller owns admission, cleanup and the transaction."""
     from . import main
-    if values is not None:
-        _invalid("Supply Helm values as part of the uploaded chart")
+    values = checked_values(values if values is not None else [])
     if not isinstance(kind, str) or kind not in {"auto", "image", "helm-chart", "docker-archive", "compose"}:
         _invalid("Unknown project scan input kind")
     work_dir = Path(work_dir)
@@ -184,6 +184,8 @@ def prepare_scan(db, service, job_id, work_dir, *, kind="auto", reference=None, 
                 charts.append(part)
             else:
                 compose.append(part)
+        if values and kind != "helm-chart":
+            _invalid("Assessment values require a Helm chart scan")
         skipped, checksum = main._stage_scan_inputs(work_dir, job_id, images, charts, archive, compose, {},
             configured_certificates(db), [], project_submission=True)
     if uploaded.exists():
@@ -191,7 +193,10 @@ def prepare_scan(db, service, job_id, work_dir, *, kind="auto", reference=None, 
             uploaded.rename(work_dir / "retained-chart.tgz")
         else:
             uploaded.unlink()
+    save_job_values(work_dir, job_id, values)
     return enqueue_job(db, job_id, {
+        **({"helm_values_configured": True} if values else {}),
+        **({"helm_assessment_required": True} if charts or chart_urls else {}),
         "job_id": job_id, "job_kind": "scan", "status": "queued", "phase": "queued", "input_digest": checksum,
         "ingest_service_id": service.service_key, "ingest_service_db_id": service.id, "ingest_service_version": version,
         "ingest_scope": "evidence", "pipeline_input_kind": kind, "pipeline_owning_group_id": owner_id,

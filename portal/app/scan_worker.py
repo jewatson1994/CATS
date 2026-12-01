@@ -75,7 +75,7 @@ class Worker:
         return response
 
     def claim(self):
-        return self.request("POST", "/claim", json={"worker_id": self.worker_id}).json()
+        return self.request("POST", "/claim", json={"worker_id": self.worker_id, "helm_assessment_values": True}).json()
 
     def execute(self, job):
         # Concurrent attempts have separate UIDs, preventing cross-job /proc and
@@ -192,6 +192,23 @@ class Worker:
                     self.request("PUT", suffix + "/results", headers={**headers, "Content-Type": "application/x-tar"}, data=source, timeout=(5, 300))
                 return
             environment = scan_runtime.sanitized_environment()
+            # Keep private claim inputs outside scanner input and returned evidence.
+            environment.pop("CATS_HELM_OPERATOR_VALUES_DIR", None)
+            environment.pop("CATS_HELM_DISCOVERY_ASSESSMENTS", None)
+            layers = directory / "helm-operator-values"
+            values = job.pop("helm_values_yaml", [])
+            if values:
+                layers.mkdir(mode=0o700)
+                for index, content in enumerate(values):
+                    target = layers / f"{index:03}.yaml"
+                    target.write_text(content, encoding="utf-8")
+                    target.chmod(0o600)
+                environment["CATS_HELM_OPERATOR_VALUES_DIR"] = str(layers)
+            discovery_assessments = (payload.get("definition_context") or {}).get("helm_assessments")
+            if discovery_assessments:
+                target = directory / "discovery-assessments.json"
+                target.write_text(json.dumps(discovery_assessments), encoding="utf-8")
+                environment["CATS_HELM_DISCOVERY_ASSESSMENTS"] = str(target)
             environment["HOME"] = str(directory)
             tmp = directory / "tmp"
             tmp.mkdir()
@@ -235,7 +252,8 @@ class Worker:
                 for path in [directory, *directory.rglob("*")]:
                     if not path.is_symlink():
                         os.chown(path, 0, 0)
-                        path.chmod(0o770 if path.is_dir() else 0o660)
+                        private_layer = path == layers or path.parent == layers
+                        path.chmod((0o700 if private_layer else 0o770) if path.is_dir() else (0o600 if private_layer else 0o660))
                         os.chown(path, uid, 0)
 
             trust = inputs / ".cats-trust" / "ca-bundle.pem"
@@ -360,15 +378,23 @@ class Worker:
             provenance["image_digests"] = {path.name: path.read_text(encoding="utf-8").strip()
                                             for path in (output / "sboms").glob("*.digest")
                                             if path.is_file() and path.stat().st_size <= 4096}
+            assessments_path = output / "helm-assessments.json"
+            if assessments_path.is_file():
+                coverage = json.loads(assessments_path.read_text(encoding="utf-8"))
+                provenance["helm_coverage"] = {level: sum(item["coverage"] == level for item in coverage)
+                                               for level in ("complete", "partial", "unsuccessful")}
             (output / "worker-provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
             # Uploaded inputs remain immutable; only acquired sources are returned.
             if (components or payload.get("chart_url")) and (inputs / "charts").exists():
                 shutil.copytree(inputs / "charts", evidence / "sources")
             # Scanner preparation uses working copies; remove uploaded/acquired images
             # from returned evidence while retaining generated SBOMs/reports.
-            for name in ("image-archives", ".cats-images", ".cats-trust", "charts"):
+            for name in ("image-archives", ".cats-images", ".cats-trust", "charts", "helm-image-rendered",
+                         "helm-rendered", ".cats-helm-graph", "trivy-results/charts"):
                 candidate = output / name
                 if candidate.is_dir(): shutil.rmtree(candidate)
+            for name in (".cats-helm-entries.jsonl", ".cats-helm-graph.json"):
+                (output / name).unlink(missing_ok=True)
             results = directory / "results.tar.gz"
             identity = {key: job[key] for key in ("job_id", "attempt_id", "input_digest", "service_key", "service_version")}
             identity.update(returncode=process.returncode, worker_id=self.worker_id,

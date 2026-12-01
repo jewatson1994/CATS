@@ -288,6 +288,15 @@ class ServiceArtifact(Base):
     revisions: Mapped[list["ServiceArtifactRevision"]] = relationship(back_populates="artifact", order_by="ServiceArtifactRevision.revision_number")
 
 
+class ServiceChartAssessmentValues(Base):
+    """Local assessment inputs are deliberately separate from transferable artifact revisions."""
+
+    __tablename__ = "service_chart_assessment_values"
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("service_artifacts.id", ondelete="CASCADE"), primary_key=True)
+    ciphertext: Mapped[str] = mapped_column(Text)
+    required_archive_digest: Mapped[str | None] = mapped_column(String(64))
+
+
 class ServiceArtifactRevision(Base):
     """Immutable bounded file snapshot for an artifact workspace revision."""
 

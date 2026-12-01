@@ -12,6 +12,7 @@ from .auth import AuthContext, record_audit, require_user
 from .cyber_approvals import _permission, _service, digest
 from .database import get_db
 from .discovery_models import DiscoveryConfirmation, DiscoveryDistribution, confirmed_inventories, service_distributions
+from .discovery_engine import inventory_helm_assessments
 from .discovery_routes import body
 from .scan_coordination import DistributionScanInProgress
 
@@ -167,6 +168,13 @@ def _selection(service_id, name, confirmation, item, enabled_ids):
         if current not in included and current not in disabled:
             included.add(current)
             pending.extend(children[current])
+    from .helm_coverage import exact_render
+    chart_assessments = inventory_helm_assessments(inventory)
+    if not enabled <= {row.get('component_id') or row.get('root_id') for row in chart_assessments}:
+        raise HTTPException(409, 'Rediscover the selected charts to record an exact Helm assessment before saving.')
+    for row in chart_assessments:
+        if (row.get('component_id') or row.get('root_id')) in included and not exact_render(row):
+            raise HTTPException(409, 'Supply the intended chart values and rediscover before saving this release.')
     dependency_evidence = {n['id']: next(iter(n.get('provenance', [])), {}) for n in inventory.get('nodes', [])
                            if n['id'] in included and n.get('kind') == 'HelmDependency'}
     for node in inventory.get('nodes', []):
@@ -210,6 +218,7 @@ def _selection(service_id, name, confirmation, item, enabled_ids):
                 source_hash=item.source_hash, content_hash=item.content_hash, root_ids=sorted(roots),
                 enabled_chart_ids=sorted(enabled), disabled_chart_ids=sorted(disabled), charts=charts,
                 images=sorted({row['reference'] for row in occurrences}), image_occurrences=occurrences,
+                helm_assessments=[row for row in chart_assessments if row.get('component_id') in included],
                 selection_completeness='complete', discovery_completeness=inventory.get('completeness'),
                 acknowledge_partial=confirmation.acknowledge_partial)
 
@@ -285,6 +294,11 @@ async def scan_distribution(key: str, distribution_id: str, request: Request,
     selection = row.selection
     if digest(selection) != row.selection_digest:
         raise HTTPException(409, 'Saved distribution failed its integrity check')
+    from .helm_coverage import exact_render
+    receipts = selection.get('helm_assessments', [])
+    exact_ids = {item.get('component_id') or item.get('root_id') for item in receipts if exact_render(item)}
+    if not set(selection.get('enabled_chart_ids', [])) <= exact_ids or any(not exact_render(item) for item in receipts):
+        raise HTTPException(409, 'Rediscover and save the selected charts with exact Helm assessments before scanning.')
     if not selection['images']:
         raise HTTPException(422, 'This distribution contains no resolved images to scan')
     configuration = main.get_global_configuration(db)

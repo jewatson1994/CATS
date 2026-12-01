@@ -25,7 +25,7 @@ TRIVY_CONFIG_SEVERITIES="${TRIVY_CONFIG_SEVERITIES:-UNKNOWN,LOW,MEDIUM,HIGH,CRIT
 TRIVY_CACHE_DIR="${TRIVY_CACHE_DIR:-/opt/catscan/trivy-cache}"
 TRIVY_CHECKS_BUNDLE_REPOSITORY="${TRIVY_CHECKS_BUNDLE_REPOSITORY:-}"
 TRIVY_CONFIG_PATHS="${TRIVY_CONFIG_PATHS:-}"
-TRIVY_CONFIG_SKIP_DIRS="${TRIVY_CONFIG_SKIP_DIRS:-.git .cats-helm-graph .cats-images .cats-image-configuration.* sboms results trivy-results helm-rendered}"
+TRIVY_CONFIG_SKIP_DIRS="${TRIVY_CONFIG_SKIP_DIRS:-.git .cats-helm-graph .cats-images .cats-image-configuration.* sboms results trivy-results helm-rendered helm-image-rendered}"
 HELM_CHART_ROOTS="${HELM_CHART_ROOTS:-charts}"
 HELM_DEPENDENCY_MODE="${HELM_DEPENDENCY_MODE:-auto}"
 HELM_ALLOW_NETWORK="${HELM_ALLOW_NETWORK:-false}"
@@ -157,7 +157,7 @@ write_status() {
      { is_true "$TRIVY_CONFIG_SCAN_ENABLED" || is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED"; }; then
     echo "Trivy checks: no offline policy cache; configuration scans fall back to embedded checks (check updates disabled)." >&2
   fi
-  [ "$FAILURES" -eq 0 ] && [ "$HELM_SKIPPED" -eq 0 ] || complete=false
+  [ "$FAILURES" -eq 0 ] && [ "$HELM_SKIPPED" -eq 0 ] && [ "${HELM_PARTIAL:-false}" = false ] || complete=false
   jq -n \
     --argjson enabled "$(if is_true "$TRIVY_CONFIG_SCAN_ENABLED" || is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$HELM_SCAN_ENABLED"; then echo true; else echo false; fi)" \
     --argjson complete "$complete" \
@@ -199,7 +199,7 @@ finish() {
 
 run_trivy_config() {
   local kind="$1" label="$2" input_path="$3" deployment_namespace="$4" framework="$5"
-  local safe raw normalized
+  local safe raw normalized private_report="" lineage_input="$input_path"
   local -a command skip_dirs
 
   SCAN_SEQUENCE=$((SCAN_SEQUENCE + 1))
@@ -207,6 +207,13 @@ run_trivy_config() {
   raw="${RAW_ROOT}/${safe}.json"
   normalized="${NORMALIZED_ROOT}/${safe}.json"
 
+  if [ "$kind" = helm ] && ! jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${input_path%.yaml}.assessment.json" >/dev/null; then
+    # Native findings may quote entire Secret or environment lines. Use the
+    # policy rule metadata only and keep native bytes outside retained output.
+    private_report="$(mktemp)" || return 1
+    raw="$private_report"
+    lineage_input=""
+  fi
   command=(python3 "${SCRIPT_DIRECTORY}/scanner-action.py" configuration "$input_path" "$raw"
     --severity "$TRIVY_CONFIG_SEVERITIES"
     --cache "$TRIVY_CACHE_DIR")
@@ -218,6 +225,7 @@ run_trivy_config() {
 
   echo "Scanning ${kind} configuration target: ${label} (${input_path})"
   if ! "${command[@]}"; then
+    [ -z "$private_report" ] || rm -f -- "$private_report"
     if [ "$kind" = "helm" ]; then
       record_chart_failure "$label" "Trivy execution failed"
     else
@@ -226,16 +234,29 @@ run_trivy_config() {
     return 1
   fi
 
-  if ! TRIVY_CONFIGURATION_INPUT="$input_path" bash "${SCRIPT_DIRECTORY}/normalize-trivy-config.sh" \
+  if [ -n "$private_report" ]; then
+    raw="${private_report}.policy"
+    if ! jq '{Results: [.Results[]? | {Class, Type, Misconfigurations: [.Misconfigurations[]? |
+      {ID, AVDID, RuleID, Status, Severity, Title, Description, Resolution, Type, Namespace,
+       CauseMetadata: {StartLine: .CauseMetadata.StartLine, EndLine: .CauseMetadata.EndLine}}]}]}' "$private_report" > "$raw"; then
+      rm -f -- "$private_report" "$raw"
+      record_chart_failure "$label" "Trivy policy projection failed"
+      return 1
+    fi
+    rm -f -- "$private_report"
+  fi
+  if ! TRIVY_CONFIGURATION_INPUT="$lineage_input" bash "${SCRIPT_DIRECTORY}/normalize-trivy-config.sh" \
       "$raw" "$normalized" "$label" "$deployment_namespace" "$framework"; then
     if [ "$kind" = "helm" ]; then
       record_chart_failure "$label" "Trivy result normalization failed"
     else
       record_failure "$kind" "$label" "Trivy result normalization failed"
     fi
+    [ -z "$private_report" ] || rm -f -- "$raw"
     exit 1
   fi
 
+  [ -z "$private_report" ] || rm -f -- "$raw"
   merge_policy_findings "$normalized"
   return 0
 }
@@ -526,7 +547,7 @@ process_chart_entry() {
   normalized_identity="$(chart_identity "$path")"
   chart_instance_id="$(jq -r '.chart_id // empty' <<< "$entry_json" 2>/dev/null || true)"
   [ -n "$chart_instance_id" ] && normalized_identity="${normalized_identity}|${chart_instance_id}"
-  [ -n "$chart_instance_id" ] || normalized_identity="${normalized_identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json")"
+  [ -n "$chart_instance_id" ] || normalized_identity="${normalized_identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json" | sha256sum | cut -d' ' -f1)"
   if [ -n "${HELM_PROCESSED_CHARTS[$normalized_identity]:-}" ]; then
     return
   fi
@@ -543,11 +564,12 @@ process_chart_entry() {
     chart_instance_id="$(jq -cS --arg source "$chart_source_identity" --arg release "$release" --arg namespace "$namespace" \
       '{source:$source,release:$release,namespace:$namespace,values:(.values // []),set:(.set // [])}' <<< "$entry_json" | sha256sum | awk '{print $1}')"
   fi
-  values_error="$(jq -r '(.values_errors // []) | join("; ")' <<< "$entry_json")"
-  if [ -n "$values_error" ]; then
-    update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "values" "$values_error"
-    record_chart_failure "$name" "$values_error"
-    return
+  local HELM_STATIC_ONLY=false
+  values_error="$(jq -r '(.values_errors // []) | length' <<< "$entry_json")"
+  if [ "$values_error" -gt 0 ]; then
+    update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "values" "A selected values file is missing or outside the chart source"
+    record_chart_failure "$name" "A selected values file is missing or outside the chart source"
+    HELM_STATIC_ONLY=true
   fi
   # Discover declared children even if dependency resolution or rendering
   # later fails; useful inventory and Missing Evidence must not be erased by a
@@ -559,9 +581,10 @@ process_chart_entry() {
     update_chart_graph_dependencies "$chart_instance_id" "UNAVAILABLE"
     update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "dependencies" "Helm dependency preparation failed (mode ${dependency_mode}): ${HELM_DEPENDENCY_FAILURE}"
     record_chart_failure "$name" "Helm dependency preparation failed (mode ${dependency_mode}): ${HELM_DEPENDENCY_FAILURE}"
-    return
+    HELM_STATIC_ONLY=true
+  else
+    update_chart_graph_dependencies "$chart_instance_id" "RESOLVED_WITH_PARENT"
   fi
-  update_chart_graph_dependencies "$chart_instance_id" "RESOLVED_WITH_PARENT"
 
   chart_identity_digest="$(
     printf '%s' "${chart_source_identity}|${release}|${namespace}|${chart_instance_id}" \
@@ -575,9 +598,10 @@ process_chart_entry() {
   while IFS= read -r values_file; do
     [ -n "$values_file" ] || continue
     if [ ! -f "$values_file" ]; then
-      update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "values" "Values file not found: ${values_file}"
-      record_chart_failure "$name" "Values file not found: ${values_file}"
-      return
+      update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "values" "A selected values file is unavailable"
+      record_chart_failure "$name" "A selected values file is unavailable"
+      HELM_STATIC_ONLY=true
+      continue
     fi
     helm_command+=(-f "$values_file")
   done < <(jq -r '.values[]?' <<< "$entry_json")
@@ -593,7 +617,7 @@ process_chart_entry() {
   ' <<< "$entry_json")
 
   echo "Rendering Helm chart ${name} as release ${release} in namespace ${namespace}"
-  if ! helm_render "$rendered" "$name" "$chart_source_identity" "${helm_command[@]}"; then
+  if ! helm_render "$rendered" "$name" "$chart_instance_id" "${helm_command[@]}"; then
     reason="helm template failed"
     [ -n "$HELM_RENDER_LAST_ERROR" ] && reason="${reason}: ${HELM_RENDER_LAST_ERROR}"
     record_chart_failure "$name" "$reason"
@@ -605,14 +629,24 @@ process_chart_entry() {
     record_chart_failure "$name" "helm template produced no Kubernetes manifests"
     return
   fi
-  jq --arg namespace "$namespace" --arg release "$release" --arg path "$chart_source_identity" --arg root "$path" --argjson crds "$include_crds" --arg instance "$chart_instance_id" \
-    '. + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:$crds, chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
-  update_chart_graph_status "$chart_instance_id" "$path" "Rendered" "helm template" "" "$rendered"
+  if jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${rendered%.yaml}.assessment.json" >/dev/null; then
+    jq --arg namespace "$namespace" --arg release "$release" --arg path "$chart_source_identity" --arg root "$path" --argjson crds "$include_crds" --arg instance "$chart_instance_id" \
+    'del(.context) + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:$crds, chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
+  fi
+  if jq -e '.complete == true and .status == "exact"' "${rendered%.yaml}.assessment.json" >/dev/null; then
+    update_chart_graph_status "$chart_instance_id" "$path" "Rendered" "helm template" "" "$rendered"
+  else
+    HELM_PARTIAL=true
+    update_chart_graph_status "$chart_instance_id" "$path" "Partially Rendered" "helm assessment" "Chart assessment coverage is partial"
+  fi
 
   if run_trivy_config helm "${name} (${release})" "$rendered" "$namespace" "$framework"; then
     HELM_SUCCEEDED=$((HELM_SUCCEEDED + 1))
   else
     update_chart_graph_status "$chart_instance_id" "$path" "Partially Rendered" "trivy config" "Helm rendered successfully, but configuration evidence was not produced"
+  fi
+  if ! jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${rendered%.yaml}.assessment.json" >/dev/null; then
+    rm -f -- "$rendered"
   fi
 }
 

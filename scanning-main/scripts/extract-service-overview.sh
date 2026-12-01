@@ -18,6 +18,9 @@ fi
 
 : > "$RESOURCES"
 while IFS= read -r -d '' file; do
+  if [ -f "${file%.yaml}.assessment.json" ] && ! jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${file%.yaml}.assessment.json" >/dev/null; then
+    continue
+  fi
   # Helm emits one `# Source:` comment per rendered YAML document. Split the
   # stream first so that source metadata remains attached to the exact object
   # that produced it (including objects from vendored subcharts).
@@ -63,9 +66,13 @@ while IFS= read -r -d '' file; do
     # to the JSON-lines resource stream consumed below.
     while IFS= read -r resource; do
       [ -n "$resource" ] || continue
-      jq --arg source_file "$source_file" --argjson chart_provenance "$chart_provenance" '. + {
+      jq --arg source_file "$source_file" --argjson chart_provenance "$chart_provenance" '
+        walk(if type == "object" then
+          (if (.kind == "Secret" or .kind == "ConfigMap") then del(.data,.stringData,.binaryData) else . end)
+          | (if has("name") and has("value") then del(.value) else . end)
+        else . end) + {
         _cats_source_file: $source_file,
-        _cats_chart_provenance: $chart_provenance,
+        _cats_chart_provenance: ($chart_provenance | del(.set,.context)),
         _cats_source_mappings: (if $source_file == "" then [] else [{template: $source_file, values_key: null, values_file: null, ambiguous: true}] end)
       }' <<< "$resource" >> "$RESOURCES"
     done < <(yq -o=json 'select(.kind != null)' "$document" 2>/dev/null | jq -c . 2>/dev/null || true)

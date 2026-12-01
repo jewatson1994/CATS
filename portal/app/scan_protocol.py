@@ -13,7 +13,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import and_, or_, select
 from .database import SessionLocal
@@ -24,10 +24,11 @@ router = APIRouter(prefix="/internal/scan-worker", tags=["internal scan worker"]
 
 
 def verify_image_identity(payload, output):
-    """Reject evidence contradicting an immutable submitted image reference."""
+    """Verify immutable identities and return whether the reported evidence is complete."""
+    from .helm_coverage import admitted_assessments, bind_job_handoff, coverage_gaps
     result = output / "portal-result.json"
     if not result.is_file():
-        return
+        return not payload.get("helm_assessment_required") and not admitted_assessments(payload)
     data = json.loads(result.read_text(encoding="utf-8"))
     pinned = {reference: reference.rsplit("@", 1)[1]
               for reference in str(payload.get("image_list") or "").splitlines()
@@ -46,6 +47,9 @@ def verify_image_identity(payload, output):
             actual = str(finding["image_digest"]).rsplit("@", 1)[-1]
             if actual != embedded:
                 raise ValueError("Evidence contains conflicting image digest identities")
+    overview = data.get("service_overview") or {}
+    bind_job_handoff(overview, payload, data.get("sbom_images") or [])
+    return data.get("complete") is not False and not coverage_gaps(overview)
 
 
 def _valid_token(value):
@@ -91,12 +95,16 @@ def _identity(value):
 
 
 @router.post("/claim")
-def claim(payload: dict, worker_id: str = Depends(authenticated)):
+def claim(payload: dict, worker_id: str = Depends(authenticated), response: Response = None):
     worker = str(payload.get("worker_id", ""))
     if not worker or len(worker) > 120:
         raise HTTPException(422, "Invalid worker identity")
     if _identity(worker_id) and worker != worker_id:
         raise HTTPException(403, "Worker identity differs from credential")
+    if response is not None:
+        response.headers['Cache-Control'] = 'private, no-store'
+    if payload.get('helm_assessment_values') is True:
+        return jobs.claim(worker, helm_assessment_values=True)
     return jobs.claim(worker)
 
 
@@ -272,7 +280,7 @@ def _ingest_one():
                 failure = json.loads((output / "scan-failure.json").read_text(encoding="utf-8"))
                 phase = jobs.sanitize_diagnostic(failure.get("phase", "unknown"), 64)
                 raise ValueError(f"Required scanner phase {phase} failed (exit {failure.get('exit_code', 'unknown')}); evidence retained")
-            verify_image_identity(payload, output)
+            evidence_complete = verify_image_identity(payload, output)
             if payload.get("definition_component"):
                 from .definition_routes import finalize_definition_result
                 from .definition_acquisition import _collect_helm_source_files
@@ -323,7 +331,7 @@ def _ingest_one():
                 db.refresh(row, with_for_update=True)
                 if row.status == "cancelled":
                     return
-            status = "complete" if (project_complete and payload.get("returncode") == 0
+            status = "complete" if (evidence_complete and project_complete and payload.get("returncode") == 0
                                     and summary.get("status", "complete") == "complete"
                                     and not summary.get("skipped_images")
                                     and not summary.get("skipped_charts")) else "incomplete"
@@ -346,6 +354,9 @@ def _ingest_one():
                                                   "finished_at": jobs.now().isoformat()})
         (main.PUBLIC_JOB_ROOT / job_id / "input.tar.gz").unlink(missing_ok=True)
         final = jobs.DurableJobs().get(job_id, {})
+        if final.get("helm_values_configured") and not (main.PUBLIC_JOB_ROOT / job_id / "retained-chart.tgz").is_file():
+            from .helm_assessment_values import PRIVATE_INPUT
+            (main.PUBLIC_JOB_ROOT / job_id / PRIVATE_INPUT).unlink(missing_ok=True)
         if final.get("definition_context"):
             from .definition_routes import complete_scan
             complete_scan(job_id, final)

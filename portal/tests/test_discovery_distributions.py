@@ -7,12 +7,16 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from app.discovery_models import DiscoveryConfirmation, DiscoveryDistributionScan, DiscoveryInventory
-from app.discovery_distributions import _catalog, _selection
+from app.discovery_models import DiscoveryConfirmation, DiscoveryDistribution, DiscoveryDistributionScan, DiscoveryInventory
+from app.discovery_distributions import _catalog, _selection, digest
 from app.durable_jobs import DurableJob
 from app.models import Group, Service, ServiceGroup
 from app.scan_coordination import ScanJob
 from test_discovery_routes import api, post, scoped_auth, stub_packaged_intelligence_startup
+
+
+def exact_receipt(component_id, root_id):
+    return dict(component_id=component_id, root_id=root_id, status='exact', coverage='complete', complete=True, images=[])
 
 
 @pytest.fixture
@@ -28,6 +32,7 @@ def candidate(api):
             provenance=[dict(path='values.yaml', enabled=source_enabled, reference='oci://registry.test/' + chart,
                              version='1.2.3', chart_sha256='a' * 64, chart_digest_kind='archive')]))
         graph['edges'].append(dict(kind='declares', source='product', target=chart))
+    graph['helm_assessments'] = [exact_receipt(key, 'product') for key in ('one', 'two')]
     graph['nodes'].append(dict(id='dependency', root_id='product', kind='HelmDependency', name='cache',
         state='resolved', provenance=[dict(path='Chart.yaml', enabled=True, condition='cache.enabled',
         version='2.1', chart_sha256='c'*64, chart_digest_kind='tree')]))
@@ -69,6 +74,7 @@ def test_library_roots_are_evidence_not_selectable_deployments():
        diagnostics=[dict(code='helm_library_chart', root_id='library', blocking=False)])
     confirmation = SimpleNamespace(id='confirmed', root_ids=['application', 'library'], acknowledge_partial=False)
     item = SimpleNamespace(id='inventory', inventory=graph, source_hash='source', content_hash='content')
+    graph['helm_assessments'] = [exact_receipt('application', 'application')]
     assert [chart['id'] for chart in _catalog(graph, set(confirmation.root_ids))] == ['application']
     selection = _selection(1, 'Release', confirmation, item, ['application'])
     assert selection['images'] == ['app:1']
@@ -130,6 +136,7 @@ def test_shared_nested_release_needs_one_selected_owner(candidate):
     graph = item.inventory
     child = dict(graph['nodes'][0], id='nested', name='nested', kind='HelmRelease')
     graph['nodes'].append(child)
+    graph['helm_assessments'].append(exact_receipt('nested', 'product'))
     # Both chart owners declare the same intermediate workload. A separate
     # root declaration and a reference edge must not override their ownership.
     graph['edges'].extend([dict(source='shared', target='nested', kind='declares'),
@@ -194,6 +201,20 @@ def test_only_verified_enabled_chart_and_dependency_sources_can_be_saved(candida
     issue.update(code='unresolved_image_reference', component_id='shared')
     with pytest.raises(HTTPException, match='unresolved_image_reference'):
         _selection(1, 'Release', confirmation, item, ['one'])
+
+
+def test_historical_chart_distribution_requires_an_assessment_before_scanning(candidate):
+    client, db, _ = candidate
+    saved = save(client, ['one']).json()['distribution']
+    selection = deepcopy(db.get(DiscoveryDistribution, saved['id']).selection)
+    selection.pop('helm_assessments')
+    row = DiscoveryDistribution(id='historical', confirmation_id='confirmed', service_id=1, name='Historical release',
+                                selection=selection, selection_digest=digest(selection))
+    db.add(row)
+    db.commit()
+    response = client.post(BASE + '/historical/scan', json={'csrf_token': 'csrf'})
+    assert response.status_code == 409 and 'exact Helm assessments' in response.json()['detail']
+    assert not db.scalar(select(DiscoveryDistributionScan))
 
 
 def test_distribution_scan_uses_frozen_occurrences_recovers_and_can_be_reassessed(candidate, monkeypatch):

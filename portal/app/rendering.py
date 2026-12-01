@@ -28,12 +28,13 @@ from .scanner_errors import (ScannerDiagnostic, scanner_failure_message, scanner
 
 
 class RendererError(RuntimeError):
-    def __init__(self, message, *, value_paths=(), infrastructure=False, reason=None, scanner_diagnostic=None):
+    def __init__(self, message, *, value_paths=(), infrastructure=False, reason=None, scanner_diagnostic=None, template_location=None):
         super().__init__(message)
         self.value_paths = list(value_paths)
         self.infrastructure = infrastructure
         self.reason = reason
         self.scanner_diagnostic = scanner_diagnostic
+        self.template_location = template_location
 
 
 def renderer_failure_reason(stderr):
@@ -303,10 +304,17 @@ def _execute(tool, command, privileges, timeout, max_output, check_cancelled):
                     scanner_failure_message(reason), infrastructure=infrastructure, reason=reason,
                     scanner_diagnostic=ScannerDiagnostic(tool, process.returncode, diagnostic),
                 )
+            location = re.search(r"(?:execution error at \(|template: )([A-Za-z0-9_./-]{1,250}):(\d{1,8}):\d+", diagnostic)
+            template_location = None
+            if tool == "helm" and location:
+                path = PurePosixPath(location[1])
+                if not path.is_absolute() and ".." not in path.parts and "templates" in path.parts:
+                    template_location = (path.as_posix(), int(location[2]))
             raise RendererError("Worker isolation is unavailable; check the host AppArmor and seccomp profiles"
                                 if infrastructure else "Offline tool failed; review the supplied inputs",
                                 value_paths=() if infrastructure else missing_value_paths(diagnostic),
                                 infrastructure=infrastructure,
+                                template_location=template_location,
                                 reason=None if infrastructure else renderer_failure_reason(diagnostic))
         try:
             stdout = outputs["stdout"].read().decode("utf-8", errors="strict")
@@ -430,10 +438,7 @@ def helm_template(chart_root, *, source_root=None, release="cats", namespace="de
         return isolated_runner("helm", args, staging, timeout=timeout, max_output=max_output, check_cancelled=check_cancelled)
 
 
-def render_action(tool, args, cwd, *, check_cancelled=None, include_crds=True, restrict_source=True, max_output=None):
-    """Adapt native argument lists to the same source-only rendering action."""
-    if tool != "helm":
-        return isolated_runner(tool, args, cwd, max_output=max_output, check_cancelled=check_cancelled)
+def _helm_options(args, cwd, include_crds):
     if len(args) < 3 or args[0] != "template":
         raise RendererError("Expected Helm template release chart")
     options = {"release": args[1], "namespace": "default", "values": [],
@@ -460,8 +465,61 @@ def render_action(tool, args, cwd, *, check_cancelled=None, include_crds=True, r
     # Resolve relative values against the caller, then copy only the selected files.
     options["values"] = [Path(value) if Path(value).is_absolute() else Path(cwd) / value
                          for value in options["values"]]
+    return options
+
+
+def render_action(tool, args, cwd, *, check_cancelled=None, include_crds=True, restrict_source=True, max_output=None):
+    """Adapt native argument lists to the same source-only rendering action."""
+    if tool != "helm":
+        return isolated_runner(tool, args, cwd, max_output=max_output, check_cancelled=check_cancelled)
+    options = _helm_options(args, cwd, include_crds)
     return helm_template(args[2], source_root=cwd if restrict_source else None,
                          check_cancelled=check_cancelled, max_output=max_output, **options)
+
+
+def assess_helm_action(args, cwd, runner, *, check_cancelled=None, restrict_source=True, private_values=(), action_root=None,
+                       service_catalog=False, observe_secrets=None):
+    """Apply the shared chart assessment to a scanner or discovery render callback."""
+    from .helm_assessment import assess_helm
+
+    options = _helm_options(args, cwd, False)
+    base = Path(cwd).resolve()
+    chart = base / args[2]
+    if restrict_source and any(not path.resolve().is_relative_to(base) for path in (chart, *options["values"])):
+        raise RendererError("Helm input is outside the action source")
+    # Authorize chart-selected files against the original source boundary.
+    # Only the caller can add private, explicitly selected layers after this check.
+    if private_values:
+        args = [*args, *(part for path in private_values for part in ("-f", str(path)))]
+        options["values"].extend(private_values)
+    workdir = action_root or cwd
+    last_failure = None
+
+    def attempt(synthetic):
+        nonlocal last_failure
+        try:
+            if synthetic:
+                with tempfile.TemporaryDirectory(prefix=".cats-assess-", dir=workdir if restrict_source else None) as scratch:
+                    layer = Path(scratch) / "defaults.json"
+                    layer.write_text(json.dumps(synthetic), encoding="utf-8")
+                    output = runner("helm", [*args[:3], "-f", str(layer), *args[3:]], workdir)
+            else:
+                output = runner("helm", args, workdir)
+            return output if isinstance(output, dict) else {"stdout": output}
+        except RendererError as exc:
+            last_failure = exc
+            raise
+
+    result = assess_helm(chart, attempt if runner is not None else None, values=options["values"],
+                         set_values=options["set_values"], set_typed=options["set_typed"], check_cancelled=check_cancelled,
+                         service_catalog=service_catalog, observe_secrets=observe_secrets)
+    if result["assessment"]["status"] == "static" and result["assessment"]["attempts"]:
+        invalidate = getattr(runner, "invalidate_last", None)
+        if callable(invalidate):
+            invalidate()
+    if last_failure and result["assessment"]["status"] == "static":
+        result["render_failure"] = last_failure
+    return result
 
 
 def main(argv=None):
@@ -469,6 +527,10 @@ def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--assessment-output", type=Path)
+    parser.add_argument("--chart-name")
+    parser.add_argument("--chart-instance")
+    parser.add_argument("--static-only", action="store_true")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
     try:
@@ -479,7 +541,45 @@ def main(argv=None):
         args = options.arguments
         if args and args[0] == "helm":
             args = args[1:]
-        result = render_action("helm", args, Path.cwd(), include_crds=False, restrict_source=False)
+        if options.assessment_output is None:
+            result = render_action("helm", args, Path.cwd(), include_crds=False, restrict_source=False)
+        else:
+            def native(tool, args, cwd):
+                return render_action(tool, args, cwd, include_crds=False, restrict_source=False)
+
+            operator_dir = os.environ.get("CATS_HELM_OPERATOR_VALUES_DIR")
+            private = sorted(Path(operator_dir).glob("*.yaml")) if operator_dir else []
+            if operator_dir and not private:
+                raise RendererError("Selected Helm values are unavailable")
+            result = assess_helm_action(args, Path.cwd(), None if options.static_only else native,
+                                       restrict_source=True, private_values=private)
+            record = dict(result["assessment"], chart=options.chart_name, chart_identity=result["assessment"]["chart"],
+                          chart_instance_id=options.chart_instance)
+            from .helm_assessment_rules import SENSITIVE, public_boolean_setting
+            selected = _helm_options(args, Path.cwd(), False)
+            assignments = (*selected["set_values"], *selected["set_typed"])
+            declared_paths = {path for layer in record["overrides"].get("layers", []) for path in layer["paths"]}
+            replayable = all(public_boolean_setting(setting) and setting.partition("=")[0] in declared_paths
+                             for setting in assignments)
+            if operator_dir or selected["values"] or not replayable:
+                record["private_operator_values"] = True
+            if result["stdout"]:
+                from .helm_assessment_rules import documents
+                def contains_secret(value):
+                    if isinstance(value, list):
+                        return any(contains_secret(item) for item in value)
+                    if not isinstance(value, dict):
+                        return False
+                    if value.get("kind") == "Secret" and (value.get("data") or value.get("stringData")):
+                        return True
+                    if value.get("kind") == "ConfigMap" and any(SENSITIVE.search(str(key)) for key in (value.get("data") or {})):
+                        return True
+                    if "value" in value and SENSITIVE.search(str(value.get("name", ""))):
+                        return True
+                    return any(contains_secret(item) for item in value.values())
+                if contains_secret(documents(result["stdout"])):
+                    record["sensitive_render"] = True
+            options.assessment_output.write_text(json.dumps(record), encoding="utf-8")
         sys.stdout.write(result["stdout"])
         return 0
     except (RendererError, OSError) as exc:

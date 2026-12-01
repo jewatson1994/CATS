@@ -17,7 +17,7 @@ Usage:
   cats evaluate --source PREPARED_DIR --output RESULTS_DIR
   cats patch --input EVALUATION_DIR --output PATCH_DIR [--config PATCH_CONFIG]
   cats push assessment --input PORTAL_RESULT_JSON
-  cats submit (--reference REGISTRY_REFERENCE | --file ARTIFACT) --key SUBMISSION_KEY [--version SERVICE_VERSION]
+  cats submit (--reference REGISTRY_REFERENCE | --file ARTIFACT) --key SUBMISSION_KEY [--version SERVICE_VERSION] [--values-file FILE ...]
   cats push patch --input PATCH_RESULT_JSON
   cats push logs --input SCANNER_PHASE_JOURNAL_DIRECTORY
 EOF
@@ -59,6 +59,11 @@ parse_dirs() {
 
 copy_source() {
   local source="$1" output="$2" item
+  if [ -n "${CATS_HELM_OPERATOR_VALUES_DIR:-}" ]; then
+    source "$SCRIPT_DIR/helm-render-helpers.sh"
+    helm_copy_assessment_source "$source" "$output"
+    return
+  fi
   # The standard CI layout uses SOURCE/.cats as OUTPUT. Copy only the source
   # entries, explicitly excluding that output directory to avoid recursion.
   for item in "$source"/* "$source"/.[!.]* "$source"/..?*; do
@@ -75,6 +80,8 @@ prepare() {
   source="${parsed[0]}"; output="${parsed[1]}"
   copy_source "$source" "$output"
   cd "$output"
+  # Evaluate regenerates private graph entries from the supplied chart sources.
+  trap 'rm -rf -- .cats-helm-graph/inline-values; rm -f -- .cats-helm-entries.jsonl helm-image-rendered/*.yaml' EXIT
   export CI_PROJECT_DIR="$output"
   export CATS_SCANNING_ROOT="${CATS_SCANNING_ROOT:-/opt/cats/scanning}"
   bash "$SCRIPT_DIR/prepare-inputs.sh"
@@ -103,6 +110,7 @@ evaluate() {
   export DOCKLE_IMAGE_CONFIG_SCAN_ENABLED="${DOCKLE_IMAGE_CONFIG_SCAN_ENABLED:-false}"
   export REPORT_RAW_FINDINGS="${REPORT_RAW_FINDINGS:-false}"
   cd "$input"
+  trap 'rm -rf -- helm-rendered helm-image-rendered trivy-results/charts .cats-helm-graph; rm -f -- .cats-helm-graph.json .cats-helm-entries.jsonl' EXIT
 
   if yq -e '(.images // [] | length > 0)' images.yml >/dev/null 2>&1; then
     bash "$SCRIPT_DIR/generate-sboms.sh"
@@ -118,11 +126,11 @@ evaluate() {
 
   mkdir -p "$output"
   if [ "$output" != "$input" ]; then
-    for directory in results sboms trivy-results helm-rendered; do
+    for directory in results sboms trivy-results; do
       [ -d "$directory" ] && cp -a "$directory" "$output/" || true
     done
     for file in skipped_images.txt skipped_charts.txt configuration-skipped.txt \
-      helm-render-warnings.json helm-discovery.jsonl configuration-scan-status.json results-export.tar.gz; do
+      helm-render-warnings.json helm-discovery.jsonl helm-assessments.json configuration-scan-status.json results-export.tar.gz; do
       [ -f "$file" ] && cp -f "$file" "$output/" || true
     done
     cp -f portal-result.json "$output/portal-result.json"
@@ -160,6 +168,10 @@ push_result() {
 
 command="${1:-}"
 shift || true
+if [[ "$command" =~ ^(prepare|evaluate)$ && -n "${CATS_HELM_OPERATOR_VALUES_DIR:-}" ]]; then
+  CATS_HELM_OPERATOR_VALUES_DIR="$(cd "$CATS_HELM_OPERATOR_VALUES_DIR" && pwd -P)" || exit 1
+  export CATS_HELM_OPERATOR_VALUES_DIR
+fi
 if [[ "$command" =~ ^(prepare|evaluate|patch)$ ]] && [[ -n "${CATS_COMPONENT_LOG_SPOOL:-}" ]]; then
   phase_journal="$CATS_COMPONENT_LOG_SPOOL"
   [[ "$phase_journal" = /* ]] || phase_journal="$PWD/$phase_journal"
@@ -170,8 +182,8 @@ if [[ "$command" =~ ^(prepare|evaluate|patch)$ ]] && [[ -n "${CATS_COMPONENT_LOG
 fi
 case "$command" in
   version) [ "$#" -eq 0 ] || { usage; exit 2; }; version ;;
-  prepare) prepare "$@" ;;
-  evaluate) evaluate "$@" ;;
+  prepare) (prepare "$@") ;;
+  evaluate) (evaluate "$@") ;;
   submit) exec python3 "$SCRIPT_DIR/submit-artifact.py" "$@" ;;
   patch) patch "$@" ;;
   push)

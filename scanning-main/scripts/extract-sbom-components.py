@@ -96,7 +96,7 @@ def normalize(artifact, image, digest, sbom_name, source, graph=None, image_iden
     return result
 
 
-def main(root: Path, output: Path) -> None:
+def main(root: Path, output: Path, images_only=False) -> None:
     components = []
     images = []
     for path in sorted(root.glob("*.json")):
@@ -122,6 +122,9 @@ def main(root: Path, output: Path) -> None:
             elif isinstance(sbom.get("packages"), list):
                 artifacts, source = sbom["packages"], "SPDX"
             else:
+                continue
+            if images_only:
+                images.append(image)
                 continue
             edges = []
             if source == "CycloneDX":
@@ -164,8 +167,11 @@ def main(root: Path, output: Path) -> None:
                     components.append(row)
         except (OSError, ValueError, UnicodeError):
             continue
-    output.write_text(json.dumps({"components": components, "images": sorted(set(images))}), encoding="utf-8")
+    if images_only:
+        print(json.dumps(sorted(set(images))))
+    else:
+        output.write_text(json.dumps({"components": components, "images": sorted(set(images))}), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    main(Path(sys.argv[1]), Path(sys.argv[2]), "--images-only" in sys.argv[3:])
