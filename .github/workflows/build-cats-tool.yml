@@ -6,6 +6,9 @@ on:
   pull_request:
     paths:
       - "runtime-agent/**"
+      - "deploy/helm/cats/**"
+      - "deploy/discovery-seccomp.json"
+      - "portal/tests/test_helm_deployment.py"
       - "cats-image/**"
       - "cats-scanner/**"
       - "portal/app/runtime*.py"

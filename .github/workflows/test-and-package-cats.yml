@@ -33,6 +33,16 @@ jobs:
           python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py
           python -m pytest --noconftest -q portal/tests/test_runtime_collector.py
           python runtime-agent/tests/test_chart.py
+      - name: Verify and package the CATS deployment chart
+        run: |
+          helm lint --strict deploy/helm/cats
+          python -m pytest --noconftest -q portal/tests/test_helm_deployment.py
+          helm package deploy/helm/cats --destination "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cats-deployment-chart
+          path: ${{ runner.temp }}/cats-*.tgz
+          if-no-files-found: error
       - name: Verify portal enrollment, runtime discovery and release approval
         working-directory: portal
         run: |

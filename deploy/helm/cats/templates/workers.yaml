@@ -1,0 +1,120 @@
+{{- $full := eq .Values.mode "full" }}
+{{- $workers := list "polling-worker" "replica-audit-reporter" }}
+{{- if $full }}
+{{- $workers = list "settings-worker" "polling-worker" "security-data-worker" "risk-worker" "export-worker" "audit-forward-worker" "intelligence-importer" }}
+{{- end }}
+{{- $modules := dict "security-data-worker" "daily_security_data" }}
+{{- $memory := dict "polling-worker" "4Gi" "settings-worker" "1Gi" "security-data-worker" "2Gi" "risk-worker" "1Gi" "export-worker" "1Gi" "intelligence-importer" "2Gi" }}
+{{- range $component := $workers }}
+{{- $import := eq $component "intelligence-importer" }}
+{{- $audit := has $component (list "audit-forward-worker" "replica-audit-reporter") }}
+{{- $name := printf "%s-%s" (include "cats.fullname" $) $component }}
+{{- if $import }}
+{{- /* Jobs have immutable pod templates. Give each upgrade a fresh import. */}}
+{{- $name = printf "%s-intel-import-%d" (include "cats.fullname" $) $.Release.Revision }}
+{{- end }}
+{{- $module := get $modules $component | default (replace "-" "_" $component) }}
+{{- $context := dict "root" $ "component" $component "full" $full "audit" $audit "import" $import }}
+{{- $mounts := include "cats.workerMounts" $context | trim }}
+{{- $resources := dict }}
+{{- with get $memory $component }}
+{{- $resources = dict "limits" (dict "cpu" "1" "memory" .) }}
+{{- end }}
+{{- with get ($.Values.workerResources | default dict) $component }}
+{{- $resources = mergeOverwrite $resources . }}
+{{- end }}
+---
+apiVersion: {{ ternary "batch/v1" "apps/v1" $import }}
+kind: {{ ternary "Job" "Deployment" $import }}
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  {{- if $import }}
+  backoffLimit: 3
+  {{- else }}
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/component: {{ $component }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "cats.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $component }}
+    spec:
+      {{- include "cats.podSpec" $ | nindent 6 }}
+      {{- if has $component (list "polling-worker" "settings-worker") }}
+      # The pod's init process reaps orphaned subprocesses, as in Compose.
+      shareProcessNamespace: true
+      {{- end }}
+      {{- if $import }}
+      restartPolicy: Never
+      {{- end }}
+      {{- if and $full (has $component (list "polling-worker" "export-worker")) }}
+      securityContext:
+        supplementalGroups: [10003]
+      {{- end }}
+      initContainers:
+        {{- include "cats.waitForPortal" $ | nindent 8 }}
+      containers:
+        - name: {{ $component }}
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["python", "-B", "-u", "-m", "app.{{ $module }}"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile: {type: RuntimeDefault}
+            capabilities:
+              drop: ["ALL"]
+            {{- if $audit }}
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            {{- end }}
+          env:
+            {{- include "cats.workerEnv" $context | nindent 12 }}
+          {{- with $resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if not $audit }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq $component "polling-worker" }}
+            - name: verification
+              mountPath: /var/cache/cats-polling
+            {{- end }}
+            {{- with $mounts }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+      {{- if not $audit }}
+      volumes:
+        - name: tmp
+          {{- if has $component (list "polling-worker" "settings-worker") }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if eq $component "polling-worker" }}
+        - name: verification
+          emptyDir: {}
+        {{- end }}
+        {{- if $mounts }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "cats.claim" $ }}
+        {{- end }}
+      {{- end }}
+{{- end }}

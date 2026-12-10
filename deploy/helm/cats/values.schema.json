@@ -1,0 +1,185 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CATS deployment values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mode", "existingSecret", "bootstrapUsername", "image", "nodeSelector",
+    "database", "intelligenceDatabase", "persistence", "ingress",
+    "secureCookies", "actionWorkers", "workerResources"
+  ],
+  "properties": {
+    "global": { "type": "object" },
+    "mode": { "enum": ["full", "replica"] },
+    "existingSecret": { "$ref": "#/definitions/dnsName" },
+    "bootstrapUsername": { "$ref": "#/definitions/nonemptyString" },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pullPolicy"],
+      "properties": {
+        "repository": { "type": "string" },
+        "reference": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      },
+      "anyOf": [
+        { "required": ["repository"], "properties": { "repository": { "minLength": 1 } } },
+        { "required": ["reference"], "properties": { "reference": { "minLength": 1 } } }
+      ]
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": { "name": { "$ref": "#/definitions/dnsName" } }
+      }
+    },
+    "nodeSelector": { "$ref": "#/definitions/stringMap" },
+    "database": { "$ref": "#/definitions/database" },
+    "intelligenceDatabase": { "$ref": "#/definitions/database" },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accessModes", "size"],
+      "properties": {
+        "existingClaim": { "$ref": "#/definitions/optionalDnsName" },
+        "storageClass": { "$ref": "#/definitions/optionalDnsName" },
+        "accessModes": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "enum": ["ReadWriteMany", "ReadWriteOnce"] }
+        },
+        "size": { "$ref": "#/definitions/quantity" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "$ref": "#/definitions/optionalDnsName" },
+        "portalHost": { "$ref": "#/definitions/optionalIngressHost" },
+        "ociHost": { "$ref": "#/definitions/optionalIngressHost" },
+        "tlsSecret": { "$ref": "#/definitions/optionalDnsName" },
+        "trustedProxyIPs": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-fA-F:.]+(/[0-9]{1,3})?$" }
+        },
+        "annotations": { "$ref": "#/definitions/stringMap" }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "required": ["portalHost", "ociHost", "tlsSecret", "trustedProxyIPs"],
+        "properties": {
+          "portalHost": { "minLength": 1 },
+          "ociHost": { "minLength": 1 },
+          "tlsSecret": { "minLength": 1 },
+          "trustedProxyIPs": { "minItems": 1 }
+        }
+      }
+    },
+    "ociHostname": { "type": "string" },
+    "secureCookies": { "type": "boolean" },
+    "discoveryGitlabSources": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 4096,
+        "pattern": "^https://([A-Za-z0-9][A-Za-z0-9.-]*|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?(/([A-Za-z0-9_][A-Za-z0-9._-]*/)+[A-Za-z0-9_][A-Za-z0-9._-]*)?/?$"
+      }
+    },
+    "actionWorkers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "seccompProfile": {
+          "type": "string",
+          "not": { "pattern": "(^/|(^|/)\\.\\.(/|$))" }
+        },
+        "appArmorProfile": { "type": "string" },
+        "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "registryAuthSecret": { "$ref": "#/definitions/optionalDnsName" },
+        "patchDockerSocket": { "type": "string", "pattern": "^$|^/.+$" }
+      }
+    },
+    "workerResources": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/definitions/resources" }
+    }
+  },
+  "allOf": [
+    { "properties": { "database": { "$ref": "#/definitions/databaseEndpoint" } } },
+    {
+      "if": { "properties": { "mode": { "const": "full" } } },
+      "then": {
+        "properties": {
+          "intelligenceDatabase": { "$ref": "#/definitions/databaseEndpoint" },
+          "actionWorkers": {
+            "if": { "properties": { "enabled": { "const": true } } },
+            "then": {
+              "required": ["seccompProfile"],
+              "properties": { "seccompProfile": { "minLength": 1 } }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "nonemptyString": { "type": "string", "minLength": 1 },
+    "stringMap": { "type": "object", "additionalProperties": { "type": "string" } },
+    "dnsName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "optionalDnsName": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/dnsName" }] },
+    "optionalIngressHost": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^$|^(\\*\\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "quantity": {
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        { "type": "string", "pattern": "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([numkMGTPE]|[KMGTPE]i|[eE][+-]?[0-9]+)?$" }
+      ]
+    },
+    "resourceList": { "type": "object", "additionalProperties": { "$ref": "#/definitions/quantity" } },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": { "$ref": "#/definitions/resourceList" },
+        "limits": { "$ref": "#/definitions/resourceList" }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "name", "username", "port"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/nonemptyString" },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "name": { "$ref": "#/definitions/nonemptyString" },
+        "username": { "$ref": "#/definitions/nonemptyString" },
+        "size": { "$ref": "#/definitions/quantity" },
+        "storageClass": { "$ref": "#/definitions/optionalDnsName" },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "databaseEndpoint": {
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "required": ["image", "size"] },
+      "else": { "required": ["host"], "properties": { "host": { "minLength": 1 } } }
+    }
+  }
+}

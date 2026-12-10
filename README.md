@@ -23,6 +23,7 @@ Packaging uses Python's standard library and includes no images by default. Tran
 
 | Deployment | Configuration |
 | --- | --- |
+| Kubernetes main or replica | [CATS Helm chart and installation guide](deploy/helm/cats/README.md) |
 | Main with HTTPS ingress | [templates/compose.main.yaml](templates/compose.main.yaml) and [main.env.example](templates/main.env.example) |
 | Replica with HTTPS ingress | [templates/compose.replica.yaml](templates/compose.replica.yaml) and [replica.env.example](templates/replica.env.example) |
 | Local main stack using HTTP | [templates/compose.local.yaml](templates/compose.local.yaml) and [local.env.example](templates/local.env.example) |

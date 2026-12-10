@@ -1,0 +1,7 @@
+apiVersion: v2
+name: cats
+description: Continuous Assessment & Tracking System portal, OCI proxy and durable workers
+type: application
+version: 0.1.0
+appVersion: "88ca68c73d4b5ba38a607931ecfe7b2aefec1290"
+kubeVersion: ">=1.31.0-0"
