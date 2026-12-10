@@ -5,7 +5,10 @@ set -uo pipefail
 IMAGE_ONLY=""
 IMAGE_STATE_DIR=""
 if [ "$#" -gt 0 ]; then
-  [ "$#" -eq 3 ] && [ "$1" = --image ] || { echo "Usage: $0 [--image IMAGE EVIDENCE_DIRECTORY]" >&2; exit 2; }
+  if [ "$#" -ne 3 ] || [ "$1" != --image ]; then
+    echo "Usage: $0 [--image IMAGE EVIDENCE_DIRECTORY]" >&2
+    exit 2
+  fi
   IMAGE_ONLY="$2"
   IMAGE_STATE_DIR="$3"
 fi
@@ -88,6 +91,13 @@ is_true() {
   esac
 }
 
+configuration_scans_enabled() {
+  is_true "$TRIVY_CONFIG_SCAN_ENABLED" ||
+    is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" ||
+    is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" ||
+    is_true "$HELM_SCAN_ENABLED"
+}
+
 values_files() {
   if [ -n "${HELM_VALUES_FILES:-}" ]; then
     printf '%s\n' "$HELM_VALUES_FILES" | tr ':' '\n'
@@ -123,17 +133,30 @@ update_chart_graph_status() {
   local chart_id="$1" chart_path="$2" status="$3" stage="$4" reason="${5:-}" rendered="${6:-}"
   [ -s "$GRAPH_OUTPUT" ] || return 0
   local next_file="${GRAPH_OUTPUT}.next"
-  jq --arg id "$chart_id" --arg path "$chart_path" --arg status "$status" --arg stage "$stage" --arg reason "$reason" --arg rendered "$rendered" \
-    '(.charts // []) |= map(if (($id != "" and .chart_id == $id) or ($id == "" and .path == $path)) then .status=$status | .render_stage=$stage | (if $reason != "" then .render_error=$reason else . end) | (if $rendered != "" then .rendered_manifest=$rendered else . end) else . end)' \
-    "$GRAPH_OUTPUT" > "$next_file" 2>/dev/null && mv "$next_file" "$GRAPH_OUTPUT"
+  jq --arg id "$chart_id" --arg path "$chart_path" --arg status "$status" \
+    --arg stage "$stage" --arg reason "$reason" --arg rendered "$rendered" '
+      (.charts // []) |= map(
+        if ($id != "" and .chart_id == $id) or ($id == "" and .path == $path) then
+          .status = $status
+          | .render_stage = $stage
+          | if $reason != "" then .render_error = $reason else . end
+          | if $rendered != "" then .rendered_manifest = $rendered else . end
+        else . end
+      )
+    ' "$GRAPH_OUTPUT" > "$next_file" 2>/dev/null && mv "$next_file" "$GRAPH_OUTPUT"
 }
 
 update_chart_graph_dependencies() {
   local chart_id="$1" status="$2" next_file="${GRAPH_OUTPUT}.next"
   [ -n "$chart_id" ] && [ -s "$GRAPH_OUTPUT" ] || return 0
-  jq --arg id "$chart_id" --arg status "$status" \
-    '(.references // []) |= map(if .parent_chart == $id and .discovery_method == "Chart.yaml dependency" and .resolution_status == "DECLARED_DEPENDENCY" then .resolution_status=$status else . end)' \
-    "$GRAPH_OUTPUT" > "$next_file" 2>/dev/null && mv "$next_file" "$GRAPH_OUTPUT"
+  jq --arg id "$chart_id" --arg status "$status" '
+    (.references // []) |= map(
+      if .parent_chart == $id and .discovery_method == "Chart.yaml dependency"
+          and .resolution_status == "DECLARED_DEPENDENCY" then
+        .resolution_status = $status
+      else . end
+    )
+  ' "$GRAPH_OUTPUT" > "$next_file" 2>/dev/null && mv "$next_file" "$GRAPH_OUTPUT"
 }
 
 merge_policy_findings() {
@@ -144,7 +167,7 @@ merge_policy_findings() {
 }
 
 write_status() {
-  local complete=true
+  local enabled=false complete=true
   local checks_mode="update_allowed"
   if is_true "$TRIVY_SKIP_CHECK_UPDATE"; then
     if [ -d "${TRIVY_CACHE_DIR}/policy/content" ]; then
@@ -157,9 +180,10 @@ write_status() {
      { is_true "$TRIVY_CONFIG_SCAN_ENABLED" || is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED"; }; then
     echo "Trivy checks: no offline policy cache; configuration scans fall back to embedded checks (check updates disabled)." >&2
   fi
+  configuration_scans_enabled && enabled=true
   [ "$FAILURES" -eq 0 ] && [ "$HELM_SKIPPED" -eq 0 ] || complete=false
   jq -n \
-    --argjson enabled "$(if is_true "$TRIVY_CONFIG_SCAN_ENABLED" || is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$HELM_SCAN_ENABLED"; then echo true; else echo false; fi)" \
+    --argjson enabled "$enabled" \
     --argjson complete "$complete" \
     --argjson source_requested "$SOURCE_REQUESTED" \
     --argjson source_succeeded "$SOURCE_SUCCEEDED" \
@@ -191,6 +215,8 @@ finish() {
   local finding_count
   finding_count="$(jq 'length' "$POLICY_FINDINGS_FILE")" || return 1
   echo "Configuration scan summary: ${finding_count} finding(s); ${FAILURES} incomplete target(s)."
+  # Chart skips mark status incomplete. Strict mode fails the phase for the
+  # target failures counted by record_failure.
   if [ "$FAILURES" -gt 0 ] && is_true "$TRIVY_CONFIG_STRICT"; then
     return 1
   fi
@@ -482,8 +508,10 @@ discover_local_components() {
 }
 
 process_chart_entry() {
-  local entry_json="$1" path reference name release namespace dependency_mode include_crds framework declared_by declared_enabled
-  local rendered safe chart_name values_file values_error set_value chart_workspace chart_source_identity chart_identity_digest normalized_identity chart_instance_id
+  local entry_json="$1" path reference name chart_name declared_by declared_enabled
+  local chart_workspace chart_source_identity normalized_identity chart_instance_id chart_identity_digest
+  local release namespace dependency_mode include_crds framework values_file values_error set_value
+  local rendered safe
   local -a helm_command
 
   path="$(jq -r '.path // empty' <<< "$entry_json")"
@@ -525,8 +553,12 @@ process_chart_entry() {
 
   normalized_identity="$(chart_identity "$path")"
   chart_instance_id="$(jq -r '.chart_id // empty' <<< "$entry_json" 2>/dev/null || true)"
-  [ -n "$chart_instance_id" ] && normalized_identity="${normalized_identity}|${chart_instance_id}"
-  [ -n "$chart_instance_id" ] || normalized_identity="${normalized_identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json")"
+  if [ -n "$chart_instance_id" ]; then
+    normalized_identity="${normalized_identity}|${chart_instance_id}"
+  else
+    # Catalog and filesystem entries can render one path with different settings.
+    normalized_identity="${normalized_identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json")"
+  fi
   if [ -n "${HELM_PROCESSED_CHARTS[$normalized_identity]:-}" ]; then
     return
   fi
@@ -605,8 +637,17 @@ process_chart_entry() {
     record_chart_failure "$name" "helm template produced no Kubernetes manifests"
     return
   fi
-  jq --arg namespace "$namespace" --arg release "$release" --arg path "$chart_source_identity" --arg root "$path" --argjson crds "$include_crds" --arg instance "$chart_instance_id" \
-    '. + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:$crds, chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
+  jq --arg namespace "$namespace" --arg release "$release" --arg path "$chart_source_identity" \
+    --arg root "$path" --argjson crds "$include_crds" --arg instance "$chart_instance_id" '
+      . + {
+        namespace: $namespace,
+        release: $release,
+        source_chart: $path,
+        render_chart_root: $root,
+        include_crds: $crds,
+        chart_instance_id: $instance
+      }
+    ' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
   update_chart_graph_status "$chart_instance_id" "$path" "Rendered" "helm template" "" "$rendered"
 
   if run_trivy_config helm "${name} (${release})" "$rendered" "$namespace" "$framework"; then
@@ -683,15 +724,10 @@ merge_image_configuration() {
   return "$failed_rc"
 }
 
-if ! is_true "$TRIVY_CONFIG_SCAN_ENABLED" && ! is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" && ! is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" && ! is_true "$HELM_SCAN_ENABLED"; then
-  echo "Trivy configuration and Helm scanning are disabled."
-  finish
-  exit $?
-fi
-
-# A rendered Helm scan is authoritative for charts. Excluding the chart roots
-# from the general source scan avoids reporting each chart rule twice.
-if is_true "$HELM_SCAN_ENABLED"; then
+exclude_helm_paths_from_source_scan() {
+  local configured_chart_path
+  # Rendered charts have their own scan. Exclude their source paths to avoid
+  # reporting each chart rule twice.
   TRIVY_CONFIG_SKIP_DIRS="${TRIVY_CONFIG_SKIP_DIRS} ${HELM_CHART_ROOTS}"
   if [ -f charts.yml ] && command -v yq >/dev/null 2>&1; then
     while IFS= read -r configured_chart_path; do
@@ -699,65 +735,50 @@ if is_true "$HELM_SCAN_ENABLED"; then
         && TRIVY_CONFIG_SKIP_DIRS="${TRIVY_CONFIG_SKIP_DIRS} ${configured_chart_path}"
     done < <(yq -r '.charts[]?.path // ""' charts.yml)
   fi
-fi
+}
 
-for required_tool in base64 bwrap jq python3 sha256sum trivy; do
-  if ! command -v "$required_tool" >/dev/null 2>&1; then
-    record_failure tooling "$required_tool" "Required executable is not installed in the CATScan image"
+check_scan_tools() {
+  local required_tool
+  for required_tool in base64 bwrap jq python3 sha256sum trivy; do
+    if ! command -v "$required_tool" >/dev/null 2>&1; then
+      record_failure tooling "$required_tool" "Required executable is not installed in the CATScan image"
+    fi
+  done
+  if is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" && ! command -v dockle >/dev/null 2>&1; then
+    record_failure tooling dockle "Required executable is not installed in the CATScan image"
   fi
-done
-if is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED" && ! command -v dockle >/dev/null 2>&1; then
-  record_failure tooling dockle "Required executable is not installed in the CATScan image"
-fi
-# The shared action copies retained policies into a private writable cache.
-# Configuration analysis uses embedded checks when no policy cache is retained.
-if [ "$FAILURES" -gt 0 ]; then
-  # Missing scanner executables/cache infrastructure is not a target skip.
-  finish || true
-  exit 1
-fi
+  [ "$FAILURES" -eq 0 ]
+}
 
-if [ -z "$IMAGE_ONLY" ] && [ -n "${CATS_IMAGE_CONFIGURATION_DIR:-}" ]; then
-  # Merge only after tooling validation: incomplete targets are not tooling
-  # failures. Fatal/strict checks still fail the configuration_scan phase.
-  merge_rc=0
-  merge_image_configuration || merge_rc=$?
-  if [ "$merge_rc" -ne 0 ]; then
-    finish || true
-    exit "$merge_rc"
-  fi
-fi
-
-if [ -n "$IMAGE_ONLY" ]; then
+scan_image_configuration() {
+  local image="$1"
+  # Each scanner records incomplete targets so the other scanner can still
+  # collect evidence. A normalizer failure exits the phase from inside the scanner.
   if is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED"; then
-    run_trivy_image_config "$IMAGE_ONLY" || true
+    run_trivy_image_config "$image" || true
   fi
   if is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED"; then
-    run_dockle_image_config "$IMAGE_ONLY" || true
+    run_dockle_image_config "$image" || true
   fi
-  finish
-  exit $?
-fi
+}
 
-if [ -z "${CATS_IMAGE_CONFIGURATION_DIR:-}" ] && \
-   { is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED"; }; then
+scan_listed_images() {
+  local image
   if [ -f final_images.txt ]; then
     while IFS= read -r image; do
       [ -n "$image" ] || continue
-      if is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED"; then
-        run_trivy_image_config "$image" || true
-      fi
-      if is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED"; then
-        run_dockle_image_config "$image" || true
-      fi
+      scan_image_configuration "$image"
     done < final_images.txt
   else
     echo "No final_images.txt found; image configuration scanning is not applicable."
   fi
-fi
+}
 
-if is_true "$TRIVY_CONFIG_SCAN_ENABLED"; then
-  config_paths="$TRIVY_CONFIG_PATHS"
+scan_source_configurations() {
+  local config_paths="$TRIVY_CONFIG_PATHS" source_path
+  local -a source_paths
+  # Upstream jobs supply a configuration directory. Standalone jobs default
+  # to the working tree when the caller leaves the paths unspecified.
   if [ -z "$config_paths" ]; then
     if [ -n "${UPSTREAM_PROJECT_ID:-}" ]; then
       [ -d configuration ] && config_paths="configuration"
@@ -768,85 +789,94 @@ if is_true "$TRIVY_CONFIG_SCAN_ENABLED"; then
 
   if [ -z "$config_paths" ]; then
     record_failure source "configuration inputs" "No source configuration directory was supplied by the upstream pipeline"
-  else
-    read -r -a source_paths <<< "$config_paths"
-    for source_path in "${source_paths[@]}"; do
-      SOURCE_REQUESTED=$((SOURCE_REQUESTED + 1))
-      if [ ! -e "$source_path" ]; then
-        record_failure source "$source_path" "Configuration path does not exist"
-        continue
-      fi
-      if run_trivy_config source "$source_path" "$source_path" "" ""; then
-        SOURCE_SUCCEEDED=$((SOURCE_SUCCEEDED + 1))
-      fi
-    done
+    return
   fi
-fi
+  read -r -a source_paths <<< "$config_paths"
+  for source_path in "${source_paths[@]}"; do
+    SOURCE_REQUESTED=$((SOURCE_REQUESTED + 1))
+    if [ ! -e "$source_path" ]; then
+      record_failure source "$source_path" "Configuration path does not exist"
+      continue
+    fi
+    if run_trivy_config source "$source_path" "$source_path" "" ""; then
+      SOURCE_SUCCEEDED=$((SOURCE_SUCCEEDED + 1))
+    fi
+  done
+}
 
-if is_true "$HELM_SCAN_ENABLED"; then
-  helm_tools_ready=true
+check_helm_tools() {
+  local required_tool
+  local ready=true
   for required_tool in helm yq; do
     if ! command -v "$required_tool" >/dev/null 2>&1; then
       record_chart_failure "tooling:${required_tool}" "Required executable is not installed in the CATScan image"
-      helm_tools_ready=false
+      ready=false
     fi
   done
+  is_true "$ready"
+}
 
-  if ! is_true "$helm_tools_ready"; then
-    finish || true
-    exit 1
+scan_chart_roots() {
+  local discovered_file="${RESULT_ROOT}/discovered-charts.txt"
+  local chart_root discovered_chart chart_yaml chart_path
+  local -a chart_roots
+  : > "$discovered_file"
+  read -r -a chart_roots <<< "$HELM_CHART_ROOTS"
+  for chart_root in "${chart_roots[@]}"; do
+    [ -d "$chart_root" ] || continue
+    while IFS= read -r discovered_chart; do
+      is_vendored_chart "$discovered_chart" \
+        || printf '%s\n' "$discovered_chart" >> "$discovered_file"
+    done < <(find "$chart_root" -type f -name Chart.yaml -print | sort)
+  done
+  sort -u "$discovered_file" -o "$discovered_file"
+  while IFS= read -r chart_yaml; do
+    [ -n "$chart_yaml" ] || continue
+    chart_path="$(dirname "$chart_yaml")"
+    process_chart_entry "$(jq -n --arg path "$chart_path" '{path: $path}')"
+  done < "$discovered_file"
+}
+
+scan_helm_charts() {
+  local graph_entry charts_json encoded_entry values_file
+  if command -v python3 >/dev/null 2>&1; then
+    python3 "${SCRIPT_DIRECTORY}/discover-helm-graph.py" --root . --output "$GRAPH_OUTPUT" --entries "$GRAPH_ENTRIES" \
+      || record_chart_failure "helm-discovery" "Recursive Helm graph discovery failed; using configured chart signals"
   fi
 
-  if is_true "$helm_tools_ready"; then
-    if command -v python3 >/dev/null 2>&1; then
-      python3 "${SCRIPT_DIRECTORY}/discover-helm-graph.py" --root . --output "$GRAPH_OUTPUT" --entries "$GRAPH_ENTRIES" \
-        || record_chart_failure "helm-discovery" "Recursive Helm graph discovery failed; using configured chart signals"
-    fi
-    if [ -s "$GRAPH_ENTRIES" ]; then
-      while IFS= read -r graph_entry; do
-        [ -n "$graph_entry" ] || continue
-        if jq -e '.embedded_dependency == true or .chart_type == "library"' <<< "$graph_entry" >/dev/null 2>&1; then
-          continue
-        fi
-        process_chart_entry "$(jq -c '. + {graph_discovery:true}' <<< "$graph_entry")"
-      done < "$GRAPH_ENTRIES"
-    elif [ -f charts.yml ]; then
-      charts_json="$(yq -o=json '.charts // []' charts.yml)"
-      while IFS= read -r encoded_entry; do
-        [ -n "$encoded_entry" ] || continue
-        process_chart_entry "$(printf '%s' "$encoded_entry" | base64 -d)"
-      done < <(jq -r '.[] | @base64' <<< "$charts_json")
-    else
-      discovered_file="${RESULT_ROOT}/discovered-charts.txt"
-      : > "$discovered_file"
-      read -r -a chart_roots <<< "$HELM_CHART_ROOTS"
-      for chart_root in "${chart_roots[@]}"; do
-        [ -d "$chart_root" ] || continue
-        while IFS= read -r discovered_chart; do
-          is_vendored_chart "$discovered_chart" \
-            || printf '%s\n' "$discovered_chart" >> "$discovered_file"
-        done < <(find "$chart_root" -type f -name Chart.yaml -print | sort)
-      done
-      sort -u "$discovered_file" -o "$discovered_file"
-      while IFS= read -r chart_yaml; do
-        [ -n "$chart_yaml" ] || continue
-        chart_path="$(dirname "$chart_yaml")"
-        process_chart_entry "$(jq -n --arg path "$chart_path" '{path: $path}')"
-      done < "$discovered_file"
-    fi
-
-      while IFS= read -r values_file; do
-        [ -n "$values_file" ] || continue
-        process_values_file_apps "$values_file"
-      done < <(values_files | sort -u)
-
-if [ "$HELM_REQUESTED" -eq 0 ]; then
-      echo "No Helm charts found; Helm scanning is not applicable for this service."
-    fi
+  # Graph entries carry chart instances and dependency roles. When the graph
+  # has no entries, prefer the explicit catalog and fall back to chart roots.
+  if [ -s "$GRAPH_ENTRIES" ]; then
+    while IFS= read -r graph_entry; do
+      [ -n "$graph_entry" ] || continue
+      if jq -e '.embedded_dependency == true or .chart_type == "library"' <<< "$graph_entry" >/dev/null 2>&1; then
+        continue
+      fi
+      process_chart_entry "$(jq -c '. + {graph_discovery:true}' <<< "$graph_entry")"
+    done < "$GRAPH_ENTRIES"
+  elif [ -f charts.yml ]; then
+    charts_json="$(yq -o=json '.charts // []' charts.yml)"
+    while IFS= read -r encoded_entry; do
+      [ -n "$encoded_entry" ] || continue
+      process_chart_entry "$(printf '%s' "$encoded_entry" | base64 -d)"
+    done < <(jq -r '.[] | @base64' <<< "$charts_json")
+  else
+    scan_chart_roots
   fi
-fi
 
-if [ -d helm-rendered ]; then
+  # Values catalogs can declare additional applications from any discovery path.
+  while IFS= read -r values_file; do
+    [ -n "$values_file" ] || continue
+    process_values_file_apps "$values_file"
+  done < <(values_files | sort -u)
+
+  if [ "$HELM_REQUESTED" -eq 0 ]; then
+    echo "No Helm charts found; Helm scanning is not applicable for this service."
+  fi
+}
+
+report_rendered_resources() {
+  [ -d helm-rendered ] || return 0
   echo "Rendered Helm resources:"
   find helm-rendered -type f \( -name '*.yaml' -o -name '*.yml' \) -print | sort || true
   echo "Rendered Helm byte count:"
@@ -854,6 +884,55 @@ if [ -d helm-rendered ]; then
     | xargs -0r wc -c || true
   bash "$(dirname "$0")/extract-service-overview.sh" helm-rendered service-overview.json || \
     echo "WARNING: Unable to generate service overview from rendered Helm resources."
-fi
+}
 
-finish
+main() {
+  local merge_rc=0
+  if ! configuration_scans_enabled; then
+    echo "Trivy configuration and Helm scanning are disabled."
+    finish
+    return $?
+  fi
+
+  if is_true "$HELM_SCAN_ENABLED"; then
+    exclude_helm_paths_from_source_scan
+  fi
+  if ! check_scan_tools; then
+    # Missing executables fail the phase even when strict target handling is off.
+    finish || true
+    return 1
+  fi
+
+  if [ -n "$IMAGE_ONLY" ]; then
+    scan_image_configuration "$IMAGE_ONLY"
+    finish
+    return $?
+  fi
+
+  if [ -n "${CATS_IMAGE_CONFIGURATION_DIR:-}" ]; then
+    # Inventory ran the image checks before releasing each archive. Propagate
+    # its exit status after merging the evidence it was able to write.
+    merge_image_configuration || merge_rc=$?
+    if [ "$merge_rc" -ne 0 ]; then
+      finish || true
+      return "$merge_rc"
+    fi
+  elif is_true "$TRIVY_IMAGE_CONFIG_SCAN_ENABLED" || is_true "$DOCKLE_IMAGE_CONFIG_SCAN_ENABLED"; then
+    scan_listed_images
+  fi
+
+  if is_true "$TRIVY_CONFIG_SCAN_ENABLED"; then
+    scan_source_configurations
+  fi
+  if is_true "$HELM_SCAN_ENABLED"; then
+    if ! check_helm_tools; then
+      finish || true
+      return 1
+    fi
+    scan_helm_charts
+  fi
+  report_rendered_resources
+  finish
+}
+
+main
