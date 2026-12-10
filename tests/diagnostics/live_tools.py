@@ -5,6 +5,7 @@ Run inside the existing tools image with current source mounted read-only:
 Mount a docker-save archive of the local alpine:3.20.0 at /evidence/alpine.tar.
 No daemon socket, network, mocks, or external database is used by this harness.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -41,17 +42,27 @@ def main():
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     DurableJob.__table__.create(engine)
     DiagnosticEvent.__table__.create(engine)
-    env = {**os.environ, "GRYPE_DB_AUTO_UPDATE": "false", "GRYPE_DB_VALIDATE_AGE": "false",
-           "GRYPE_CHECK_FOR_APP_UPDATE": "false", "GRYPE_DB_REQUIRE_UPDATE_CHECK": "false",
-           "SYFT_CHECK_FOR_APP_UPDATE": "false", "TRIVY_SKIP_CHECK_UPDATE": "true"}
+    env = {
+        **os.environ,
+        "GRYPE_DB_AUTO_UPDATE": "false",
+        "GRYPE_DB_VALIDATE_AGE": "false",
+        "GRYPE_CHECK_FOR_APP_UPDATE": "false",
+        "GRYPE_DB_REQUIRE_UPDATE_CHECK": "false",
+        "SYFT_CHECK_FOR_APP_UPDATE": "false",
+        "TRIVY_SKIP_CHECK_UPDATE": "true",
+    }
     report = {
-        "schema_version": 1, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "schema_version": 1,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "boundary": "current patching.run_command -> durable_jobs.execute -> committed job JSON + diagnostic history",
         "isolation": "network none, no Docker socket, temporary SQLite, existing local image archive",
-        "limitations": ["No successful Copa patch: this isolated harness has no BuildKit service.",
-                        "Trivy vulnerability database is absent in the local image; normal Trivy acceptance uses its secret scanner.",
-                        "This checks the command adapter and durable worker boundary; it does not run the entire scan or patch pipeline."],
-        "versions": {}, "cases": [],
+        "limitations": [
+            "No successful Copa patch: this isolated harness has no BuildKit service.",
+            "Trivy vulnerability database is absent in the local image; normal Trivy acceptance uses its secret scanner.",
+            "This checks the command adapter and durable worker boundary; it does not run the entire scan or patch pipeline.",
+        ],
+        "versions": {},
+        "cases": [],
     }
 
     def save():
@@ -59,14 +70,22 @@ def main():
 
     for tool in ("trivy", "grype", "syft", "dockle", "copa"):
         option = "version" if tool in {"syft", "grype"} else "--version"
-        version = subprocess.run([tool, option], env=env, text=True, capture_output=True, timeout=15)
+        version = subprocess.run(
+            [tool, option], env=env, text=True, capture_output=True, timeout=15
+        )
         assert version.returncode == 0, (tool, version.stderr)
         report["versions"][tool] = (version.stdout + version.stderr).strip()
     save()
 
-    def run_case(name, command, *, expect_failure=False, timeout=90, json_output=False, expected_code=None):
-        entry = {"name": name, "command": sanitize(command), "expected_failure": expect_failure,
-                 "timeout_seconds": timeout}
+    def run_case(
+        name, command, *, expect_failure=False, timeout=90, json_output=False, expected_code=None
+    ):
+        entry = {
+            "name": name,
+            "command": sanitize(command),
+            "expected_failure": expect_failure,
+            "timeout_seconds": timeout,
+        }
         report["cases"].append(entry)
         started = time.monotonic()
         logs = []
@@ -86,17 +105,25 @@ def main():
                 if json_output:
                     parsed = json.loads(output)
                     assert isinstance(parsed, (dict, list)), "Tool did not return structured JSON"
-                return {"tool": command[0], "exit_code": completed.returncode,
-                        "stdout_bytes": len(output.encode()),
-                        "stdout_sha256": hashlib.sha256(output.encode()).hexdigest()}
+                return {
+                    "tool": command[0],
+                    "exit_code": completed.returncode,
+                    "stdout_bytes": len(output.encode()),
+                    "stdout_sha256": hashlib.sha256(output.encode()).hexdigest(),
+                }
 
             execute(job, handler, factory)
             with factory() as db:
                 row = db.get(DurableJob, job_id)
-                entry.update(job_id=row.id, status=row.status, attempts=row.attempts,
-                             worker_id=row.worker_id, correlation_id=row.correlation_id,
-                             lease_cleared=row.lease_token is None and row.lease_until is None,
-                             result=row.result)
+                entry.update(
+                    job_id=row.id,
+                    status=row.status,
+                    attempts=row.attempts,
+                    worker_id=row.worker_id,
+                    correlation_id=row.correlation_id,
+                    lease_cleared=row.lease_token is None and row.lease_until is None,
+                    result=row.result,
+                )
                 assert row.completed_at is not None and entry["lease_cleared"]
                 assert row.attempts == 1 and row.worker_id == "live-tools-acceptance"
                 if expect_failure:
@@ -134,32 +161,154 @@ def main():
             entry["elapsed_seconds"] = round(time.monotonic() - started, 3)
             entry["tool_log_tail"] = sanitize("\n".join(logs)[-5000:])
             save()
-            print(json.dumps({key: entry.get(key) for key in ("name", "passed", "status", "elapsed_seconds", "assertion_error")}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        key: entry.get(key)
+                        for key in (
+                            "name",
+                            "passed",
+                            "status",
+                            "elapsed_seconds",
+                            "assertion_error",
+                        )
+                    }
+                ),
+                flush=True,
+            )
 
     archive = args.output / "alpine.tar"
     assert archive.is_file(), f"Missing local image archive: {archive}"
     missing = str(work / "missing.tar")
-    trivy_flags = ["--skip-db-update", "--skip-java-db-update", "--offline-scan", "--scanners", "vuln", "--format", "json"]
-    run_case("syft_local_archive_success", ["syft", f"docker-archive:{archive}", "--output", "json"], json_output=True)
-    run_case("trivy_local_archive_secret_scan_success", ["trivy", "image", "--input", str(archive),
-             "--scanners", "secret", "--offline-scan", "--format", "json"], json_output=True)
-    run_case("grype_local_archive_success", ["grype", f"docker-archive:{archive}", "--output", "json"], json_output=True)
-    run_case("dockle_local_archive_success", ["dockle", "--input", str(archive), "--format", "json", "alpine:3.20.0"], json_output=True)
-    run_case("syft_missing_archive", ["syft", f"docker-archive:{missing}", "--output", "json"], expect_failure=True, expected_code="CAT-UNKNOWN-001")
-    run_case("trivy_missing_archive", ["trivy", "image", "--input", missing,
-             "--scanners", "secret", "--offline-scan", "--format", "json"], expect_failure=True, expected_code="CAT-TOOL-INPUT-001")
-    run_case("trivy_missing_offline_vulnerability_database", ["trivy", "image", "--input", str(archive), *trivy_flags], expect_failure=True, expected_code="CAT-SCANNER-DB-001")
-    run_case("grype_missing_sbom", ["grype", f"sbom:{work / 'missing.json'}", "--output", "json"], expect_failure=True, expected_code="CAT-TOOL-INPUT-001")
-    run_case("dockle_missing_archive", ["dockle", "--input", missing, "--format", "json", "alpine:3.20.0"], expect_failure=True, expected_code="CAT-TOOL-INPUT-001")
-    run_case("copa_missing_report", ["copa", "patch", "--image", "alpine:3.20.0", "--report", str(work / "missing.json"),
-                                        "--addr", f"unix://{work / 'missing-buildkit.sock'}"], expect_failure=True, expected_code="CAT-TOOL-INPUT-001")
-    run_case("copa_offline_patch_timeout", ["copa", "patch", "--image", "alpine:3.20.0",
-                                        "--addr", f"unix://{work / 'missing-buildkit.sock'}", "--timeout", "5s"], expect_failure=True, expected_code="CAT-TIMEOUT-001")
-    run_case("syft_real_process_timeout", ["syft", f"docker-archive:{archive}", "--output", "json"], expect_failure=True, timeout=0.001, expected_code="CAT-TIMEOUT-001")
+    trivy_flags = [
+        "--skip-db-update",
+        "--skip-java-db-update",
+        "--offline-scan",
+        "--scanners",
+        "vuln",
+        "--format",
+        "json",
+    ]
+    run_case(
+        "syft_local_archive_success",
+        ["syft", f"docker-archive:{archive}", "--output", "json"],
+        json_output=True,
+    )
+    run_case(
+        "trivy_local_archive_secret_scan_success",
+        [
+            "trivy",
+            "image",
+            "--input",
+            str(archive),
+            "--scanners",
+            "secret",
+            "--offline-scan",
+            "--format",
+            "json",
+        ],
+        json_output=True,
+    )
+    run_case(
+        "grype_local_archive_success",
+        ["grype", f"docker-archive:{archive}", "--output", "json"],
+        json_output=True,
+    )
+    run_case(
+        "dockle_local_archive_success",
+        ["dockle", "--input", str(archive), "--format", "json", "alpine:3.20.0"],
+        json_output=True,
+    )
+    run_case(
+        "syft_missing_archive",
+        ["syft", f"docker-archive:{missing}", "--output", "json"],
+        expect_failure=True,
+        expected_code="CAT-UNKNOWN-001",
+    )
+    run_case(
+        "trivy_missing_archive",
+        [
+            "trivy",
+            "image",
+            "--input",
+            missing,
+            "--scanners",
+            "secret",
+            "--offline-scan",
+            "--format",
+            "json",
+        ],
+        expect_failure=True,
+        expected_code="CAT-TOOL-INPUT-001",
+    )
+    run_case(
+        "trivy_missing_offline_vulnerability_database",
+        ["trivy", "image", "--input", str(archive), *trivy_flags],
+        expect_failure=True,
+        expected_code="CAT-SCANNER-DB-001",
+    )
+    run_case(
+        "grype_missing_sbom",
+        ["grype", f"sbom:{work / 'missing.json'}", "--output", "json"],
+        expect_failure=True,
+        expected_code="CAT-TOOL-INPUT-001",
+    )
+    run_case(
+        "dockle_missing_archive",
+        ["dockle", "--input", missing, "--format", "json", "alpine:3.20.0"],
+        expect_failure=True,
+        expected_code="CAT-TOOL-INPUT-001",
+    )
+    run_case(
+        "copa_missing_report",
+        [
+            "copa",
+            "patch",
+            "--image",
+            "alpine:3.20.0",
+            "--report",
+            str(work / "missing.json"),
+            "--addr",
+            f"unix://{work / 'missing-buildkit.sock'}",
+        ],
+        expect_failure=True,
+        expected_code="CAT-TOOL-INPUT-001",
+    )
+    run_case(
+        "copa_offline_patch_timeout",
+        [
+            "copa",
+            "patch",
+            "--image",
+            "alpine:3.20.0",
+            "--addr",
+            f"unix://{work / 'missing-buildkit.sock'}",
+            "--timeout",
+            "5s",
+        ],
+        expect_failure=True,
+        expected_code="CAT-TIMEOUT-001",
+    )
+    run_case(
+        "syft_real_process_timeout",
+        ["syft", f"docker-archive:{archive}", "--output", "json"],
+        expect_failure=True,
+        timeout=0.001,
+        expected_code="CAT-TIMEOUT-001",
+    )
     report["passed"] = sum(case.get("passed", False) for case in report["cases"])
     report["failed"] = len(report["cases"]) - report["passed"]
     save()
-    print(json.dumps({"report": str(args.output / "report.json"), "passed": report["passed"], "failed": report["failed"]}), flush=True)
+    print(
+        json.dumps(
+            {
+                "report": str(args.output / "report.json"),
+                "passed": report["passed"],
+                "failed": report["failed"],
+            }
+        ),
+        flush=True,
+    )
     return int(report["failed"] > 0)
 
 

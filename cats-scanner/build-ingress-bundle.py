@@ -1,4 +1,5 @@
 """Build-only, pinned ingress-nginx distribution. Never called at runtime."""
+
 import hashlib
 import json
 from pathlib import Path
@@ -60,8 +61,7 @@ def verify_archive(path, name, config_digest):
                 raise ValueError(f"Image layer digest mismatch: {path.name}")
 
 
-def build(source, destination):
-    destination.mkdir(parents=True, exist_ok=True)
+def read_pinned_manifest(source):
     supplied_manifest = source / f"ingress-nginx-kind-v{VERSION}.yaml"
     if supplied_manifest.is_file():
         raw = supplied_manifest.read_bytes()
@@ -71,13 +71,22 @@ def build(source, destination):
             raw = response.read(2_000_000)
     if hashlib.sha256(raw).hexdigest() != SOURCE_MANIFEST_SHA256:
         raise ValueError("Upstream ingress-nginx manifest SHA-256 mismatch")
+    return raw
 
-    documents = [item for item in yaml.safe_load_all(raw) if isinstance(item, dict) and item.get("kind")]
+
+def prepare_offline_manifest(raw):
+    documents = [
+        item for item in yaml.safe_load_all(raw) if isinstance(item, dict) and item.get("kind")
+    ]
     expected_images = {item["name"] for item in IMAGES.values()}
     seen = set()
     for document in documents:
         spec = document.get("spec") or {}
-        pod = spec if document.get("kind") == "Pod" else ((spec.get("template") or {}).get("spec") or {})
+        pod = (
+            spec
+            if document.get("kind") == "Pod"
+            else ((spec.get("template") or {}).get("spec") or {})
+        )
         for container in [*(pod.get("initContainers") or []), *(pod.get("containers") or [])]:
             image = str(container.get("image") or "")
             base = image.split("@", 1)[0]
@@ -89,13 +98,23 @@ def build(source, destination):
             seen.add(base)
     if seen != expected_images:
         raise ValueError("Incomplete ingress-nginx provider manifest")
+    return documents
+
+
+def build(source, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    documents = prepare_offline_manifest(read_pinned_manifest(source))
 
     manifest = destination / "ingress-nginx.yaml"
     manifest.write_text(yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8")
     inventory = {
-        "schema_version": 1, "provider": "ingress-nginx", "version": VERSION,
-        "architecture": "amd64", "source_manifest_sha256": SOURCE_MANIFEST_SHA256,
-        "manifest": {"path": manifest.name, "sha256": sha256(manifest)}, "images": [],
+        "schema_version": 1,
+        "provider": "ingress-nginx",
+        "version": VERSION,
+        "architecture": "amd64",
+        "source_manifest_sha256": SOURCE_MANIFEST_SHA256,
+        "manifest": {"path": manifest.name, "sha256": sha256(manifest)},
+        "images": [],
     }
     for item in IMAGES.values():
         output = destination / item["archive"]
@@ -103,17 +122,32 @@ def build(source, destination):
         if supplied.is_file():
             shutil.copyfile(supplied, output)
         else:
-            subprocess.run([
-                "skopeo", "copy", "--override-os", "linux", "--override-arch", "amd64",
-                f"docker://{item['name'].split(':v', 1)[0]}@sha256:{item['digest']}",
-                f"docker-archive:{output}:{item['name']}",
-            ], check=True, timeout=900)
+            subprocess.run(
+                [
+                    "skopeo",
+                    "copy",
+                    "--override-os",
+                    "linux",
+                    "--override-arch",
+                    "amd64",
+                    f"docker://{item['name'].split(':v', 1)[0]}@sha256:{item['digest']}",
+                    f"docker-archive:{output}:{item['name']}",
+                ],
+                check=True,
+                timeout=900,
+            )
         verify_archive(output, item["name"], item["config"])
-        inventory["images"].append({
-            "name": item["name"], "digest": f"sha256:{item['digest']}",
-            "archive": output.name, "sha256": sha256(output),
-        })
-    (destination / "bundle.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
+        inventory["images"].append(
+            {
+                "name": item["name"],
+                "digest": f"sha256:{item['digest']}",
+                "archive": output.name,
+                "sha256": sha256(output),
+            }
+        )
+    (destination / "bundle.json").write_text(
+        json.dumps(inventory, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

@@ -69,25 +69,52 @@ def refresh_assessment(db, service_id, now=None, configuration=None, check=None)
     package_token = packaged_catalog_token(db)
     vex_token = intelligence_token(db)
     identity_generation = identity_source_generation(db, service_id)
-    finding_count = db.scalar(select(func.count()).select_from(Finding).where(Finding.service_id == service_id, Finding.active.is_(True))) or 0
+    finding_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(Finding)
+            .where(Finding.service_id == service_id, Finding.active.is_(True))
+        )
+        or 0
+    )
     if finding_count > MAX_OBSERVATIONS:
         raise ValueError('Assessment exceeds bounded finding limit; narrow the service')
-    cves = list(db.scalars(select(Finding.cve).where(Finding.service_id == service_id, Finding.active.is_(True))))
+    cves = list(
+        db.scalars(
+            select(Finding.cve).where(Finding.service_id == service_id, Finding.active.is_(True))
+        )
+    )
     snapshot = policy_data.review_intelligence_snapshot(cves, now.isoformat())
-    catalog_metadata = {k: {'state': snapshot[k].get('state'), 'metadata': snapshot[k].get('metadata', {})} for k in ('kev', 'epss')}
+    catalog_metadata = {
+        k: {'state': snapshot[k].get('state'), 'metadata': snapshot[k].get('metadata', {})}
+        for k in ('kev', 'epss')
+    }
     snapshot = overlay_packaged_kev(db, snapshot, now)
     snapshot = overlay_packaged_epss(db, snapshot, now)
     intel_current, expiries = _catalog_current(snapshot, now, policy)
-    valid_until = min([now + timedelta(hours=policy['max_age_hours']), *expiries, *([aware(state.valid_until)] if state and state.valid_until else []), *([scan_expiry] if scan_current else [])])
+    freshness_deadlines = [now + timedelta(hours=policy['max_age_hours']), *expiries]
+    if state and state.valid_until:
+        freshness_deadlines.append(aware(state.valid_until))
+    if scan_current:
+        freshness_deadlines.append(scan_expiry)
+    valid_until = min(freshness_deadlines)
     result, cursor, total = {}, 0, 0
     while True:
         if check:
             check()
-        rows = db.execute(select(FindingObservation, Finding, FindingClassification)
+        rows = db.execute(
+            select(FindingObservation, Finding, FindingClassification)
             .join(Finding, Finding.id == FindingObservation.finding_id)
             .outerjoin(FindingClassification, FindingClassification.finding_id == Finding.id)
-            .where(Finding.service_id == service_id, Finding.active.is_(True), FindingObservation.execution_id == latest,
-                   FindingObservation.id > cursor).order_by(FindingObservation.id).limit(BATCH_SIZE)).all()
+            .where(
+                Finding.service_id == service_id,
+                Finding.active.is_(True),
+                FindingObservation.execution_id == latest,
+                FindingObservation.id > cursor,
+            )
+            .order_by(FindingObservation.id)
+            .limit(BATCH_SIZE)
+        ).all()
         if not rows:
             break
         total += len(rows)

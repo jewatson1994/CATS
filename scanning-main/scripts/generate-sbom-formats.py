@@ -187,7 +187,10 @@ def spdx_document(raw: dict, image: str, digest: str, timestamp: str, timestamp_
 
 
 def update_manifest(path: Path, entries: list[dict]) -> None:
-    current = {item.get("path"): item for item in (json.loads(path.read_text(encoding="utf-8")).get("reports", []) if path.exists() else []) if isinstance(item, dict)}
+    reports = []
+    if path.exists():
+        reports = json.loads(path.read_text(encoding="utf-8")).get("reports", [])
+    current = {item.get("path"): item for item in reports if isinstance(item, dict)}
     for entry in entries:
         current[entry["path"]] = entry
     path.write_text(json.dumps({"schema_version": "cats.sbom/v1", "reports": list(current.values())}, indent=2) + "\n", encoding="utf-8")
@@ -220,19 +223,28 @@ def serialize_formats(input_path: Path, output_dir: Path, *, image="", digest=""
         if format_name == "syft-json":
             target = input_path
             spec_version = metadata["spec_version"]
-        elif format_name == "cyclonedx-json":
-            target = output_dir / f"{base}.cyclonedx.json"
-            target.write_text(json.dumps(cdx_document(raw, image, digest, cyclonedx_spec_version, timestamp, timestamp_source), indent=2) + "\n", encoding="utf-8")
+        elif format_name in ("cyclonedx-json", "cyclonedx-xml"):
+            document = cdx_document(raw, image, digest, cyclonedx_spec_version, timestamp, timestamp_source)
             spec_version = cyclonedx_spec_version
-        elif format_name == "cyclonedx-xml":
-            target = output_dir / f"{base}.cyclonedx.xml"
-            target.write_bytes(cdx_xml(cdx_document(raw, image, digest, cyclonedx_spec_version, timestamp, timestamp_source)))
-            spec_version = cyclonedx_spec_version
+            if format_name == "cyclonedx-xml":
+                target = output_dir / f"{base}.cyclonedx.xml"
+                target.write_bytes(cdx_xml(document))
+            else:
+                target = output_dir / f"{base}.cyclonedx.json"
+                target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         else:
+            document = spdx_document(raw, image, digest, timestamp, timestamp_source)
             target = output_dir / f"{base}.spdx.json"
-            target.write_text(json.dumps(spdx_document(raw, image, digest, timestamp, timestamp_source), indent=2) + "\n", encoding="utf-8")
+            target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
             spec_version = "SPDX-2.3"
-        entries.append({**metadata, "source_sbom_digest": source_sbom_digest, "format": format_name, "spec_version": spec_version, "path": target.as_posix(), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()})
+        entries.append({
+            **metadata,
+            "source_sbom_digest": source_sbom_digest,
+            "format": format_name,
+            "spec_version": spec_version,
+            "path": target.as_posix(),
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        })
     update_manifest(output_dir / "manifest.json", entries)
     return entries
 

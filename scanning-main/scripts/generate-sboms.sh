@@ -171,6 +171,107 @@ trap cleanup_materialized_image EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+process_daemonless_image() {
+  local image="$1" safe="$2" generated=false
+  if generate_daemonless_sbom "$image" "$safe"; then
+    generated=true
+    serialize_sbom_formats "$image" "$safe"
+  elif ! grep -Fqx "$image" skipped_images.txt; then
+    echo "$image" >> skipped_images.txt
+  fi
+  if [ -n "${CATS_IMAGE_CONFIGURATION_DIR:-}" ]; then
+    # Keep only small evidence fragments between phases. Both image checks
+    # finish while this image's acquired bytes are still available.
+    scan_daemonless_image_configuration "$image" || exit 1
+  elif [ "$generated" = true ] && [ "${CATS_JOB_MODE:-scan}" != sbom ]; then
+    # A standalone invocation still hands its Docker archive to a separate
+    # scan-configurations.sh invocation, as before.
+    ACTIVE_IMAGE_DIRECTORY=""
+  fi
+  cleanup_materialized_image
+}
+
+generate_docker_sbom() {
+  local image="$1" safe="$2" work_id container_name rootfs_dir
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    echo "Using locally loaded image $image"
+  elif ! docker pull "$image"; then
+    echo "WARNING: Failed to pull $image"
+    echo "$image" >> skipped_images.txt
+    return 0
+  fi
+
+  docker image inspect "$image" | jq -r '.[0].RepoDigests[0] // .[0].Id // empty' \
+    > "sboms/${safe}.digest"
+
+  # Directory scans lack OCI metadata. Keep the inspected image provenance
+  # separately; labels are evidence, never inferred vendor product identities.
+  docker image inspect "$image" | jq '.[0] | {
+    imageID: .Id, repoDigests: .RepoDigests, architecture: .Architecture,
+    os: .Os, variant: .Variant, descriptor: .Descriptor, labels: (.Config.Labels // {})}
+    | if (tojson | utf8bytelength) <= 32768 then . else null end' \
+    > "sboms/${safe}.provenance"
+
+  # Docker's image store may preserve compressed OCI layers when a digest-pinned
+  # patched image is pulled. `docker save` can then produce a nominal Docker
+  # archive whose layer entries older Syft releases reject as invalid tar data.
+  # Materialize the filesystem through Docker instead. This is also the path
+  # used by the patch worker to verify patched output and works independently of
+  # the daemon's internal archive/layer representation.
+  work_id="$(printf '%s' "$image" | sha256sum | cut -c1-20)"
+  container_name="cats-sbom-${work_id}"
+  rootfs_dir="${IMAGE_MATERIALIZATION_DIR}/${work_id}-rootfs"
+  ACTIVE_CONTAINER="$container_name"
+  ACTIVE_ROOTFS="$rootfs_dir"
+  docker rm --force --volumes "$container_name" >/dev/null 2>&1 || true
+  rm -rf -- "$rootfs_dir"
+  mkdir -p "$rootfs_dir"
+
+  if ! docker create --name "$container_name" "$image" >/dev/null; then
+    # Images such as scratch artifacts can omit CMD. Docker can still create a
+    # container when an inert command is supplied; the command is never run.
+    docker rm --force --volumes "$container_name" >/dev/null 2>&1 || true
+    if ! docker create --name "$container_name" "$image" true >/dev/null; then
+      echo "WARNING: Failed to materialize $image for SBOM generation"
+      echo "$image" >> skipped_images.txt
+      rm -rf -- "$rootfs_dir"
+      ACTIVE_CONTAINER=""
+      ACTIVE_ROOTFS=""
+      return 0
+    fi
+  fi
+
+  if ! docker cp "${container_name}:/." "$rootfs_dir"; then
+    echo "WARNING: Failed to copy the filesystem for $image"
+    echo "$image" >> skipped_images.txt
+    docker rm --force --volumes "$container_name" >/dev/null 2>&1 || true
+    rm -rf -- "$rootfs_dir"
+    ACTIVE_CONTAINER=""
+    ACTIVE_ROOTFS=""
+    return 0
+  fi
+  docker rm --force --volumes "$container_name" >/dev/null 2>&1 || true
+  ACTIVE_CONTAINER=""
+
+  echo "Scanning materialized image filesystem with Syft"
+  # This directory is an extracted image: retain installed language packages
+  # that Syft's directory defaults intentionally omit (for example npm).
+  if ! python3 "${SCRIPT_DIRECTORY}/scanner-action.py" inventory \
+      "$rootfs_dir" "sboms/${safe}.json"; then
+    echo "WARNING: Failed to generate SBOM for $image"
+    echo "$image" >> skipped_images.txt
+    rm -f "sboms/${safe}.json"
+    rm -rf -- "$rootfs_dir"
+    ACTIVE_ROOTFS=""
+    return 0
+  fi
+
+  serialize_sbom_formats "$image" "$safe"
+
+  rm -rf -- "$rootfs_dir"
+  ACTIVE_ROOTFS=""
+}
+
 echo "Using prepared images.yml and evidence artifacts."
 [ -f service.yml ] || { echo "ERROR: service.yml not found."; exit 1; }
 [ -f images.yml ] || { echo "ERROR: images.yml not found."; exit 1; }
@@ -184,7 +285,14 @@ yq -e '(.images | length > 0)' "$CI_PROJECT_DIR/images.yml" >/dev/null || {
   }
 
 yq -o=json '.images // []' "$CI_PROJECT_DIR/images.yml" \
-  | jq -r 'def valid_image: type == "string" and (gsub("^\\s+|\\s+$"; "") | ascii_downcase as $v | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"] | index($v) | not); .[]? | select(valid_image) | gsub("^\\s+|\\s+$"; "")' \
+  | jq -r 'def valid_image:
+        type == "string" and (
+          gsub("^\\s+|\\s+$"; "")
+          | ascii_downcase as $v
+          | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"]
+          | index($v) | not
+        );
+      .[]? | select(valid_image) | gsub("^\\s+|\\s+$"; "")' \
   > final_images.txt
 
 echo ""
@@ -214,107 +322,10 @@ while read IMAGE; do
   echo "$IMAGE" > "sboms/${SAFE_NAME}.image"
 
   if [ "$CATS_IMAGE_SOURCE" = daemonless ]; then
-    generated=false
-    if generate_daemonless_sbom "$IMAGE" "$SAFE_NAME"; then
-      generated=true
-      serialize_sbom_formats "$IMAGE" "$SAFE_NAME"
-    elif ! grep -Fqx "$IMAGE" skipped_images.txt; then
-      echo "$IMAGE" >> skipped_images.txt
-    fi
-    if [ -n "${CATS_IMAGE_CONFIGURATION_DIR:-}" ]; then
-      # Keep only small evidence fragments between phases. Both image checks
-      # finish while this image's acquired bytes are still available.
-      scan_daemonless_image_configuration "$IMAGE" || exit 1
-    elif [ "$generated" = true ] && [ "${CATS_JOB_MODE:-scan}" != sbom ]; then
-      # A standalone invocation still hands its Docker archive to a separate
-      # scan-configurations.sh invocation, as before.
-      ACTIVE_IMAGE_DIRECTORY=""
-    fi
-    cleanup_materialized_image
-    continue
+    process_daemonless_image "$IMAGE" "$SAFE_NAME"
+  else
+    generate_docker_sbom "$IMAGE" "$SAFE_NAME"
   fi
-
-  if docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    echo "Using locally loaded image $IMAGE"
-  elif ! docker pull "$IMAGE"; then
-    echo "WARNING: Failed to pull $IMAGE"
-    echo "$IMAGE" >> skipped_images.txt
-    continue
-  fi
-
-  docker image inspect "$IMAGE" | jq -r '.[0].RepoDigests[0] // .[0].Id // empty' \
-    > "sboms/${SAFE_NAME}.digest"
-
-  # Directory scans lack OCI metadata. Keep the inspected image provenance
-  # separately; labels are evidence, never inferred vendor product identities.
-  docker image inspect "$IMAGE" | jq '.[0] | {
-    imageID: .Id, repoDigests: .RepoDigests, architecture: .Architecture,
-    os: .Os, variant: .Variant, descriptor: .Descriptor, labels: (.Config.Labels // {})}
-    | if (tojson | utf8bytelength) <= 32768 then . else null end' \
-    > "sboms/${SAFE_NAME}.provenance"
-
-  # Docker's image store may preserve compressed OCI layers when a digest-pinned
-  # patched image is pulled. `docker save` can then produce a nominal Docker
-  # archive whose layer entries older Syft releases reject as invalid tar data.
-  # Materialize the filesystem through Docker instead. This is also the path
-  # used by the patch worker to verify patched output and works independently of
-  # the daemon's internal archive/layer representation.
-  WORK_ID="$(printf '%s' "$IMAGE" | sha256sum | cut -c1-20)"
-  CONTAINER_NAME="cats-sbom-${WORK_ID}"
-  ROOTFS_DIR="${IMAGE_MATERIALIZATION_DIR}/${WORK_ID}-rootfs"
-  ACTIVE_CONTAINER="$CONTAINER_NAME"
-  ACTIVE_ROOTFS="$ROOTFS_DIR"
-  docker rm --force --volumes "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  rm -rf -- "$ROOTFS_DIR"
-  mkdir -p "$ROOTFS_DIR"
-
-  if ! docker create --name "$CONTAINER_NAME" "$IMAGE" >/dev/null; then
-    # Images such as scratch artifacts can omit CMD. Docker can still create a
-    # container when an inert command is supplied; the command is never run.
-    docker rm --force --volumes "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    if ! docker create --name "$CONTAINER_NAME" "$IMAGE" true >/dev/null; then
-      echo "WARNING: Failed to materialize $IMAGE for SBOM generation"
-      echo "$IMAGE" >> skipped_images.txt
-      rm -rf -- "$ROOTFS_DIR"
-      ACTIVE_CONTAINER=""
-      ACTIVE_ROOTFS=""
-      continue
-    fi
-  fi
-
-  if ! docker cp "${CONTAINER_NAME}:/." "$ROOTFS_DIR"; then
-    echo "WARNING: Failed to copy the filesystem for $IMAGE"
-    echo "$IMAGE" >> skipped_images.txt
-    docker rm --force --volumes "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    rm -rf -- "$ROOTFS_DIR"
-    ACTIVE_CONTAINER=""
-    ACTIVE_ROOTFS=""
-    continue
-  fi
-  docker rm --force --volumes "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  ACTIVE_CONTAINER=""
-
-  echo "Scanning materialized image filesystem with Syft"
-  # This directory is an extracted image: retain installed language packages
-  # that Syft's directory defaults intentionally omit (for example npm).
-  if ! python3 "${SCRIPT_DIRECTORY}/scanner-action.py" inventory \
-      "$ROOTFS_DIR" "sboms/${SAFE_NAME}.json"; then
-
-    echo "WARNING: Failed to generate SBOM for $IMAGE"
-
-    echo "$IMAGE" >> skipped_images.txt
-
-    rm -f "sboms/${SAFE_NAME}.json"
-    rm -rf -- "$ROOTFS_DIR"
-    ACTIVE_ROOTFS=""
-
-    continue
-  fi
-
-  serialize_sbom_formats "$IMAGE" "$SAFE_NAME"
-
-  rm -rf -- "$ROOTFS_DIR"
-  ACTIVE_ROOTFS=""
 
 done < final_images.txt
 

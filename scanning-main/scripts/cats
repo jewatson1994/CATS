@@ -83,6 +83,26 @@ prepare() {
     > preparation.json
 }
 
+publish_evaluation() {
+  local input="$1" output="$2" directory file
+  mkdir -p "$output"
+  if [ "$output" != "$input" ]; then
+    for directory in results sboms trivy-results helm-rendered; do
+      [ -d "$directory" ] && cp -a "$directory" "$output/" || true
+    done
+    for file in skipped_images.txt skipped_charts.txt configuration-skipped.txt \
+      helm-render-warnings.json helm-discovery.jsonl configuration-scan-status.json results-export.tar.gz; do
+      [ -f "$file" ] && cp -f "$file" "$output/" || true
+    done
+    cp -f portal-result.json "$output/portal-result.json"
+    [ -f service-overview.json ] && cp -f service-overview.json "$output/service-overview.json" || true
+    [ -f portal-policy-findings.json ] && cp -f portal-policy-findings.json "$output/configuration.json" || true
+  fi
+  jq -n --arg schema "1.0" --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{schema_version:$schema, generated_at:$generated, portal_result:"portal-result.json"}' \
+    > "$output/evaluation.json"
+}
+
 evaluate() {
   local parsed input output
   mapfile -t parsed < <(parse_dirs "$@")
@@ -116,22 +136,7 @@ evaluate() {
   REPORT_ONLY=true bash "$SCRIPT_DIR/report-to-portal.sh"
   bash "$SCRIPT_DIR/assemble-results.sh" "$input" "$input/results"
 
-  mkdir -p "$output"
-  if [ "$output" != "$input" ]; then
-    for directory in results sboms trivy-results helm-rendered; do
-      [ -d "$directory" ] && cp -a "$directory" "$output/" || true
-    done
-    for file in skipped_images.txt skipped_charts.txt configuration-skipped.txt \
-      helm-render-warnings.json helm-discovery.jsonl configuration-scan-status.json results-export.tar.gz; do
-      [ -f "$file" ] && cp -f "$file" "$output/" || true
-    done
-    cp -f portal-result.json "$output/portal-result.json"
-    [ -f service-overview.json ] && cp -f service-overview.json "$output/service-overview.json" || true
-    [ -f portal-policy-findings.json ] && cp -f portal-policy-findings.json "$output/configuration.json" || true
-  fi
-  jq -n --arg schema "1.0" --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '{schema_version:$schema, generated_at:$generated, portal_result:"portal-result.json"}' \
-    > "$output/evaluation.json"
+  publish_evaluation "$input" "$output"
 }
 
 patch() {
@@ -158,6 +163,13 @@ push_result() {
   exec python3 "$SCRIPT_DIR/push_result.py" "$kind" "$input"
 }
 
+finish_phase_log() {
+  local phase_status="$1"
+  # A journal write failure must preserve the phase's original exit status.
+  python3 "$SCRIPT_DIR/phase_logs.py" finish "$command" "$phase_journal" "$phase_run" "$phase_status" || true
+  exit "$phase_status"
+}
+
 command="${1:-}"
 shift || true
 if [[ "$command" =~ ^(prepare|evaluate|patch)$ ]] && [[ -n "${CATS_COMPONENT_LOG_SPOOL:-}" ]]; then
@@ -165,7 +177,7 @@ if [[ "$command" =~ ^(prepare|evaluate|patch)$ ]] && [[ -n "${CATS_COMPONENT_LOG
   [[ "$phase_journal" = /* ]] || phase_journal="$PWD/$phase_journal"
   unset CATS_COMPONENT_LOG_TOKEN
   if phase_run="$(python3 "$SCRIPT_DIR/phase_logs.py" start "$command" "$phase_journal")"; then
-    trap 'phase_status=$?; python3 "$SCRIPT_DIR/phase_logs.py" finish "$command" "$phase_journal" "$phase_run" "$phase_status" || true; exit "$phase_status"' EXIT
+    trap 'finish_phase_log "$?"' EXIT
   fi
 fi
 case "$command" in

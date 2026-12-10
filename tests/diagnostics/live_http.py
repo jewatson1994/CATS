@@ -4,6 +4,7 @@ Credentials are read from CATS_BOOTSTRAP_PASSWORD, never written to evidence.
 Uses GETs after ordinary /login form submissions; no dependency overrides,
 fixture permission changes, service mutations, or diagnostic insertion.
 """
+
 import argparse
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar
@@ -35,21 +36,35 @@ class Client:
             data = urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
-            response = self.opener.open(Request(self.base + path, data=data, headers=headers), timeout=20)
+            response = self.opener.open(
+                Request(self.base + path, data=data, headers=headers), timeout=20
+            )
         except HTTPError as error:
             response = error
         with response:
-            status, response_headers, raw = response.status, response.headers, response.read().decode()
+            status, response_headers, raw = (
+                response.status,
+                response.headers,
+                response.read().decode(),
+            )
         body = json.loads(raw) if "json" in response_headers.get("content-type", "") else raw
-        assert response_headers.get("x-correlation-id") == correlation, "Correlation header mismatch"
+        assert response_headers.get("x-correlation-id") == correlation, (
+            "Correlation header mismatch"
+        )
         if path.startswith(("/admin/diagnostics", "/api/diagnostics")) or status >= 400:
             assert "no-store" in response_headers.get("cache-control", ""), "Missing no-store"
         return status, response_headers, body
 
     def login(self, username, password):
-        status, headers, _ = self.request("/login", {"username": username, "password": password, "next": "/admin/diagnostics"})
-        assert status == 303 and headers.get("location") == "/admin/diagnostics", "Fixture login failed or requires password/access setup"
-        assert any(cookie.name == "cats_session" and cookie.value for cookie in self.cookies), "Login did not issue a session"
+        status, headers, _ = self.request(
+            "/login", {"username": username, "password": password, "next": "/admin/diagnostics"}
+        )
+        assert status == 303 and headers.get("location") == "/admin/diagnostics", (
+            "Fixture login failed or requires password/access setup"
+        )
+        assert any(cookie.name == "cats_session" and cookie.value for cookie in self.cookies), (
+            "Login did not issue a session"
+        )
 
 
 def run(base):
@@ -79,27 +94,57 @@ def run(base):
     status, _, detail = admin.request("/api/diagnostics/" + error_id)
     assert status == 200 and detail["error_id"] == error_id
     exceptions = detail["technical"]["exceptions"]
-    assert any(frame.get("file") == "service_ownership.py" for exception in exceptions for frame in exception.get("frames", []))
-    checks.append({"check": "retained_ownerless_ingestion", "status": status, "error_id": error_id,
-                   "correlation_id": event["correlation_id"], "original_status": 409, "source_frame_preserved": True})
+    assert any(
+        frame.get("file") == "service_ownership.py"
+        for exception in exceptions
+        for frame in exception.get("frames", [])
+    )
+    checks.append(
+        {
+            "check": "retained_ownerless_ingestion",
+            "status": status,
+            "error_id": error_id,
+            "correlation_id": event["correlation_id"],
+            "original_status": 409,
+            "source_frame_preserved": True,
+        }
+    )
 
     worker = history({"component": "remediation worker"})
     assert worker["total"] >= 3
     item = worker["items"][0]
     resource = item["resource"]
     stamp = datetime.fromisoformat(item["timestamp"])
-    filters = {"component": item["component"], "service_id": resource["service_id"], "job_id": resource["job_id"],
-               "severity": item["severity"], "correlation_id": item["correlation_id"], "q": item["code"],
-               "since": (stamp - timedelta(seconds=1)).isoformat(), "until": (stamp + timedelta(seconds=1)).isoformat()}
+    filters = {
+        "component": item["component"],
+        "service_id": resource["service_id"],
+        "job_id": resource["job_id"],
+        "severity": item["severity"],
+        "correlation_id": item["correlation_id"],
+        "q": item["code"],
+        "since": (stamp - timedelta(seconds=1)).isoformat(),
+        "until": (stamp + timedelta(seconds=1)).isoformat(),
+    }
     matched = history(filters)
     assert matched["total"] == 1 and matched["items"][0]["error_id"] == item["error_id"]
     assert history({"q": "no-such-diagnostic-fixture-94827"})["total"] == 0
     first = history({"component": "remediation worker", "limit": 1, "offset": 0})
     second = history({"component": "remediation worker", "limit": 1, "offset": 1})
-    assert first["total"] == second["total"] and first["items"][0]["error_id"] != second["items"][0]["error_id"]
-    checks.append({"check": "all_query_filters_and_pagination", "passed": True, "worker_records": worker["total"]})
+    assert (
+        first["total"] == second["total"]
+        and first["items"][0]["error_id"] != second["items"][0]["error_id"]
+    )
+    checks.append(
+        {
+            "check": "all_query_filters_and_pagination",
+            "passed": True,
+            "worker_records": worker["total"],
+        }
+    )
     status, _, summary = admin.request("/api/diagnostics/summary")
-    assert status == 200 and any(row["component"] == "remediation worker" and row["count"] >= 3 for row in summary["items"])
+    assert status == 200 and any(
+        row["component"] == "remediation worker" and row["count"] >= 3 for row in summary["items"]
+    )
     checks.append({"check": "admin_recurrence", "status": status})
 
     serialized = json.dumps(worker)
@@ -108,16 +153,29 @@ def run(base):
     assert item["technical"]["exceptions"], "Authorized exception evidence missing"
     status, _, job = admin.request("/api/v1/jobs/" + resource["jobs_view_id"])
     assert status == 200 and "technical" not in job["diagnostic"]
-    checks.append({"check": "admin_exception_redaction_and_public_job_projection", "status": status, "passed": True})
+    checks.append(
+        {
+            "check": "admin_exception_redaction_and_public_job_projection",
+            "status": status,
+            "passed": True,
+        }
+    )
 
-    routes = ["/admin/diagnostics", "/api/diagnostics", "/api/diagnostics/summary", "/api/diagnostics/" + error_id]
+    routes = [
+        "/admin/diagnostics",
+        "/api/diagnostics",
+        "/api/diagnostics/summary",
+        "/api/diagnostics/" + error_id,
+    ]
     viewer = Client(base)
     viewer.login("diagnostics-viewer", os.environ.get("GUI_DIAGNOSTIC_VIEWER_PASSWORD") or password)
     checks.append({"check": "viewer_real_login", "passed": True})
     for role, client in (("anonymous", Client(base)), ("viewer", viewer)):
         for route in routes:
             status, headers, body = client.request(route)
-            assert status in ({303, 401, 403} if role == "anonymous" else {403}), "Protected route was accessible"
+            assert status in ({303, 401, 403} if role == "anonymous" else {403}), (
+                "Protected route was accessible"
+            )
             if isinstance(body, dict) and "diagnostic" in body:
                 diagnostic = body["diagnostic"]
                 assert "technical" not in diagnostic and diagnostic["resource"] == {}
@@ -133,8 +191,13 @@ def run(base):
     status, _, again = refreshed.request("/api/diagnostics/" + error_id)
     assert status == 200 and again["error_id"] == error_id
     checks.append({"check": "persisted_across_new_session", "passed": True})
-    return {"passed": True, "base_url": base, "checked_at": datetime.now(timezone.utc).isoformat(),
-            "scope": "Real HTTP sessions; GET-only acceptance after login; synthetic isolated fixtures", "checks": checks}
+    return {
+        "passed": True,
+        "base_url": base,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "scope": "Real HTTP sessions; GET-only acceptance after login; synthetic isolated fixtures",
+        "checks": checks,
+    }
 
 
 if __name__ == "__main__":
@@ -146,4 +209,8 @@ if __name__ == "__main__":
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"passed": result["passed"], "checks": len(result["checks"]), "evidence": str(output)}))
+    print(
+        json.dumps(
+            {"passed": result["passed"], "checks": len(result["checks"]), "evidence": str(output)}
+        )
+    )

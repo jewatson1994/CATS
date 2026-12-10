@@ -132,6 +132,18 @@ def licensed_document(data):
             and notices == [LICENSE_NOTICE])
 
 
+def recommended_identities(vulnerability, products):
+    """Keep each recommended SUSE RPM identity with its publisher-supplied qualifiers."""
+    by_identity = {}
+    for product_id in vulnerability.get('product_status', {}).get('recommended', []):
+        if product_id not in products:
+            continue
+        identity = products[product_id]
+        if identity.get('purl', '').startswith('pkg:rpm/suse/'):
+            by_identity[canonical(identity)] = identity
+    return [by_identity[key] for key in sorted(by_identity)]
+
+
 def emit_vendor_records(state, emit, parse, exclusions):
     """Emit original VEX and separate product-scoped recommended advisories."""
     from app.csaf_identity import csaf_products
@@ -157,29 +169,43 @@ def emit_vendor_records(state, emit, parse, exclusions):
             continue
         rows = parsed[-1]
         emit(dict(source='suse-vex', kind='vex', url=meta['url'], acquired_at=meta['acquired_at'], raw=data))
-        counts.update(documents=1, canonical_bytes=len(raw), normalized_statements=len(rows),
-                      versioned_purl_statements=sum(bool(row[1].get('purl') and row[1].get('version')) for row in rows),
-                      product_context_statements=sum(bool(row[1].get('csaf_product_context')) for row in rows),
-                      documents_with_supported_status=bool(rows))
+        counts.update(
+            documents=1,
+            canonical_bytes=len(raw),
+            normalized_statements=len(rows),
+            versioned_purl_statements=sum(
+                bool(row[1].get('purl') and row[1].get('version')) for row in rows
+            ),
+            product_context_statements=sum(bool(row[1].get('csaf_product_context')) for row in rows),
+            documents_with_supported_status=bool(rows),
+        )
         for row in rows:
-            counts['status_' + row[2]] += 1
-            if row[1].get('version'):
-                counts['versioned_status_' + row[2]] += 1
+            identity, status = row[1], row[2]
+            counts['status_' + status] += 1
+            if identity.get('version'):
+                counts['versioned_status_' + status] += 1
         products = csaf_products(data.get('product_tree', {}), data['document'].get('publisher', {}), _identity)
         for vuln in data.get('vulnerabilities', []):
             cve = vuln.get('cve', '')
             if not re.fullmatch(r'CVE-\d{4}-\d{4,}', cve):
                 exclusions['suse_non_cve_recommendation'] += 1
                 continue
-            # Recommendations carry no safety/exemption assertion. Keep every
-            # qualifier and relationship context from the publisher's identity.
-            identities = {canonical(products[pid]): products[pid] for pid in vuln.get('product_status', {}).get('recommended', [])
-                          if pid in products and products[pid].get('purl', '').startswith('pkg:rpm/suse/')}
-            if identities:
-                emit(dict(source='suse-advisories', kind='advisory', record_id=data['document']['tracking']['id'], cve=cve,
-                          product=None, data=dict(status='recommended', affected_identities=[identities[k] for k in sorted(identities)], raw=data),
-                          url=meta['url'], acquired_at=meta['acquired_at']))
-                counts.update(advisory_records=1, recommended_product_identities=len(identities))
+            identities = recommended_identities(vuln, products)
+            if not identities:
+                continue
+
+            # Publish recommendations separately from VEX exemption assertions.
+            emit(dict(
+                source='suse-advisories',
+                kind='advisory',
+                record_id=data['document']['tracking']['id'],
+                cve=cve,
+                product=None,
+                data=dict(status='recommended', affected_identities=identities, raw=data),
+                url=meta['url'],
+                acquired_at=meta['acquired_at'],
+            ))
+            counts.update(advisory_records=1, recommended_product_identities=len(identities))
     metrics.update(dict(counts))
     metrics['excluded'] = {key: value for key, value in exclusions.items() if key.startswith('suse_')}
     return metrics

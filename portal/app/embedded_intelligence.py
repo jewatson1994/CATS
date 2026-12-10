@@ -450,30 +450,102 @@ def _status_sources_projection(dialect):
     return literal_column(expression, type_=JSON).label('sources')
 
 
+def _source_health(source, meta):
+    if source is None:
+        return 'unknown'
+    if _time(meta['acquired_at']) > utcnow():
+        return 'future_dated'
+    if not source.enabled:
+        return 'disabled'
+    if not source.trusted:
+        return 'untrusted'
+    if not sum(meta.get('counts', {}).values()):
+        return 'empty'
+    if utcnow() >= _time(meta['acquired_at']) + timedelta(days=source.max_age_days):
+        return 'stale'
+    return 'loaded'
+
+
 def package_status(db):
-    current = db.execute(select(IntelligencePackageInstall.version, IntelligencePackageInstall.sequence,
-        IntelligencePackageInstall.installed_at, IntelligencePackageInstall.counts,
-        IntelligencePackageInstall.manifest['built_at'].as_string().label('built_at'),
-        IntelligencePackageInstall.manifest['exclusions'].label('exclusions'),
-        _status_sources_projection(db.get_bind(clause=select(IntelligencePackageInstall)).dialect.name))
-        .order_by(IntelligencePackageInstall.sequence.desc()).limit(1)).first()
+    current = db.execute(
+        select(
+            IntelligencePackageInstall.version,
+            IntelligencePackageInstall.sequence,
+            IntelligencePackageInstall.installed_at,
+            IntelligencePackageInstall.counts,
+            IntelligencePackageInstall.manifest['built_at'].as_string().label('built_at'),
+            IntelligencePackageInstall.manifest['exclusions'].label('exclusions'),
+            _status_sources_projection(
+                db.get_bind(clause=select(IntelligencePackageInstall)).dialect.name
+            ),
+        )
+        .order_by(IntelligencePackageInstall.sequence.desc())
+        .limit(1)
+    ).first()
     state = db.get(IntelligencePackageState, 1)
-    result = dict(status=state.status if state else 'not_installed', version=None, sequence=None, built_at=None, installed_at=None,
-                  last_error=state.last_error if state else None, counts={}, sources=[], exclusions=[], history=[])
+    result = dict(
+        status=state.status if state else 'not_installed',
+        version=None,
+        sequence=None,
+        built_at=None,
+        installed_at=None,
+        last_error=state.last_error if state else None,
+        counts={},
+        sources=[],
+        exclusions=[],
+        history=[],
+    )
     if current is None:
         return result
     sources = {s.name: s for s in db.scalars(select(VexSource))}
     for meta in current.sources:
         source = sources.get(meta['name'])
-        health = 'unknown' if source is None else 'future_dated' if _time(meta['acquired_at']) > utcnow() else 'disabled' if source and not source.enabled else 'untrusted' if source and not source.trusted else 'empty' if not sum(meta.get('counts', {}).values()) else 'stale' if utcnow() >= _time(meta['acquired_at']) + timedelta(days=source.max_age_days if source else meta['max_age_days']) else 'loaded'
-        public_meta = {key: value for key, value in meta.items() if key not in ('exploitation_sha256s','risk_enrichment_sha256s')}
-        result['sources'].append(dict(public_meta, max_age_days=source.max_age_days if source else meta['max_age_days'], expires_at=(_time(meta['acquired_at']) + timedelta(days=source.max_age_days if source else meta['max_age_days'])).isoformat(), health=health, trusted=source.trusted if source else False, enabled=source.enabled if source else False))
-    result.update(version=current.version, sequence=current.sequence, built_at=current.built_at, installed_at=_aware(current.installed_at).isoformat(), counts=current.counts, exclusions=current.exclusions or [])
+        health = _source_health(source, meta)
+        public_meta = {
+            key: value
+            for key, value in meta.items()
+            if key not in ('exploitation_sha256s', 'risk_enrichment_sha256s')
+        }
+        max_age_days = source.max_age_days if source else meta['max_age_days']
+        expires_at = _time(meta['acquired_at']) + timedelta(days=max_age_days)
+        result['sources'].append(
+            dict(
+                public_meta,
+                max_age_days=max_age_days,
+                expires_at=expires_at.isoformat(),
+                health=health,
+                trusted=source.trusted if source else False,
+                enabled=source.enabled if source else False,
+            )
+        )
+    result.update(
+        version=current.version,
+        sequence=current.sequence,
+        built_at=current.built_at,
+        installed_at=_aware(current.installed_at).isoformat(),
+        counts=current.counts,
+        exclusions=current.exclusions or [],
+    )
     # History needs no manifest; each retained manifest can contain a full EPSS membership list.
-    history = db.execute(select(IntelligencePackageInstall.version, IntelligencePackageInstall.sequence,
-        IntelligencePackageInstall.installed_at, IntelligencePackageInstall.counts)
-        .order_by(IntelligencePackageInstall.sequence.desc()).limit(20))
-    result['history'] = [dict(version=i.version, sequence=i.sequence, installed_at=_aware(i.installed_at).isoformat(), counts=i.counts) for i in history]
+    history = db.execute(
+        select(
+            IntelligencePackageInstall.version,
+            IntelligencePackageInstall.sequence,
+            IntelligencePackageInstall.installed_at,
+            IntelligencePackageInstall.counts,
+        )
+        .order_by(IntelligencePackageInstall.sequence.desc())
+        .limit(20)
+    )
+    result['history'] = [
+        dict(
+            version=i.version,
+            sequence=i.sequence,
+            installed_at=_aware(i.installed_at).isoformat(),
+            counts=i.counts,
+        )
+        for i in history
+    ]
     return result
 
 

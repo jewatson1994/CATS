@@ -142,8 +142,10 @@ def handle(ctx, payload):
     if redacted_overrides:
         # Do not reintroduce values the engine withheld after inspecting Secrets.
         # Empty tombstones also prevent a later refinement from inheriting them.
-        selected['component_overrides'] = {key: '' if key in redacted_overrides else value
-            for key, value in selected.get('component_overrides', {}).items()}
+        selected['component_overrides'] = {
+            key: '' if key in redacted_overrides else value
+            for key, value in selected.get('component_overrides', {}).items()
+        }
     inventory['selection'] = selected
     inventory['archive_hash'] = payload['source_hash']
     if payload.get('previous_job_id'):
@@ -153,31 +155,68 @@ def handle(ctx, payload):
         job = ctx._owned(db)
         if job.cancel_requested:
             from .durable_jobs import JobCancelled
+
             raise JobCancelled()
         inventory['workspace_id'] = payload.get('workspace_id', job.id)
-        content = hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        content = hashlib.sha256(
+            json.dumps(inventory, sort_keys=True, separators=(',', ':')).encode()
+        ).hexdigest()
         existing = db.scalar(select(DiscoveryInventory).where(DiscoveryInventory.job_id == job.id))
         if existing is None:
-            existing = DiscoveryInventory(id=uuid.uuid4().hex, job_id=job.id, group_id=payload['group_id'],
-                source_hash=payload['source_hash'], content_hash=content, inventory=inventory)
+            existing = DiscoveryInventory(
+                id=uuid.uuid4().hex,
+                job_id=job.id,
+                group_id=payload['group_id'],
+                source_hash=payload['source_hash'],
+                content_hash=content,
+                inventory=inventory,
+            )
             db.add(existing)
-        result = {**job.result, 'inventory_id': existing.id, 'completeness': existing.inventory.get('completeness'), 'metrics': existing.inventory.get('metrics', {})}
+        result = {
+            **job.result,
+            'inventory_id': existing.id,
+            'completeness': existing.inventory.get('completeness'),
+            'metrics': existing.inventory.get('metrics', {}),
+        }
         diagnostic = None
         if existing.inventory.get('completeness') in {'invalid', 'incomplete', 'partial'}:
-            diagnostic = build_diagnostic("Discovery produced incomplete evidence", component="discovery",
-                operation="render", correlation_id=job.correlation_id, status="incomplete",
-                code="discovery_incomplete", resource={"job_id": job.id, "inventory_id": existing.id},
-                context={"stage": job.stage, "worker_id": job.worker_id, "attempts": job.attempts,
-                    "diagnostics": existing.inventory.get('diagnostics', [])})
+            diagnostic = build_diagnostic(
+                "Discovery produced incomplete evidence",
+                component="discovery",
+                operation="render",
+                correlation_id=job.correlation_id,
+                status="incomplete",
+                code="discovery_incomplete",
+                resource={"job_id": job.id, "inventory_id": existing.id},
+                context={
+                    "stage": job.stage,
+                    "worker_id": job.worker_id,
+                    "attempts": job.attempts,
+                    "diagnostics": existing.inventory.get('diagnostics', []),
+                },
+            )
             result['diagnostic'] = diagnostic
         publication = {'result': result}
         if redacted_overrides:
-            publication['payload'] = {**job.payload, 'options': {**job.payload.get('options', {}),
-                'component_overrides': selected['component_overrides']}}
+            publication['payload'] = {
+                **job.payload,
+                'options': {
+                    **job.payload.get('options', {}),
+                    'component_overrides': selected['component_overrides'],
+                },
+            }
         # SQLite has no SELECT FOR UPDATE. Fence publication with the same
         # active lease and cancellation flag in the inventory transaction.
-        changed = db.execute(update(DurableJob).where(DurableJob.id == job.id, DurableJob.status == 'running',
-            DurableJob.lease_token == job.lease_token, DurableJob.cancel_requested.is_(False)).values(**publication))
+        changed = db.execute(
+            update(DurableJob)
+            .where(
+                DurableJob.id == job.id,
+                DurableJob.status == 'running',
+                DurableJob.lease_token == job.lease_token,
+                DurableJob.cancel_requested.is_(False),
+            )
+            .values(**publication)
+        )
         if not changed.rowcount:
             db.rollback()
             ctx.check()

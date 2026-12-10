@@ -275,6 +275,28 @@ def main():
     if now.tzinfo is None:
         parser.error('--as-of must include a timezone')
     barrier = Barrier(args.jobs) if args.jobs > 1 else None
+
+    def verify_rollback(key, service_id, execution_id, before_tokens):
+        # A fresh session must see neither the staged rows nor a catalog change.
+        with Session(engine) as check:
+            assert check.scalar(select(Service.id).where(Service.service_key == key)) is None
+            assert check.scalar(select(Group.id).where(Group.name == key)) is None
+            columns_and_ids = (
+                (Execution.service_id, service_id),
+                (Finding.service_id, service_id),
+                (ServiceGroup.service_id, service_id),
+                (ServicePosture.service_id, service_id),
+                (DependencyProjection.execution_id, execution_id),
+                (FindingObservation.execution_id, execution_id),
+                (FindingClassification.service_id, service_id),
+                (FindingClassificationState.service_id, service_id),
+                (FindingClassificationChange.service_id, service_id),
+                (RiskAssessment.service_id, service_id),
+            )
+            for column, staged_id in columns_and_ids:
+                assert check.execute(select(column).where(column == staged_id).limit(1)).first() is None
+            assert before_tokens == (intelligence_token(check), packaged_catalog_token(check))
+
     def run_job(index):
         key = 'retained-worker-audit-' + uuid.uuid4().hex
         metrics = {'sql_statements': 0, 'worker_sql_statements': 0, 'mutations': Counter(), 'phase': 'staging'}
@@ -293,27 +315,29 @@ def main():
                     if transaction.is_active:
                         transaction.rollback()
                     connection.info.pop('audit_metrics', None)
-            with Session(engine) as check:
-                assert check.scalar(select(Service.id).where(Service.service_key == key)) is None
-                assert check.scalar(select(Group.id).where(Group.name == key)) is None
-                checks = ((Execution, Execution.service_id), (Finding, Finding.service_id),
-                    (ServiceGroup, ServiceGroup.service_id), (ServicePosture, ServicePosture.service_id),
-                    (DependencyProjection, DependencyProjection.execution_id),
-                    (FindingObservation, FindingObservation.execution_id), (FindingClassification, FindingClassification.service_id),
-                    (FindingClassificationState, FindingClassificationState.service_id),
-                    (FindingClassificationChange, FindingClassificationChange.service_id), (RiskAssessment, RiskAssessment.service_id))
-                for model, column in checks:
-                    target = execution_id if model in (FindingObservation, DependencyProjection) else service_id
-                    assert check.execute(select(column).where(column == target).limit(1)).first() is None
-                assert before_tokens == (intelligence_token(check), packaged_catalog_token(check))
-            report.update(job=index, as_of=now.isoformat(), inputs=[{'image_key': c['image_key'], 'sha256': sha,
-                'capture_kind': c['capture_kind'], 'captured_at': c['capture']['completed_at'],
-                'observations': len(c['findings'])} for c, sha in captures],
-                fixture_vex_injected=False, intelligence_tokens_unchanged=True, rollback_verified=True,
-                commits_allowed=False, database_note='No persistent rows; PostgreSQL sequences may advance',
+            verify_rollback(key, service_id, execution_id, before_tokens)
+            report.update(
+                job=index,
+                as_of=now.isoformat(),
+                inputs=[
+                    {
+                        'image_key': capture['image_key'],
+                        'sha256': sha,
+                        'capture_kind': capture['capture_kind'],
+                        'captured_at': capture['capture']['completed_at'],
+                        'observations': len(capture['findings']),
+                    }
+                    for capture, sha in captures
+                ],
+                fixture_vex_injected=False,
+                intelligence_tokens_unchanged=True,
+                rollback_verified=True,
+                commits_allowed=False,
+                database_note='No persistent rows; PostgreSQL sequences may advance',
                 global_application_engine='disposable in-memory SQLite; actual work explicitly bound to populated PostgreSQL',
                 sql_statements_including_staging_and_verification=metrics['sql_statements'],
-                mutations_before_rollback=dict(metrics['mutations']))
+                mutations_before_rollback=dict(metrics['mutations']),
+            )
             return report, details
         except BaseException:
             if barrier is not None:

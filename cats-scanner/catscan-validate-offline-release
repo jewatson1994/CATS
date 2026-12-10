@@ -14,10 +14,12 @@ else
   metadata_file="$(find "$DB_DIR" -type f -name metadata.json -size +0c -print -quit 2>/dev/null || true)"
 fi
 
-echo "Offline release validation:"
-python3 - <<'PY'
-import hashlib, json
+verify_provider_bundles() {
+  python3 - <<'PY'
+import hashlib
+import json
 from pathlib import Path
+
 for directory, provider, version in (
     ('loadbalancer', 'metallb', '0.16.1'),
     ('ingress', 'ingress-nginx', '1.15.1'),
@@ -25,13 +27,21 @@ for directory, provider, version in (
     root = Path('/opt/cats/validation') / directory
     bundle = json.loads((root / 'bundle.json').read_text())
     assert bundle['provider'] == provider and bundle['version'] == version
+    # Manifests use "path"; image entries use "archive".
     for entry in [bundle['manifest'], *bundle['images']]:
         path = root / entry.get('path', entry.get('archive', ''))
         assert path.resolve().parent == root.resolve()
         with path.open('rb') as stream:
-            assert hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256'], path.name
+            assert (
+                hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256']
+            ), path.name
     print(f'Offline {provider} bundle: PASS ({version}, manifest and image archive hashes verified)')
 PY
+}
+
+echo "Offline release validation:"
+verify_provider_bundles
+
 for tool in helm kubectl kind syft grype copa; do
   if command -v "$tool" >/dev/null 2>&1; then
     version="$($tool version 2>/dev/null | head -n 1 || true)"
@@ -56,7 +66,16 @@ if [[ -z "$metadata_file" ]] || ! jq -e '
 fi
 echo "Grype DB: PASS ($db_file; $(du -sh "$DB_DIR" | awk '{print $1}'))"
 
-if status_output="$(GRYPE_DB_CACHE_DIR="$DB_DIR" GRYPE_DB_AUTO_UPDATE=false GRYPE_DB_REQUIRE_UPDATE_CHECK=false GRYPE_DB_VALIDATE_AGE=false GRYPE_CHECK_FOR_APP_UPDATE=false grype db status 2>&1)"; then
+offline_grype_status() {
+  GRYPE_DB_CACHE_DIR="$DB_DIR" \
+    GRYPE_DB_AUTO_UPDATE=false \
+    GRYPE_DB_REQUIRE_UPDATE_CHECK=false \
+    GRYPE_DB_VALIDATE_AGE=false \
+    GRYPE_CHECK_FOR_APP_UPDATE=false \
+    grype db status
+}
+
+if status_output="$(offline_grype_status 2>&1)"; then
   echo "$status_output"
   echo "Grype DB usable offline: PASS"
 else

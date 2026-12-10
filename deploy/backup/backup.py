@@ -75,11 +75,15 @@ def restore_verify(dump):
                     raise ValueError('Invalid BACKUP_REQUIRED_TABLES identifier')
                 if run(sql + [f"SELECT to_regclass('{table}') IS NOT NULL"], env).strip() != 't':
                     raise RuntimeError('Required table missing in restored backup')
-            tables = run(sql + ["SELECT format('%I.%I', schemaname, tablename) FROM pg_tables "
-                                "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1"], env).splitlines()
+            table_query = (
+                "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables "
+                "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1"
+            )
+            tables = run(sql + [table_query], env).splitlines()
             for table in tables:
                 run(sql + [f'SELECT count(*) FROM {table}'], env)
-            run(sql + ['SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM pg_index WHERE NOT indisvalid) THEN 0 ELSE 1 END'], env)
+            index_check = 'SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM pg_index WHERE NOT indisvalid) THEN 0 ELSE 1 END'
+            run(sql + [index_check], env)
             return len(tables)
         finally:
             if started:

@@ -31,12 +31,16 @@ def descriptor(architecture):
 
 
 def main():
-    index = {"schemaVersion": 2, "mediaType": OCI_INDEX,
-             "annotations": {"org.opencontainers.image.revision": os.environ["GITHUB_SHA"]},
-             "manifests": [descriptor(arch) for arch in ("amd64", "arm64")]}
+    index = {
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "annotations": {"org.opencontainers.image.revision": os.environ["GITHUB_SHA"]},
+        "manifests": [descriptor(arch) for arch in ("amd64", "arm64")],
+    }
     payload = json.dumps(index, separators=(",", ":")).encode()
-    request = Request(f"{REGISTRY}/manifests/tested", method="PUT", data=payload,
-                      headers={"Content-Type": OCI_INDEX})
+    request = Request(
+        f"{REGISTRY}/manifests/tested", method="PUT", data=payload, headers={"Content-Type": OCI_INDEX}
+    )
     with urlopen(request, timeout=15) as response:
         if response.headers["Docker-Content-Digest"] != digest(payload):
             raise ValueError("Staging registry returned a different image digest")

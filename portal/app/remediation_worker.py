@@ -207,11 +207,21 @@ def maintenance():
         from .proposal_scans import maintenance as proposal_maintenance
         proposal_maintenance(db)
         from .imported_services import imported_service_predicate
-        records = db.scalars(select(RemediationExecution).where(
-            ~imported_service_predicate(RemediationExecution.service_id),
-            (RemediationExecution.status.in_(["queued", "running"])) |
-            (RemediationExecution.verification_status.in_(["queued", "running"])) |
-            (RemediationExecution.delivery_status.in_(["queued", "running", "staged", "publishing"]))).limit(200)).all()
+
+        records = db.scalars(
+            select(RemediationExecution)
+            .where(
+                ~imported_service_predicate(RemediationExecution.service_id),
+                (RemediationExecution.status.in_(["queued", "running"]))
+                | (RemediationExecution.verification_status.in_(["queued", "running"]))
+                | (
+                    RemediationExecution.delivery_status.in_(
+                        ["queued", "running", "staged", "publishing"]
+                    )
+                ),
+            )
+            .limit(200)
+        ).all()
         for record in records:
             with delivery_lock(main.REMEDIATION_JOB_ROOT / ".worker-locks", record.id) as owned:
                 if not owned:
@@ -222,21 +232,33 @@ def maintenance():
                     work.append(("remediation_execute", None, record.requested_by_id))
                 if record.verification_status in {"queued", "running"}:
                     work.append(("remediation_validate", None, record.requested_by_id))
-                attempts = db.scalars(select(DeliveryAttempt).where(DeliveryAttempt.remediation_id == record.id,
-                    DeliveryAttempt.status.in_(["queued", "running", "staged", "publishing"]))).all()
+                attempts = db.scalars(
+                    select(DeliveryAttempt).where(
+                        DeliveryAttempt.remediation_id == record.id,
+                        DeliveryAttempt.status.in_(["queued", "running", "staged", "publishing"]),
+                    )
+                ).all()
                 work.extend(("remediation_deliver", item.id, item.actor_id) for item in attempts)
                 for kind, attempt_id, actor_id in work:
-                    query = select(DurableJob).where(DurableJob.kind == kind,
+                    query = select(DurableJob).where(
+                        DurableJob.kind == kind,
                         DurableJob.service_id == record.service_id,
-                        DurableJob.payload["record_id"].as_integer() == record.id)
+                        DurableJob.payload["record_id"].as_integer() == record.id,
+                    )
                     if attempt_id:
-                        query = query.where(DurableJob.payload["attempt_id"].as_integer() == attempt_id)
+                        query = query.where(
+                            DurableJob.payload["attempt_id"].as_integer() == attempt_id
+                        )
                     job = db.scalar(query.order_by(DurableJob.created_at.desc()).limit(1))
                     if job is None:
                         enqueue_record(db, record, kind, attempt_id, actor_id)
                     elif job.status in {"failed", "cancelled"}:
-                        _fail_record(db, job, job.payload,
-                            "Worker recovery could not complete this action. Review retained results and publication or cleanup receipts before explicitly retrying.")
+                        _fail_record(
+                            db,
+                            job,
+                            job.payload,
+                            "Worker recovery could not complete this action. Review retained results and publication or cleanup receipts before explicitly retrying.",
+                        )
 
 
 if __name__ == "__main__":

@@ -174,6 +174,40 @@ run_phase() {
   fatal_phase "$name" "$rc"
 }
 
+write_sbom_summary() {
+  local sbom_count=0 report_count=0 skipped_count=0 formats='[]'
+  [ -d sboms ] && sbom_count="$(find sboms -maxdepth 1 -name '*.json' -type f | wc -l | tr -d ' ')"
+  [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
+  if [ -s sboms/formats/manifest.json ]; then
+    report_count="$(jq '.reports // [] | length' sboms/formats/manifest.json 2>/dev/null || echo 0)"
+    formats="$(jq -c '[.reports[]?.format] | unique' sboms/formats/manifest.json 2>/dev/null || echo '[]')"
+  fi
+  # Missing reports or skipped images also determine the SBOM-only exit status.
+  if [ "$report_count" -eq 0 ] || [ "$skipped_count" -gt 0 ]; then
+    overall=incomplete
+  fi
+  jq -n --arg status "$overall" \
+    --argjson sboms "$sbom_count" --argjson reports "$report_count" \
+    --argjson skipped_images "$skipped_count" --argjson formats "$formats" \
+    '{status:$status, sboms:$sboms, reports:$reports, formats:$formats, skipped_images:$skipped_images, skipped_charts:0, results:0, configuration_findings:0}' \
+    > scan-summary.json || fatal_phase summary "$?"
+}
+
+write_scan_summary() {
+  local sbom_count=0 result_count=0 skipped_count=0 skipped_chart_count=0 policy_count=0
+  [ -d sboms ] && sbom_count="$(find sboms -name '*.json' -type f | wc -l | tr -d ' ')"
+  [ -d results ] && result_count="$(find results -name '*.json' -type f | wc -l | tr -d ' ')"
+  [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
+  [ -f skipped_charts.txt ] && skipped_chart_count="$(grep -cve '^[[:space:]]*$' skipped_charts.txt || true)"
+  [ -f portal-policy-findings.json ] && policy_count="$(jq 'length' portal-policy-findings.json 2>/dev/null || echo 0)"
+  jq -n --arg status "$overall" \
+    --argjson sboms "$sbom_count" --argjson results "$result_count" \
+    --argjson skipped_images "$skipped_count" --argjson skipped_charts "$skipped_chart_count" \
+    --argjson configuration_findings "$policy_count" \
+    '{status:$status, sboms:$sboms, results:$results, skipped_images:$skipped_images, skipped_charts:$skipped_charts, configuration_findings:$configuration_findings}' \
+    > scan-summary.json || fatal_phase summary "$?"
+}
+
 overall=complete
 run_phase prepare_inputs prepare-inputs.sh || overall=incomplete
 if command -v yq >/dev/null 2>&1 && [ -f images.yml ] && [ "$(yq -r '.images // [] | length' images.yml 2>/dev/null || echo 0)" -eq 0 ]; then
@@ -190,24 +224,7 @@ fi
 
 if [ "$JOB_MODE" = "sbom" ]; then
   if command -v jq >/dev/null 2>&1; then
-    sbom_count=0
-    report_count=0
-    skipped_count=0
-    formats='[]'
-    [ -d sboms ] && sbom_count="$(find sboms -maxdepth 1 -name '*.json' -type f | wc -l | tr -d ' ')"
-    [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
-    if [ -s sboms/formats/manifest.json ]; then
-      report_count="$(jq '.reports // [] | length' sboms/formats/manifest.json 2>/dev/null || echo 0)"
-      formats="$(jq -c '[.reports[]?.format] | unique' sboms/formats/manifest.json 2>/dev/null || echo '[]')"
-    fi
-    if [ "$report_count" -eq 0 ] || [ "$skipped_count" -gt 0 ]; then
-      overall=incomplete
-    fi
-    jq -n --arg status "$overall" \
-      --argjson sboms "$sbom_count" --argjson reports "$report_count" \
-      --argjson skipped_images "$skipped_count" --argjson formats "$formats" \
-      '{status:$status, sboms:$sboms, reports:$reports, formats:$formats, skipped_images:$skipped_images, skipped_charts:0, results:0, configuration_findings:0}' \
-      > scan-summary.json || fatal_phase summary "$?"
+    write_sbom_summary
   fi
   printf '%s\n' "$overall" > scan-status.txt || fatal_phase summary "$?"
   [ "$overall" = complete ]
@@ -220,18 +237,7 @@ REPORT_ONLY=true run_phase report_to_portal report-to-portal.sh || overall=incom
 run_phase results_assembly assemble-results.sh || overall=incomplete
 
 if command -v jq >/dev/null 2>&1; then
-  sbom_count=0; result_count=0; skipped_count=0; skipped_chart_count=0; policy_count=0
-  [ -d sboms ] && sbom_count="$(find sboms -name '*.json' -type f | wc -l | tr -d ' ')"
-  [ -d results ] && result_count="$(find results -name '*.json' -type f | wc -l | tr -d ' ')"
-  [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
-  [ -f skipped_charts.txt ] && skipped_chart_count="$(grep -cve '^[[:space:]]*$' skipped_charts.txt || true)"
-  [ -f portal-policy-findings.json ] && policy_count="$(jq 'length' portal-policy-findings.json 2>/dev/null || echo 0)"
-  jq -n --arg status "$overall" \
-    --argjson sboms "$sbom_count" --argjson results "$result_count" \
-    --argjson skipped_images "$skipped_count" --argjson skipped_charts "$skipped_chart_count" \
-    --argjson configuration_findings "$policy_count" \
-    '{status:$status, sboms:$sboms, results:$results, skipped_images:$skipped_images, skipped_charts:$skipped_charts, configuration_findings:$configuration_findings}' \
-    > scan-summary.json || fatal_phase summary "$?"
+  write_scan_summary
 fi
 
 # REPORT_ONLY assembles the report without ingesting it. Portal ingestion is

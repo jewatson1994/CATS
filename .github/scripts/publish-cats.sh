@@ -37,8 +37,10 @@ if [[ "$main_sha" == "$GITHUB_SHA" ]]; then
   else
     latest_digest=$(lookup "$IMAGE:latest")
     # A retry of the same commit must preserve a newer scheduled refresh.
-    if [[ -z "$latest_digest" ]] || ! jq -e --arg sha "$GITHUB_SHA" '.annotations["org.opencontainers.image.revision"] == $sha' "$work/manifest" >/dev/null; then
-      skopeo copy --all --preserve-digests --retry-times 3 "docker://$IMAGE@$commit_digest" "docker://$IMAGE:latest"
+    if [[ -z "$latest_digest" ]] || ! jq -e --arg sha "$GITHUB_SHA" \
+        '.annotations["org.opencontainers.image.revision"] == $sha' "$work/manifest" >/dev/null; then
+      skopeo copy --all --preserve-digests --retry-times 3 \
+        "docker://$IMAGE@$commit_digest" "docker://$IMAGE:latest"
     fi
   fi
 fi

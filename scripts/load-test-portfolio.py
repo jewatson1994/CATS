@@ -377,6 +377,47 @@ def chart_files(plan, version, resources):
     return files
 
 
+def build_sbom_components(vulnerabilities, images):
+    """List each package version once per image, starting with findings."""
+    components = []
+    seen = set()
+    licenses = ("MIT", "Apache-2.0", "BSD-3-Clause", "GPL-2.0-only", "")
+    for item in vulnerabilities:
+        package, version, image = item["package"], item["installed_version"], item["image"]
+        key = (package, version, image)
+        if key in seen:
+            continue
+        seen.add(key)
+        ecosystem = next((name for name, packages in PACKAGES.items() if package in packages), "generic")
+        components.append({
+            "name": package,
+            "version": version,
+            "ecosystem": ecosystem,
+            "purl": f"pkg:{ecosystem}/{package}@{version}",
+            "image": image,
+            "license_declared": licenses[len(seen) % len(licenses)],
+        })
+
+    # Include packages without known vulnerabilities in each image's inventory.
+    for image in images:
+        reference = f"{image['name']}:{image['base']}-{image['tag']}"
+        ecosystem = image["ecosystem"]
+        for package in PACKAGES[ecosystem][:8]:
+            key = (package, "9.9.9", reference)
+            if key in seen:
+                continue
+            seen.add(key)
+            components.append({
+                "name": package,
+                "version": "9.9.9",
+                "ecosystem": ecosystem,
+                "purl": f"pkg:{ecosystem}/{package}@9.9.9",
+                "image": reference,
+                "license_declared": "MIT",
+            })
+    return components
+
+
 def build_payload(plan, scan, scans, args, now):
     version_index = scan if plan.version_change else 1
     version = f"1.{version_index}.0"
@@ -389,24 +430,7 @@ def build_payload(plan, scan, scans, args, now):
     skipped = [f"{plan.images[-1]['name']}:{plan.images[-1]['base']}-{plan.images[-1]['tag']}"] if incomplete else []
     if incomplete:
         vulnerabilities = [item for item in vulnerabilities if item["image"] not in skipped]
-    components = []
-    seen = set()
-    for item in vulnerabilities:
-        key = (item["package"], item["installed_version"], item["image"])
-        if key not in seen:
-            seen.add(key)
-            ecosystem = next((name for name, packages in PACKAGES.items() if item["package"] in packages), "generic")
-            components.append({"name": item["package"], "version": item["installed_version"], "ecosystem": ecosystem,
-                               "purl": f"pkg:{ecosystem}/{item['package']}@{item['installed_version']}", "image": item["image"],
-                               "license_declared": ["MIT", "Apache-2.0", "BSD-3-Clause", "GPL-2.0-only", ""][len(seen) % 5]})
-    for image in plan.images:  # components without known vulnerabilities
-        reference = f"{image['name']}:{image['base']}-{image['tag']}"
-        for package in PACKAGES[image["ecosystem"]][:8]:
-            key = (package, "9.9.9", reference)
-            if key not in seen:
-                seen.add(key)
-                components.append({"name": package, "version": "9.9.9", "ecosystem": image["ecosystem"],
-                                   "purl": f"pkg:{image['ecosystem']}/{package}@9.9.9", "image": reference, "license_declared": "MIT"})
+    components = build_sbom_components(vulnerabilities, plan.images)
     images = [f"{image['name']}:{image['base']}-{image['tag']}" for image in plan.images]
     body = {
         "schema_version": "1.0",

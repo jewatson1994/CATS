@@ -20,6 +20,20 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def fixture_bash():
+    git_bash = Path('C:/Program Files/Git/bin/bash.exe')
+    if os.name == 'nt' and git_bash.exists():
+        return str(git_bash)
+    return shutil.which('bash')
+
+
+def bash_path(path):
+    value = Path(path).resolve().as_posix()
+    if os.name == 'nt':
+        return '/' + value[0].lower() + value[2:]
+    return value
+
+
 class Dependencies(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -205,15 +219,10 @@ class Dependencies(unittest.TestCase):
             self.assertIn('run_dependency_preparation', content)
 
     def test_preparation_modes_network_and_oci(self):
-        bash = shutil.which('bash')
-        git_bash = Path('C:/Program Files/Git/bin/bash.exe')
-        if os.name == 'nt' and git_bash.exists():
-            bash = str(git_bash)
+        bash = fixture_bash()
         if not bash:
             self.skipTest('Bash unavailable')
-        def bash_path(path):
-            value = Path(path).resolve().as_posix()
-            return '/' + value[0].lower() + value[2:] if os.name == 'nt' else value
+
         for present in (False, True):
             if present:
                 self.unpack()
@@ -226,23 +235,30 @@ class Dependencies(unittest.TestCase):
                         env = dict(os.environ, SCRIPT_DIRECTORY=bash_path(SCRIPTS),
                             HELM_DEPENDENCY_PYTHON=bash_path(sys.executable), CHART=bash_path(self.root),
                             CALL_LOG=bash_path(log), MODE=mode, HELM_ALLOW_NETWORK=network)
-                        code = 'source "$SCRIPT_DIRECTORY/helm-dependency-helpers.sh"; is_true() { [[ "$1" == true ]]; }; helm() { printf "called\\n" >> "$CALL_LOG"; return 1; }; prepare_chart_dependencies "$CHART" "$MODE"'
+                        code = (
+                            'source "$SCRIPT_DIRECTORY/helm-dependency-helpers.sh"\n'
+                            'is_true() { [[ "$1" == true ]]; }\n'
+                            'helm() { printf "called\\n" >> "$CALL_LOG"; return 1; }\n'
+                            'prepare_chart_dependencies "$CHART" "$MODE"'
+                        )
                         result = subprocess.run([bash, '-c', code], env=env, capture_output=True, text=True)
                         should_build = not present and mode in ('auto', 'online') and network == 'true'
                         self.assertEqual(log.exists(), should_build, result.stderr)
                         self.assertEqual(result.returncode == 0, present, result.stderr)
 
     def test_build_result_is_revalidated_and_local_mode_is_shared(self):
-        git_bash = Path('C:/Program Files/Git/bin/bash.exe')
-        bash = str(git_bash) if os.name == 'nt' and git_bash.exists() else shutil.which('bash')
+        bash = fixture_bash()
         if not bash:
             self.skipTest('Bash unavailable')
-        def bash_path(path):
-            value = Path(path).resolve().as_posix()
-            return '/' + value[0].lower() + value[2:] if os.name == 'nt' else value
+
         env = dict(os.environ, SCRIPT_DIRECTORY=bash_path(SCRIPTS),
                    HELM_DEPENDENCY_PYTHON=bash_path(sys.executable), CHART=bash_path(self.root), HELM_ALLOW_NETWORK='true')
-        code = 'source "$SCRIPT_DIRECTORY/helm-dependency-helpers.sh"; is_true() { [[ "$1" == true ]]; }; helm() { echo build-called; return 0; }; prepare_chart_dependencies "$CHART" auto'
+        code = (
+            'source "$SCRIPT_DIRECTORY/helm-dependency-helpers.sh"\n'
+            'is_true() { [[ "$1" == true ]]; }\n'
+            'helm() { echo build-called; return 0; }\n'
+            'prepare_chart_dependencies "$CHART" auto'
+        )
         result = subprocess.run([bash, '-c', code], env=env, capture_output=True, text=True)
         self.assertIn('build-called', result.stdout)
         self.assertEqual(result.returncode, 1)  # Helm success alone cannot prove locality.

@@ -480,16 +480,27 @@ def main():
             for future in list(active):
                 if future.done():
                     active.remove(future)
-                    try: future.result()
-                    except Exception as exc: print("Scan attempt failed: " + type(exc).__name__ + ": " + redact(str(exc)), file=sys.stderr)
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        print(
+                            "Scan attempt failed: " + type(exc).__name__ + ": " + redact(str(exc)),
+                            file=sys.stderr,
+                        )
             if len(active) < maximum:
                 try:
                     job = worker.claim()
                     (ROOT / "readiness").touch()
-                    if job: active.add(pool.submit(worker.execute, job))
+                    if job:
+                        active.add(pool.submit(worker.execute, job))
                 except requests.RequestException as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
-                    print("Worker authentication rejected" if status in (401,403) else "Portal unavailable; waiting to claim scans", file=sys.stderr)
+                    print(
+                        "Worker authentication rejected"
+                        if status in (401, 403)
+                        else "Portal unavailable; waiting to claim scans",
+                        file=sys.stderr,
+                    )
             STOP.wait(2)
     return 0
 

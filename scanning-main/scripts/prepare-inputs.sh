@@ -32,11 +32,31 @@ bash "$(dirname "$0")/extract-helm-images.sh"
 
 helm_images_json='[]'
 if [ -s helm-images.txt ]; then
-  helm_images_json="$(jq -R -s 'split("\n") | map(select(type == "string")) | map(gsub("^\\s+|\\s+$"; "")) | map(select((ascii_downcase as $v | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"] | index($v) | not)))' helm-images.txt)"
+  helm_images_json="$(jq -R -s '
+    split("\n")
+    | map(select(type == "string"))
+    | map(gsub("^\\s+|\\s+$"; ""))
+    | map(select(
+        ascii_downcase as $v
+        | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"]
+        | index($v) | not
+      ))
+  ' helm-images.txt)"
 fi
 yq -o=json '.' images.yml \
   | jq --argjson helm_images "$helm_images_json" \
-      'def valid_image: type == "string" and (gsub("^\\s+|\\s+$"; "") | ascii_downcase as $v | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"] | index($v) | not); .images = ([((.images // [])[]?, $helm_images[]?) | select(valid_image) | gsub("^\\s+|\\s+$"; "")] | unique)' \
+      'def valid_image:
+        type == "string" and (
+          gsub("^\\s+|\\s+$"; "")
+          | ascii_downcase as $v
+          | ["", "---", "—", "-", "null", "none", "nil", "n/a", "na", "not provided", "unknown image"]
+          | index($v) | not
+        );
+      .images = ([
+        ((.images // [])[]?, $helm_images[]?)
+        | select(valid_image)
+        | gsub("^\\s+|\\s+$"; "")
+      ] | unique)' \
   | yq -P - > images.yml.next
 mv images.yml.next images.yml
 

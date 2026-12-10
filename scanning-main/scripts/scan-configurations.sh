@@ -682,7 +682,7 @@ process_values_file_apps() {
     entry="$(jq --arg name "$app_name" --arg reference "$chart_ref" --arg repository "$repo_url" --arg version "$version" --arg declared_by "$values_file" \
       '(. // {}) + {name:$name, reference:$reference, repository:$repository, version:$version, declared_by:$declared_by, declared_enabled:(if .enabled == true then "true" elif .enabled == false then "false" else "unknown" end)}' <<< "$entry")"
     process_chart_entry "$entry"
-  done < <(yq -o=json '.services // {} | to_entries[] | {name:.key, enabled:(.value.enabled // null), source_type:(.value.sourceType // .value.source_type // ""), repo_name:(.value.helmRepo.repoName // .value.helm_repo.repo_name // ""), repo_url:(.value.helmRepo.repoUrl // .value.helm_repo.repo_url // ""), version:(.value.helmRepo.version // .value.helm_repo.version // ""), chart_ref:(.value.helmRepo.chart // .value.helm_repo.chart // .value.chart // ""), values:(.value.valuesFiles // .value.values_files // [])} ' "$values_file" 2>/dev/null | jq -r '. | @base64' 2>/dev/null)
+  done < <(helm_values_app_entries "$values_file")
 }
 
 merge_image_configuration() {

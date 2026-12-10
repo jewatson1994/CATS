@@ -525,10 +525,10 @@ def main():
         verify_runtime(args.workspace)
         return
     if args.phase == 'export-runtime':
-        runtime_archive(SimpleNamespace(root=args.workspace),
-            json.loads((args.workspace / 'images.json').read_text(encoding='utf-8')))
+        images = json.loads((args.workspace / 'images.json').read_text(encoding='utf-8'))
+        runtime_archive(SimpleNamespace(root=args.workspace), images)
         return
-    require(args.phase == 'export-runtime' or args.base_image, 'Publication requires an immutable --base-image')
+    require(args.base_image, 'Publication requires an immutable --base-image')
     # Validate repository components before network writes.
     from nginx_replica_acceptance import _repository
     _repository(args.namespace)

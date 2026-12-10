@@ -263,6 +263,127 @@ def walk_references(node: object, source: Path, root: Path, roots: list[Path], e
             yield {"reference": raw, "resolved": resolved, "context": {}, "yaml_path": yaml_path, "instance": ""}
 
 
+def build_render_entries(charts, references, *, root, roots, graph_root, extraction_root):
+    """Translate discovered chart instances and remote references into render inputs."""
+
+    def apply_context(entry: dict, context: dict, source_path: str | None) -> None:
+        context = context if isinstance(context, dict) else {}
+        entry["context"] = context
+        values = context.get("values")
+        if isinstance(values, dict):
+            inline_dir = graph_root / "inline-values"
+            inline_dir.mkdir(parents=True, exist_ok=True)
+            inline_path = inline_dir / f"{entry['chart_id']}.yaml"
+            inline_path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
+            entry["values"] = [str(inline_path)]
+        elif isinstance(values, (str, list)):
+            resolved_values = []
+            values_errors = []
+            for value in [values] if isinstance(values, str) else values:
+                if isinstance(value, str):
+                    values_path, _ = path_value(
+                        value, Path(source_path or root), roots, extraction_root, values_file=True
+                    )
+                    if values_path:
+                        resolved_values.append(str(values_path))
+                    else:
+                        values_errors.append(f"Values file not found inside the uploaded artifact: {value}")
+                else:
+                    values_errors.append("Values file references must be strings")
+            if resolved_values:
+                entry["values"] = resolved_values
+            if values_errors:
+                entry["values_errors"] = values_errors
+        if isinstance(context.get("release"), str):
+            entry["release"] = context["release"]
+        if isinstance(context.get("namespace"), str):
+            entry["namespace"] = context["namespace"]
+        if context.get("set") is not None:
+            entry["set"] = context["set"]
+        for key in ("alias", "condition", "tags", "include_crds", "dependency_mode", "framework"):
+            if context.get(key) is not None:
+                entry[key] = context[key]
+
+    entries = []
+    for chart in charts.values():
+        if chart.get("embedded_dependency") or chart.get("chart_type") == "library":
+            continue
+        if chart.get("source_only"):
+            continue
+        entry = {
+            "path": chart["path"],
+            "name": chart["chart"],
+            "instance": chart.get("instance") or "",
+            "release": chart["chart"],
+            "version": chart.get("version"),
+            "chart_type": chart.get("chart_type", "application"),
+            "declared_by": chart.get("discovery_source_file") or "filesystem",
+            "declared_enabled": "unknown",
+            "chart_id": chart["chart_id"],
+            "parent_chart": chart.get("parent"),
+            "parent_chart_name": chart.get("parent_chart_name") or "Root",
+            "discovery_method": chart.get("discovery_method"),
+            "discovery_source_file": chart.get("discovery_source_file"),
+            "yaml_path": chart.get("yaml_path"),
+            "reference": chart.get("reference"),
+            "confidence": chart.get("confidence"),
+            "context": chart.get("context") or {},
+        }
+        apply_context(entry, chart.get("context") or {}, chart.get("discovery_source_path"))
+        entries.append(entry)
+
+    # External references remain render candidates, but the shell workers
+    # enforce HELM_ALLOW_NETWORK and configured repository/OCI access.
+    known_remote = {
+        (
+            item.get("reference"),
+            item.get("repository"),
+            item.get("version"),
+            item.get("instance"),
+            json.dumps(item.get("context") or {}, sort_keys=True, default=str),
+        )
+        for item in entries
+        if item.get("reference")
+    }
+    for reference in references:
+        raw = str(reference.get("reference") or "")
+        repository = reference.get("repository")
+        if reference.get("resolution_status") == "LOCAL_CHART" or not raw:
+            continue
+        if reference.get("discovery_method") == "Chart.yaml dependency":
+            continue
+        if not (repository or raw.startswith("oci://")):
+            continue
+        context_key = json.dumps(reference.get("context") or {}, sort_keys=True, default=str)
+        key = (raw, repository, reference.get("version"), reference.get("instance"), context_key)
+        if key in known_remote:
+            continue
+        known_remote.add(key)
+        complete_reference = helm_reference(raw, repository)
+        entry = {
+            "name": Path(raw.rstrip("/")).name or raw,
+            "instance": reference.get("instance") or "",
+            "reference": complete_reference,
+            "repository": None if repository and repository.startswith("oci://") else repository,
+            "source_repository": repository,
+            "version": reference.get("version"),
+            "declared_by": reference.get("source_file"),
+            "declared_enabled": "unknown",
+            "chart_id": hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24],
+            "parent_chart": reference.get("parent_chart"),
+            "parent_chart_name": reference.get("parent_chart_name") or "Root",
+            "discovery_method": reference.get("discovery_method"),
+            "discovery_source_file": reference.get("source_file"),
+            "yaml_path": reference.get("yaml_path"),
+            "confidence": reference.get("confidence", "MEDIUM"),
+            "graph_discovery": True,
+        }
+        apply_context(entry, reference.get("context") or {}, reference.get("source_path"))
+        entries.append(entry)
+
+    return entries
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
@@ -279,23 +400,47 @@ def main() -> int:
 
     charts: dict[tuple[str, str], dict] = {}
     file_inventories = {root: source_files(root)}
-    chart_paths = sorted({path.parent.resolve() for path in file_inventories[root]
-                          if path.name == "Chart.yaml" and inside(path, roots)})
+    chart_paths = sorted(
+        {
+            path.parent.resolve()
+            for path in file_inventories[root]
+            if path.name == "Chart.yaml" and inside(path, roots)
+        }
+    )
     for chart_path in chart_paths:
         name, version, chart_type = chart_meta(chart_path)
         chart_id = chart_identity(chart_path, name, version, {})
-        charts[(str(chart_path), json.dumps({"context": {}, "instance": ""}, sort_keys=True))] = {"chart_id": chart_id, "chart": name, "instance": "", "version": version,
-            "path": str(chart_path), "source": canonical_source(chart_path, root), "parent": None,
-            "discovery_method": "filesystem", "discovery_source_file": None, "yaml_path": None,
+        charts[(str(chart_path), json.dumps({"context": {}, "instance": ""}, sort_keys=True))] = {
+            "chart_id": chart_id,
+            "chart": name,
+            "instance": "",
+            "version": version,
+            "path": str(chart_path),
+            "source": canonical_source(chart_path, root),
+            "parent": None,
+            "discovery_method": "filesystem",
+            "discovery_source_file": None,
+            "yaml_path": None,
             "discovery_source_path": None,
-            "reference": None, "confidence": "HIGH", "resolution": "LOCAL_CHART", "status": "Discovered",
-            "embedded_dependency": False, "chart_type": chart_type, "context": {}}
+            "reference": None,
+            "confidence": "HIGH",
+            "resolution": "LOCAL_CHART",
+            "status": "Discovered",
+            "embedded_dependency": False,
+            "chart_type": chart_type,
+            "context": {},
+        }
 
     # Packaged charts are first-class artifact inputs even when no YAML file
     # happens to point at them. Extraction is content-addressed and guarded by
     # the archive path/symlink checks in ``extract_package``.
-    package_paths = sorted({path.resolve() for path in file_inventories[root]
-                            if path.name.endswith((".tgz", ".tar.gz", ".zip"))})
+    package_paths = sorted(
+        {
+            path.resolve()
+            for path in file_inventories[root]
+            if path.name.endswith((".tgz", ".tar.gz", ".zip"))
+        }
+    )
     for package_path in package_paths:
         packaged_chart = extract_package(package_path, extraction_root, roots)
         if not packaged_chart or not (packaged_chart / "Chart.yaml").is_file():
@@ -304,25 +449,45 @@ def main() -> int:
         key = (str(packaged_chart), json.dumps({"context": {}, "instance": ""}, sort_keys=True))
         if key in charts:
             continue
-        vendored_parent = max((item for item in charts.values()
-                               if (Path(item["path"]) / "charts") in package_path.parents),
-                              key=lambda item: len(Path(item["path"]).parts), default=None)
-        charts[key] = {"chart_id": chart_identity(packaged_chart, name, version, {}), "chart": name, "instance": "", "version": version,
-            "path": str(packaged_chart), "source": canonical_source(package_path, root),
-            "discovery_method": "packaged chart", "discovery_source_file": canonical_source(package_path, root),
-            "discovery_source_path": str(package_path), "yaml_path": None, "reference": package_path.name,
-            "confidence": "HIGH", "resolution": "LOCAL_CHART", "status": "Discovered",
-            "embedded_dependency": bool(vendored_parent), "chart_type": chart_type,
+        vendored_parent = max(
+            (item for item in charts.values() if (Path(item["path"]) / "charts") in package_path.parents),
+            key=lambda item: len(Path(item["path"]).parts),
+            default=None,
+        )
+        charts[key] = {
+            "chart_id": chart_identity(packaged_chart, name, version, {}),
+            "chart": name,
+            "instance": "",
+            "version": version,
+            "path": str(packaged_chart),
+            "source": canonical_source(package_path, root),
+            "discovery_method": "packaged chart",
+            "discovery_source_file": canonical_source(package_path, root),
+            "discovery_source_path": str(package_path),
+            "yaml_path": None,
+            "reference": package_path.name,
+            "confidence": "HIGH",
+            "resolution": "LOCAL_CHART",
+            "status": "Discovered",
+            "embedded_dependency": bool(vendored_parent),
+            "chart_type": chart_type,
             "parent": vendored_parent["chart_id"] if vendored_parent else None,
-            "parent_chart_name": vendored_parent["chart"] if vendored_parent else None, "context": {}}
+            "parent_chart_name": vendored_parent["chart"] if vendored_parent else None,
+            "context": {},
+        }
 
     # Establish structural parentage before following references. A standard
     # vendored child is represented in the graph but is not independently
     # rendered because the parent Helm render already contains it.
     for chart in charts.values():
         chart_path = Path(chart["path"])
-        ancestors = [candidate for candidate in charts.values()
-                     if candidate is not chart and chart_path.parent != chart_path and Path(candidate["path"]) in chart_path.parents]
+        ancestors = [
+            candidate
+            for candidate in charts.values()
+            if candidate is not chart
+            and chart_path.parent != chart_path
+            and Path(candidate["path"]) in chart_path.parents
+        ]
         if ancestors:
             parent = max(ancestors, key=lambda item: len(Path(item["path"]).parts))
             chart["parent"] = parent["chart_id"]
@@ -338,15 +503,24 @@ def main() -> int:
         # It must never inherit whichever top-level chart happened to be
         # traversed first. Walk ancestors instead of resolving every chart for
         # every document; the nearest chart owns the source.
-        return next((owners_by_path[path] for path in (resolved_file, *resolved_file.parents)
-                     if path in owners_by_path), None)
+        return next(
+            (
+                owners_by_path[path]
+                for path in (resolved_file, *resolved_file.parents)
+                if path in owners_by_path
+            ),
+            None,
+        )
 
     def document_sources(document_roots: list[Path]):
         for document_root in document_roots:
             if document_root not in file_inventories:
                 file_inventories[document_root] = source_files(document_root)
             for path in file_inventories[document_root]:
-                if path.suffix.lower() in {".yaml", ".yml"} and path.name not in {"Chart.yaml", "Chart.lock"}:
+                if path.suffix.lower() in {".yaml", ".yml"} and path.name not in {
+                    "Chart.yaml",
+                    "Chart.lock",
+                }:
                     yield path
 
     references: list[dict] = []
@@ -358,7 +532,14 @@ def main() -> int:
     while queue and len(charts) < MAX_CHARTS and len(references) < MAX_REFS:
         chart = queue.pop(0)
         chart_path = Path(chart["path"])
-        instance_key = (str(chart_path), json.dumps({"context": chart.get("context") or {}, "instance": chart.get("instance") or ""}, sort_keys=True, default=str))
+        instance_key = (
+            str(chart_path),
+            json.dumps(
+                {"context": chart.get("context") or {}, "instance": chart.get("instance") or ""},
+                sort_keys=True,
+                default=str,
+            ),
+        )
         if instance_key in visited_sources:
             continue
         visited_sources.add(instance_key)
@@ -368,13 +549,28 @@ def main() -> int:
             chart_data = yaml.safe_load(chart_yaml.read_text(encoding="utf-8-sig")) or {}
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             chart_data = {}
-        for dependency in chart_data.get("dependencies", []) if isinstance(chart_data.get("dependencies"), list) else []:
+        for dependency in (
+            chart_data.get("dependencies", []) if isinstance(chart_data.get("dependencies"), list) else []
+        ):
             if isinstance(dependency, dict) and dependency.get("name"):
-                references.append({"parent_chart": chart["chart_id"], "reference": dependency.get("name"), "repository": dependency.get("repository"),
-                                   "chart_reference": helm_reference(str(dependency.get("name")), dependency.get("repository")),
-                                   "version": dependency.get("version"), "discovery_method": "Chart.yaml dependency", "source_file": canonical_source(chart_yaml, root),
-                                   "source_path": str(chart_yaml.resolve()), "yaml_path": "dependencies", "context": {},
-                                   "confidence": "HIGH", "resolution_status": "DECLARED_DEPENDENCY"})
+                references.append(
+                    {
+                        "parent_chart": chart["chart_id"],
+                        "reference": dependency.get("name"),
+                        "repository": dependency.get("repository"),
+                        "chart_reference": helm_reference(
+                            str(dependency.get("name")), dependency.get("repository")
+                        ),
+                        "version": dependency.get("version"),
+                        "discovery_method": "Chart.yaml dependency",
+                        "source_file": canonical_source(chart_yaml, root),
+                        "source_path": str(chart_yaml.resolve()),
+                        "yaml_path": "dependencies",
+                        "context": {},
+                        "confidence": "HIGH",
+                        "resolution_status": "DECLARED_DEPENDENCY",
+                    }
+                )
         document_roots = [root if chart.get("parent") is None else chart_path]
         # Deployment declarations alongside archives supply their instance
         # values. Also inspect the extracted chart, excluded from root walks.
@@ -403,12 +599,21 @@ def main() -> int:
                     raw = str(candidate.get("reference") or "")
                     resolved = candidate.get("resolved")
                     relationship_parent = chart["chart_id"] if owner else None
-                    ref_entry = {"parent_chart": relationship_parent, "parent_chart_name": chart.get("chart") if owner else "Root", "instance": candidate.get("instance") or "",
-                                 "reference": raw, "repository": candidate.get("repository"),
-                                 "version": (candidate.get("context") or {}).get("version"), "discovery_method": "recursive YAML reference",
-                                 "source_file": canonical_source(source_file, root), "yaml_path": candidate.get("yaml_path") or "—",
-                                 "source_path": str(source_file.resolve()), "context": candidate.get("context") or {},
-                                 "confidence": "MEDIUM", "resolution_status": "UNRESOLVED"}
+                    ref_entry = {
+                        "parent_chart": relationship_parent,
+                        "parent_chart_name": chart.get("chart") if owner else "Root",
+                        "instance": candidate.get("instance") or "",
+                        "reference": raw,
+                        "repository": candidate.get("repository"),
+                        "version": (candidate.get("context") or {}).get("version"),
+                        "discovery_method": "recursive YAML reference",
+                        "source_file": canonical_source(source_file, root),
+                        "yaml_path": candidate.get("yaml_path") or "—",
+                        "source_path": str(source_file.resolve()),
+                        "context": candidate.get("context") or {},
+                        "confidence": "MEDIUM",
+                        "resolution_status": "UNRESOLVED",
+                    }
                     if resolved:
                         ref_entry["confidence"] = "HIGH"
                     elif raw.startswith("oci://"):
@@ -429,29 +634,76 @@ def main() -> int:
                         child_name, child_version, child_type = chart_meta(child_path)
                         context = candidate.get("context") or {}
                         instance = str(candidate.get("instance") or "")
-                        key = (str(child_path), json.dumps({"context": context, "instance": instance}, sort_keys=True, default=str))
+                        key = (
+                            str(child_path),
+                            json.dumps(
+                                {"context": context, "instance": instance}, sort_keys=True, default=str
+                            ),
+                        )
                         if key not in charts and len(charts) < MAX_CHARTS:
-                            child_id = chart_identity(child_path, child_name, child_version, {**context, "__instance": instance})
-                            embedded = bool(relationship_parent and (chart_path / "charts") in child_path.parents)
-                            charts[key] = {"chart_id": child_id, "chart": child_name, "instance": instance, "version": child_version, "path": str(child_path),
-                            "source": canonical_source(child_path, root), "parent": relationship_parent, "parent_chart_name": chart.get("chart") if relationship_parent else "Root", "discovery_method": ref_entry["discovery_method"],
-                                "discovery_source_file": ref_entry["source_file"], "discovery_source_path": str(source_file.resolve()),
-                                "yaml_path": ref_entry["yaml_path"], "reference": raw,
-                                "confidence": ref_entry["confidence"], "resolution": "LOCAL_CHART", "status": "Discovered",
-                                "embedded_dependency": embedded, "chart_type": child_type, "context": context}
+                            child_id = chart_identity(
+                                child_path, child_name, child_version, {**context, "__instance": instance}
+                            )
+                            embedded = bool(
+                                relationship_parent and (chart_path / "charts") in child_path.parents
+                            )
+                            charts[key] = {
+                                "chart_id": child_id,
+                                "chart": child_name,
+                                "instance": instance,
+                                "version": child_version,
+                                "path": str(child_path),
+                                "source": canonical_source(child_path, root),
+                                "parent": relationship_parent,
+                                "parent_chart_name": chart.get("chart") if relationship_parent else "Root",
+                                "discovery_method": ref_entry["discovery_method"],
+                                "discovery_source_file": ref_entry["source_file"],
+                                "discovery_source_path": str(source_file.resolve()),
+                                "yaml_path": ref_entry["yaml_path"],
+                                "reference": raw,
+                                "confidence": ref_entry["confidence"],
+                                "resolution": "LOCAL_CHART",
+                                "status": "Discovered",
+                                "embedded_dependency": embedded,
+                                "chart_type": child_type,
+                                "context": context,
+                            }
                             owners_by_path.setdefault(child_path.resolve(), charts[key])
                             queue.append(charts[key])
-                        ref_entry.update(resolution_status="LOCAL_CHART", resolved_path=str(child_path), chart_name=child_name, chart_version=child_version)
+                        ref_entry.update(
+                            resolution_status="LOCAL_CHART",
+                            resolved_path=str(child_path),
+                            chart_name=child_name,
+                            chart_version=child_version,
+                        )
                     elif raw.startswith(("oci://", "http://", "https://")) or candidate.get("repository"):
-                        unresolved.append({"type": "Helm Chart", "item": raw, "reason": "External chart resolution is controlled by configured Helm/OCI access and was not available during discovery.",
-                                           "source_file": ref_entry["source_file"], "yaml_path": ref_entry["yaml_path"],
-                                           "repository": ref_entry.get("repository"), "version": ref_entry.get("version"),
-                                           "parent_chart": relationship_parent, "instance": ref_entry.get("instance") or ""})
+                        unresolved.append(
+                            {
+                                "type": "Helm Chart",
+                                "item": raw,
+                                "reason": "External chart resolution is controlled by configured Helm/OCI access and was not available during discovery.",
+                                "source_file": ref_entry["source_file"],
+                                "yaml_path": ref_entry["yaml_path"],
+                                "repository": ref_entry.get("repository"),
+                                "version": ref_entry.get("version"),
+                                "parent_chart": relationship_parent,
+                                "instance": ref_entry.get("instance") or "",
+                            }
+                        )
                     else:
-                        unresolved.append({"type": "Helm Chart", "item": raw, "reason": "Referenced path did not resolve to a chart inside the uploaded artifact.",
-                                           "source_file": ref_entry["source_file"], "yaml_path": ref_entry["yaml_path"],
-                                           "repository": ref_entry.get("repository"), "version": ref_entry.get("version"),
-                                           "parent_chart": relationship_parent, "instance": ref_entry.get("instance") or ""})
+                        unresolved.append(
+                            {
+                                "type": "Helm Chart",
+                                "item": raw,
+                                "reason": "Referenced path did not resolve to a chart inside the uploaded artifact.",
+                                "source_file": ref_entry["source_file"],
+                                "yaml_path": ref_entry["yaml_path"],
+                                "repository": ref_entry.get("repository"),
+                                "version": ref_entry.get("version"),
+                                "parent_chart": relationship_parent,
+                                "instance": ref_entry.get("instance") or "",
+                            }
+                        )
             # Empty/malformed sources are also attempted only once. If a
             # reference introduced a nearer owner mid-file, leave remaining
             # documents available for that chart's turn.
@@ -479,28 +731,40 @@ def main() -> int:
         if not parent:
             continue
         dependency_name = str(reference.get("reference") or "")
-        candidates = [item for item in charts.values()
-                      if item.get("chart") == dependency_name and
-                       (Path(parent["path"]) / "charts") in Path(item["path"]).parents and
-                       (not reference.get("version") or item.get("version") == reference.get("version"))]
+        candidates = [
+            item
+            for item in charts.values()
+            if item.get("chart") == dependency_name
+            and (Path(parent["path"]) / "charts") in Path(item["path"]).parents
+            and (not reference.get("version") or item.get("version") == reference.get("version"))
+        ]
         if not candidates:
-            candidates = [item for item in charts.values()
-                          if item.get("chart") == dependency_name and
-                          item.get("discovery_method") == "packaged chart" and
-                           item.get("parent") == parent["chart_id"] and
-                           item.get("embedded_dependency") and
-                          (not reference.get("version") or item.get("version") == reference.get("version"))]
+            candidates = [
+                item
+                for item in charts.values()
+                if item.get("chart") == dependency_name
+                and item.get("discovery_method") == "packaged chart"
+                and item.get("parent") == parent["chart_id"]
+                and item.get("embedded_dependency")
+                and (not reference.get("version") or item.get("version") == reference.get("version"))
+            ]
         if candidates:
             child = min(candidates, key=lambda item: len(Path(item["path"]).parts))
             if child.get("parent") is None:
                 child["parent"] = parent["chart_id"]
                 child["parent_chart_name"] = parent.get("chart")
                 package_source = Path(child.get("discovery_source_path") or "")
-                child["embedded_dependency"] = (package_source.parent.name == "charts" and
-                                                  Path(parent["path"]).resolve() in package_source.resolve().parents)
-            reference.update(resolution_status="LOCAL_CHART", resolved_path=child["path"],
-                             chart_name=child.get("chart"), chart_version=child.get("version"),
-                             chart_type=child.get("chart_type"))
+                child["embedded_dependency"] = (
+                    package_source.parent.name == "charts"
+                    and Path(parent["path"]).resolve() in package_source.resolve().parents
+                )
+            reference.update(
+                resolution_status="LOCAL_CHART",
+                resolved_path=child["path"],
+                chart_name=child.get("chart"),
+                chart_version=child.get("version"),
+                chart_type=child.get("chart_type"),
+            )
         else:
             # The parent Helm render decides whether this dependency is
             # available (including an allowed dependency build). Reporting it
@@ -513,108 +777,55 @@ def main() -> int:
     reference_keys = set()
     stable_references = []
     for reference in references:
-        key = (reference.get("parent_chart"), reference.get("reference"), reference.get("repository"),
-               reference.get("version"), reference.get("source_file"), reference.get("yaml_path"))
+        key = (
+            reference.get("parent_chart"),
+            reference.get("reference"),
+            reference.get("repository"),
+            reference.get("version"),
+            reference.get("source_file"),
+            reference.get("yaml_path"),
+        )
         if key in reference_keys:
             continue
         reference_keys.add(key)
         stable_references.append(reference)
     references = stable_references
 
-    def apply_context(entry: dict, context: dict, source_path: str | None) -> None:
-        context = context if isinstance(context, dict) else {}
-        entry["context"] = context
-        values = context.get("values")
-        if isinstance(values, dict):
-            inline_dir = graph_root / "inline-values"
-            inline_dir.mkdir(parents=True, exist_ok=True)
-            inline_path = inline_dir / f"{entry['chart_id']}.yaml"
-            inline_path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
-            entry["values"] = [str(inline_path)]
-        elif isinstance(values, (str, list)):
-            resolved_values = []
-            values_errors = []
-            for value in ([values] if isinstance(values, str) else values):
-                if isinstance(value, str):
-                    values_path, _ = path_value(value, Path(source_path or root), roots, extraction_root, values_file=True)
-                    if values_path:
-                        resolved_values.append(str(values_path))
-                    else:
-                        values_errors.append(f"Values file not found inside the uploaded artifact: {value}")
-                else:
-                    values_errors.append("Values file references must be strings")
-            if resolved_values:
-                entry["values"] = resolved_values
-            if values_errors:
-                entry["values_errors"] = values_errors
-        if isinstance(context.get("release"), str):
-            entry["release"] = context["release"]
-        if isinstance(context.get("namespace"), str):
-            entry["namespace"] = context["namespace"]
-        if context.get("set") is not None:
-            entry["set"] = context["set"]
-        for key in ("alias", "condition", "tags", "include_crds", "dependency_mode", "framework"):
-            if context.get(key) is not None:
-                entry[key] = context[key]
-
-    entries = []
-    for chart in charts.values():
-        if chart.get("embedded_dependency") or chart.get("chart_type") == "library":
-            continue
-        if chart.get("source_only"):
-            continue
-        entry = {"path": chart["path"], "name": chart["chart"], "instance": chart.get("instance") or "", "release": chart["chart"], "version": chart.get("version"),
-                 "chart_type": chart.get("chart_type", "application"),
-                 "declared_by": chart.get("discovery_source_file") or "filesystem", "declared_enabled": "unknown",
-                 "chart_id": chart["chart_id"], "parent_chart": chart.get("parent"), "parent_chart_name": chart.get("parent_chart_name") or "Root",
-                 "discovery_method": chart.get("discovery_method"),
-                 "discovery_source_file": chart.get("discovery_source_file"), "yaml_path": chart.get("yaml_path"),
-                 "reference": chart.get("reference"), "confidence": chart.get("confidence"), "context": chart.get("context") or {}}
-        apply_context(entry, chart.get("context") or {}, chart.get("discovery_source_path"))
-        entries.append(entry)
-
-    # External references remain render candidates, but the shell workers
-    # enforce HELM_ALLOW_NETWORK and configured repository/OCI access.
-    known_remote = {(item.get("reference"), item.get("repository"), item.get("version"), item.get("instance"),
-                     json.dumps(item.get("context") or {}, sort_keys=True, default=str))
-                    for item in entries if item.get("reference")}
-    for reference in references:
-        raw = str(reference.get("reference") or "")
-        repository = reference.get("repository")
-        if reference.get("resolution_status") == "LOCAL_CHART" or not raw:
-            continue
-        if reference.get("discovery_method") == "Chart.yaml dependency":
-            continue
-        if not (repository or raw.startswith("oci://")):
-            continue
-        context_key = json.dumps(reference.get("context") or {}, sort_keys=True, default=str)
-        key = (raw, repository, reference.get("version"), reference.get("instance"), context_key)
-        if key in known_remote:
-            continue
-        known_remote.add(key)
-        complete_reference = helm_reference(raw, repository)
-        entry = {"name": Path(raw.rstrip("/")).name or raw, "instance": reference.get("instance") or "", "reference": complete_reference,
-                        "repository": None if repository and repository.startswith("oci://") else repository,
-                        "source_repository": repository,
-                        "version": reference.get("version"), "declared_by": reference.get("source_file"),
-                        "declared_enabled": "unknown", "chart_id": hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24],
-                        "parent_chart": reference.get("parent_chart"), "parent_chart_name": reference.get("parent_chart_name") or "Root", "discovery_method": reference.get("discovery_method"),
-                        "discovery_source_file": reference.get("source_file"), "yaml_path": reference.get("yaml_path"),
-                        "confidence": reference.get("confidence", "MEDIUM"), "graph_discovery": True}
-        apply_context(entry, reference.get("context") or {}, reference.get("source_path"))
-        entries.append(entry)
+    entries = build_render_entries(
+        charts, references, root=root, roots=roots, graph_root=graph_root, extraction_root=extraction_root
+    )
 
     warnings = []
     if len(charts) >= MAX_CHARTS:
-        warnings.append({"type": "Helm Discovery", "item": "chart limit", "reason": f"Discovery limit {MAX_CHARTS} reached"})
+        warnings.append(
+            {
+                "type": "Helm Discovery",
+                "item": "chart limit",
+                "reason": f"Discovery limit {MAX_CHARTS} reached",
+            }
+        )
     if len(references) >= MAX_REFS:
-        warnings.append({"type": "Helm Discovery", "item": "reference limit", "reason": f"Discovery limit {MAX_REFS} references reached"})
-    graph = {"schema_version": "1.0", "root": str(root), "charts": list(charts.values()), "references": references,
-             "unresolved": unresolved, "warnings": warnings}
+        warnings.append(
+            {
+                "type": "Helm Discovery",
+                "item": "reference limit",
+                "reason": f"Discovery limit {MAX_REFS} references reached",
+            }
+        )
+    graph = {
+        "schema_version": "1.0",
+        "root": str(root),
+        "charts": list(charts.values()),
+        "references": references,
+        "unresolved": unresolved,
+        "warnings": warnings,
+    }
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(graph, indent=2), encoding="utf-8")
     entries_path.parent.mkdir(parents=True, exist_ok=True)
-    entries_path.write_text("\n".join(json.dumps(entry) for entry in entries) + ("\n" if entries else ""), encoding="utf-8")
+    entries_path.write_text(
+        "\n".join(json.dumps(entry) for entry in entries) + ("\n" if entries else ""), encoding="utf-8"
+    )
     return 0
 
 

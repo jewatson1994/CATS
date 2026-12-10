@@ -13,10 +13,12 @@ def command(environment=None, *, socket_present=None, arguments=()):
     env = os.environ if environment is None else environment
     role = selected_role(env)
     if role == "runtime-agent":
-        return [sys.executable, "-B", "-u", "-m", "cats_runtime", *(arguments or ("run", "--source", "kubernetes"))]
+        runtime_args = arguments or ("run", "--source", "kubernetes")
+        return [sys.executable, "-B", "-u", "-m", "cats_runtime", *runtime_args]
     if env.get("CATS_IMAGE_VARIANT") == "runtime-arm64":
         raise RuntimeError("The linux/arm64 CATS image supports only CATS_ROLE=runtime-agent")
-    socket_present = Path("/var/run/docker.sock").exists() if socket_present is None else socket_present
+    if socket_present is None:
+        socket_present = Path("/var/run/docker.sock").exists()
     if role == "hq":
         if socket_present:
             raise RuntimeError("HQ must not mount a Docker socket; use a dedicated validator host")
@@ -25,7 +27,8 @@ def command(environment=None, *, socket_present=None, arguments=()):
         raise RuntimeError("CATS_ROLE must be hq, validator, validator-appliance, or runtime-agent")
     if not socket_present:
         raise RuntimeError("Validator requires the dedicated host Docker socket")
-    missing = [tool for tool in ("docker", "kind", "kubectl", "helm", "bash", "tar") if not shutil.which(tool)]
+    validator_tools = ("docker", "kind", "kubectl", "helm", "bash", "tar")
+    missing = [tool for tool in validator_tools if not shutil.which(tool)]
     if missing:
         raise RuntimeError("Validator runtime tools missing: " + ", ".join(missing))
     if role == "validator-appliance":
