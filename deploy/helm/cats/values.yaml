@@ -32,7 +32,7 @@ intelligenceDatabase:
   port: 5432
   name: cats_intelligence
   username: cats_intelligence
-  size: 30Gi
+  size: 64Gi
   storageClass: ""
   resources: {}
 

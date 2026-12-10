@@ -5,7 +5,7 @@ Install this chart once per CATS instance. The default `full` mode runs the port
 ## Prepare the cluster
 
 - Use Kubernetes 1.31 or newer with Linux amd64 nodes and Helm 3.17 or newer. The chart pulls `ghcr.io/jewatson1994/cats-tool` at the commit tag in `Chart.yaml`. To use a locally built or mirrored full image, set `image.reference` to its tag or digest. For private images, set `imagePullSecrets` to a list of Secret name objects. [Build the full image from source](../../../README.md#build-from-source)
-- Provision a POSIX filesystem that supports ownership changes and concurrent writes across pods. Defaults are a 100 GiB ReadWriteMany claim for CATS, 20 GiB ReadWriteOnce for PostgreSQL and, in full mode, 30 GiB ReadWriteOnce for intelligence PostgreSQL. Select appropriate storage classes or supply a dedicated bound claim with `persistence.existingClaim`. A single-node installation can use `persistence.accessModes: [ReadWriteOnce]` with all pods pinned to that node via `nodeSelector`.
+- Provision a POSIX filesystem that supports ownership changes and concurrent writes across pods. Defaults are a 100 GiB ReadWriteMany claim for CATS, 20 GiB ReadWriteOnce for PostgreSQL and, in full mode, 64 GiB ReadWriteOnce for intelligence PostgreSQL. Select appropriate storage classes or supply a dedicated bound application claim with `persistence.existingClaim`. A single-node installation can use `persistence.accessModes: [ReadWriteOnce]` with all pods pinned to that node via `nodeSelector`.
 - For full mode with action workers, prepare eligible nodes as described below. Use a CNI that enforces NetworkPolicy to restrict access to scan control and the optional patch broker. Reserve node disk space for the release image and temporary scans. The scan worker's scratch limit is 20 GiB.
 - Size nodes for the worker limits or set explicit CPU and memory requests in `workerResources`. Kubernetes uses a container's limit as its request when that request is omitted. For example, the polling worker defaults to 1 CPU and 4 GiB.
 
@@ -82,11 +82,13 @@ From the repository root, run the following against the intended Kubernetes cont
 
 ```sh
 helm upgrade --install cats deploy/helm/cats -n cats -f site-values.yaml \
-  --wait --wait-for-jobs --timeout 30m
+  --wait --timeout 30m
 kubectl -n cats get pods,pvc
 curl --fail https://cats.example.org/readyz
 curl --fail https://registry.cats.example.org/healthz
 ```
+
+In full mode, the portal can serve requests while the intelligence Job imports its first snapshot. Check the Job with `kubectl -n cats get jobs -l app.kubernetes.io/component=intelligence-importer` and confirm the installed package in the portal's Risk Intelligence view. The project measured a 43-minute first import and 24.3 GB of database tables and indexes, with additional disk needed for WAL and temporary files. To make Helm wait for the import, add `--wait-for-jobs` and allow time for the cold import on your hardware. [Measured import results](../../../docs/embedded-intelligence.md#measured-release-results)
 
 To install the packaged chart, use the downloaded `cats-0.1.0.tgz` in place of `deploy/helm/cats`. The archive includes the node seccomp profile at `cats/files/discovery-seccomp-amd64.json`.
 
