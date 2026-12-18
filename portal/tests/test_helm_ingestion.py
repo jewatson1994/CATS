@@ -254,9 +254,14 @@ def test_183_mib_archive_spooled_on_disk(tmp_path):
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_request_limit_before_and_during_parsing(monkeypatch, chunked):
+@pytest.mark.parametrize("built_ui", [False, True])
+def test_request_limit_before_and_during_parsing(monkeypatch, tmp_path, chunked, built_ui):
     from fastapi.testclient import TestClient
-    from app.main import app
+    from app.main import app, templates
+    index = tmp_path / "index.html"
+    if built_ui:
+        index.write_text("<html><head></head></html>", encoding="utf-8")
+    monkeypatch.setattr(templates, "frontend_index", index)
     monkeypatch.setenv("CATS_UPLOAD_REQUEST_MAX_BYTES", "32")
     data = [b"image_list=", b"x" * 64] if chunked else b"image_list=" + b"x" * 64
     response = TestClient(app).post("/scan", content=iter(data) if chunked else data, headers={"content-type": "application/x-www-form-urlencoded"})

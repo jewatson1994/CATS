@@ -5,7 +5,7 @@ from functools import partial
 import json
 from datetime import date, datetime
 
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from .performance import performance_scope
 from starlette.templating import Jinja2Templates
 from .frontend_portfolio import cybersecurity_data
@@ -359,12 +359,17 @@ class ReactTemplates(Jinja2Templates):
         if name not in MIGRATED_PAGES or request is None:
             return super().TemplateResponse(*args, **kwargs)
         wants_json = _wants_page_json(request.headers.get("accept", ""))
+        options = dict(zip(("status_code", "headers", "media_type", "background"), remaining))
+        options.update({key: kwargs[key] for key in ("status_code", "headers", "background") if key in kwargs})
+        options.pop("media_type", None)
         if not wants_json and not self.frontend_index.is_file():
-            response = HTMLResponse("CATS frontend assets are missing. Build portal/frontend before starting the portal.", status_code=503)
+            # A missing UI must not turn an existing HTTP error into a retryable 503.
+            if name == "request_error.html" and options.get("status_code", 200) >= 400:
+                detail = (context or {}).get("detail")
+                response = PlainTextResponse(detail if isinstance(detail, str) else "The request failed.", **options)
+            else:
+                response = HTMLResponse("CATS frontend assets are missing. Build portal/frontend before starting the portal.", status_code=503)
         else:
-            options = dict(zip(("status_code", "headers", "media_type", "background"), remaining))
-            options.update({key: kwargs[key] for key in ("status_code", "headers", "background") if key in kwargs})
-            options.pop("media_type", None)
             merged = {"request": request, **(context or {})}
             for processor in self.context_processors:
                 merged.update(processor(request))

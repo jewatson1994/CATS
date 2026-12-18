@@ -69,7 +69,7 @@ jobs:
             tests/test_runtime_discovery_collector.py tests/test_runtime_applications.py tests/test_runtime_candidates.py \
             tests/test_runtime_assessment_catalog.py tests/test_runtime_resolution_diagnostics.py tests/test_runtime_release_review.py \
             tests/test_runtime_production_components.py tests/test_helm_assessment_engine.py \
-            tests/test_helm_coverage.py tests/test_helm_ingestion.py tests/test_discovery_distributions.py
+            tests/test_helm_coverage.py tests/test_helm_ingestion.py tests/test_discovery_distributions.py tests/test_frontend.py
 
   image:
     name: Build and verify release images

@@ -93,6 +93,17 @@ def test_missing_build_is_explicit_and_non_ui_templates_remain_supported(templat
     assert response.body == b"legacy unchanged"
 
 
+def test_missing_build_preserves_http_errors_as_plain_text(templates):
+    detail = "Retry later <script>untrusted</script>"
+    response = templates.TemplateResponse(request(), "request_error.html", {"detail": detail},
+                                          status_code=429, headers={"Retry-After": "60"})
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "60"
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.body.decode() == detail
+    assert response.headers["cache-control"] == "private, no-store"
+
+
 def test_old_signature_and_quality_zero(templates):
     response = templates.TemplateResponse("login.html", {"request": request(PAGE_MEDIA_TYPE), "error": "bad"}, 403)
     assert response.status_code == 403 and json.loads(response.body)["page"] == "login"
