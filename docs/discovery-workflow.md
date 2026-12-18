@@ -76,6 +76,47 @@ The full polling worker has separate processing slots for GitLab intake and sign
 | A project is missing from Unclaimed Services | In **GitLab topic polling → Projects**, check the latest revision for pending or failed processing. Confirm that its scan has complete, ingested evidence, that the service is still unclaimed and that the user may manage services in its configured claim group. |
 
 
+## Assessing a chart that requires deployment values
+
+In Discovery, select the Helm chart root and supply its assessment values. For an uploaded chart, an OCI reference, or a saved service artifact, use the Helm assessment values fields on the scan or acquisition form. The CI client accepts repeatable `--values-file PATH` arguments. Files apply in order, followed by inline values. A saved service profile is scoped to its chart. Use the same chart and ordered inputs to repeat a scan. [CI input formats and limits](api-integration.md)
+
+Prefer a reference to a Kubernetes Secret, a reserved hostname or another non-sensitive stand-in when it satisfies the chart. For example, the runtime agent chart accepts the following assessment configuration without an enrollment credential.
+
+```yaml
+catsUrl: https://assessment.invalid
+linkingKeySecret: assessment-agent-enrollment
+```
+
+The offline renderer never contacts that URL or reads the Kubernetes Secret. CATS first renders the selected configuration with Helm validation enabled. On a validation error it inspects local schemas and template guards, then retries with a bounded temporary overlay. Explicit values retain precedence. The original chart and its validation logic stay intact.
+
+| Coverage | Interpretation | Action |
+| --- | --- | --- |
+| Complete | Helm rendered the selected configuration, the renderer reports complete workload discovery, and the discovered references reached SBOM generation. | Review the scan and its other evidence before approval. Coverage applies to the selected values. |
+| Partial | Temporary values allowed rendering, only static candidates were found, or a manifest, dependency or image could not be fully assessed. | Inspect the chart name, diagnostic, template location, value paths and missing image evidence. Supply the intended configuration or missing inputs and rescan. |
+| Unsuccessful | CATS could neither render the chart nor recover a usable inventory. | Check the chart package, values and vendored dependencies. |
+
+Static discovery inspects packaged and unpacked dependencies, image declarations in values, template literals, and recognized chart annotations. It can include images from disabled components. A dynamic image assembled by arbitrary template code can require a successful render to identify. Each reference carries its discovery method. References found through static analysis enter the same image scanning pipeline as rendered references.
+
+The evidence records the original chart tree digest, selected value paths, chart-declared non-sensitive Boolean overrides, retry diagnostics, temporary keys, image references and coverage. Protected inputs are encrypted at rest. The scanner withholds rendered YAML that could expose private values, and retains projected configuration findings. Approval requires a complete scan. New chart assessments must match the content of the chart to be packaged. If the original job inputs have expired and editable sources omit package members, supply the original chart and rescan.
+
+Charts, dependencies and image archives can be provided locally for disconnected assessment. Approved internal OCI sources can also supply them through the existing acquisition worker. The renderer runs offline in either case. [Worker acquisition and trust configuration](universal-deployment-discovery.md)
+
+To reproduce the disconnected integration test, run the following from the repository root with a locally built scanner image and a Docker image archive. Set `SCANNER` to the scanner tag, `ARCHIVE` to the absolute archive path, and `IMAGE` to the image tag inside that archive.
+
+```sh
+docker run --rm --pull=never --network none \
+  --security-opt no-new-privileges=true --security-opt seccomp=deploy/discovery-seccomp.json \
+  -v "$PWD/scanning-main:/src/scanning-main:ro" -v "$ARCHIVE:/fixture/image.tar:ro" \
+  --entrypoint bash "$SCANNER" /src/scanning-main/tests/test-helm-assessment-pipeline.sh /fixture/image.tar "$IMAGE"
+```
+
+The test checks the image handoff, Syft inventory, Grype results, configuration findings, coverage status and redaction. To exercise acquisition from a private-CA TLS registry, cache `registry:2.8.3` and `alpine:3.20.0` locally, then run the following from `portal/`.
+
+```sh
+CATS_TEST_RUNTIME_REGISTRY=1 CATS_TEST_SCANNER_IMAGE="$SCANNER" \
+  python -m pytest -q tests/test_runtime_registry_integration.py
+```
+
 ## Helm charts declared in values.yaml
 
 A parent `Chart.yaml` can contain only chart metadata while its sibling `values.yaml` declares child charts under `services`. For example, `services.prometheus.helmRepo` can declare the chart `kube-prometheus-stack`, its repository and its version. Discovery follows recognized Helm and OCI entries, including entries with `enabled: false`, so the inventory covers every declared component. When a resolved child's values also declare services, Discovery follows that catalog in turn. [Example catalog](../scanning-main/examples/services-values.yml)

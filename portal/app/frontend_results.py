@@ -1,6 +1,7 @@
 """Public result projections deliberately exclude worker credentials and paths."""
 from collections.abc import Mapping
 from .frontend_compose import compose_data
+from .helm_coverage import public_assessments
 from .diagnostics import public_diagnostic
 
 
@@ -19,7 +20,9 @@ def public_results_data(context):
     if (context.get('job') or {}).get('diagnostic'):
         data['job']['diagnostic'] = public_diagnostic(context['job']['diagnostic'])
     data['service'] = fields(context.get('service'), ('name',))
-    data['missing_evidence'] = bool(context.get('skipped_images') or context.get('skipped_charts'))
+    overview = context.get('overview_data') or {}
+    data['missing_evidence'] = bool(overview.get('missing_evidence') or context.get('skipped_images')
+                                    or context.get('skipped_charts') or data['job'].get('status') == 'incomplete')
     data['rows'] = rows(context.get('rows'), ('type', 'finding', 'title', 'scanner', 'severity', 'state', 'image', 'target', 'kev', 'epss', 'details', 'remediation'))
     data['simplified_rows'] = []
     for row in context.get('simplified_rows', []):
@@ -27,8 +30,8 @@ def public_results_data(context):
         item['finding_ids'] = [v for v in row.get('finding_ids', []) if isinstance(v, str)]
         item['finding_indices'] = [v for v in row.get('finding_indices', []) if isinstance(v, int)]
         data['simplified_rows'].append(item)
-    overview = context.get('overview_data') or {}
     data['overview_data'] = fields(overview, ('source', 'description'))
+    data['overview_data']['helm_assessments'] = public_assessments(overview)
     data['overview_data']['compose'] = compose_data(overview.get('compose'))
     for key, names in {'missing_evidence': ('type', 'item', 'reason', 'source_file'), 'ports': ('port', 'protocol', 'service', 'declared_by', 'provenance'), 'accounts': ('name', 'scope', 'relationships'), 'artifacts': ('type', 'registry', 'repository', 'artifact', 'version', 'discovered_from', 'digest')}.items():
         data['overview_data'][key] = rows(overview.get(key), names)

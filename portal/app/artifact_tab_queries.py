@@ -2,12 +2,19 @@
 from types import SimpleNamespace
 from sqlalchemy import String, and_, case, cast, func, literal, or_, select
 from .models import (DeploymentValidationRun, Execution, ServiceArtifact,
-                     ServiceArtifactRevision, ServiceImage)
+                     ServiceArtifactRevision, ServiceChartAssessmentValues, ServiceImage)
 
 
-def load_artifact_workspace(db, service_id):
-    artifacts = list(db.scalars(select(ServiceArtifact).where(ServiceArtifact.service_id == service_id)
-                               .order_by(ServiceArtifact.created_at.desc())))
+def load_artifact_workspace(db, service_id, *, show_assessment_profiles):
+    query = select(ServiceArtifact).where(ServiceArtifact.service_id == service_id)
+    if show_assessment_profiles:
+        profile = ServiceChartAssessmentValues
+        query = query.outerjoin(profile, and_(profile.artifact_id == ServiceArtifact.id,
+            ServiceArtifact.artifact_type == "helm_chart", ServiceArtifact.lifecycle_status == "active"))
+        query = query.add_columns(profile.artifact_id.is_not(None), profile.required_archive_digest.is_not(None))
+    else:
+        query = query.add_columns(literal(False), literal(False))
+    artifacts = db.execute(query.order_by(ServiceArtifact.created_at.desc())).all()
     ranked = select(ServiceArtifactRevision.id, func.row_number().over(
         partition_by=ServiceArtifactRevision.artifact_id,
         order_by=ServiceArtifactRevision.revision_number.desc()).label("rank")).join(

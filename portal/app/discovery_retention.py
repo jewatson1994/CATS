@@ -6,6 +6,7 @@ from sqlalchemy import select, or_
 from .models import utcnow
 from .durable_jobs import DurableJob
 from .discovery_worker import upload_root
+from .helm_assessment_values import PRIVATE_INPUT
 
 
 def cleanup_sources(session_factory, batch_size=100):
@@ -37,6 +38,7 @@ def cleanup_sources(session_factory, batch_size=100):
             if path.is_file():
                 path.unlink()
                 removed += 1
+            (folder / PRIVATE_INPUT).unlink(missing_ok=True)
             from .discovery_supplements import remove_supplement_sources
             remove_supplement_sources(upload_root(), siblings)
             for job in siblings:

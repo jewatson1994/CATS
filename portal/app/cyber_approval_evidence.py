@@ -87,7 +87,15 @@ def _identity(reference, digest=None):
     return repository + '@' + digest, digest
 
 
-def _charts(files, *, original_archive=None):
+def _matches_retained_source(content, retained):
+    if isinstance(retained, bytes):
+        return content == retained
+    # Existing UTF-8 text receipts may omit an original byte-order mark.
+    encoded = retained.encode('utf-8')
+    return content == encoded or content == b'\xef\xbb\xbf' + encoded
+
+
+def _charts(files, *, original_archive=None, original_tree=None, verify_tree=False):
     """Validate every retained root and require vendored exact dependencies."""
     result = []
     with tempfile.TemporaryDirectory(prefix='cats-approval-chart-') as temporary:
@@ -122,17 +130,32 @@ def _charts(files, *, original_archive=None):
                 raise ValueError('Invalid retained chart name')
             sources = {str(PurePosixPath(key).relative_to(directory)): value for key, value in files.items()
                        if PurePosixPath(key).is_relative_to(directory)}
-            if original_root is not None:
+            package_root = original_root or (original_tree / directory if original_tree is not None else None)
+            tree_digest = None
+            if verify_tree and package_root is not None:
+                from .helm_assessment_sources import Sources
+                members = {}
+                tree_digest = Sources(package_root, lambda: None, original_members=members).digest
+                for path, retained in sources.items():
+                    content = members.get(path)
+                    if not _matches_retained_source(content, retained):
+                        raise ValueError('Retained Helm scan source differs from the original chart files.')
+                sources = members
+            elif original_root is not None:
                 for path, retained in sources.items():
                     member = original_root / path
                     if not member.is_file():
                         raise ValueError('Retained Helm scan source differs from the original chart archive.')
                     content = member.read_bytes()
-                    if (content if isinstance(retained, bytes) else content.decode('utf-8-sig')) != retained:
+                    if not _matches_retained_source(content, retained):
                         raise ValueError('Retained Helm scan source differs from the original chart archive.')
-            dependencies = dependency_inventory(original_root or root / directory, strict=True)
-            result.append({'kind': 'chart', 'name': chart_name, 'version': str(metadata['version']),
-                           'source_root': str(directory), 'sources': sources, 'dependencies': dependencies})
+            dependencies = dependency_inventory(package_root or root / directory, strict=True)
+            item = {'kind': 'chart', 'name': chart_name, 'version': str(metadata['version']),
+                    'source_root': str(directory), 'sources': sources, 'dependencies': dependencies}
+            if verify_tree:
+                from .helm_assessment_sources import retained_tree_digest
+                item['tree_digest'] = tree_digest or retained_tree_digest(sources)
+            result.append(item)
     return result
 
 
@@ -198,7 +221,11 @@ def readiness(db, service, variant='current_service', remediation_id=None, *, _p
         blockers.append('Retained scan digest mismatch.')
     if not payload.get('sbom_components'):
         blockers.append('Retained SBOM component evidence is required for Export All.')
-    raw = payload.get('service_overview') or {}
+    raw = dict(payload.get('service_overview') or {})
+    from .helm_coverage import assessments, exact_render, record_handoff
+    if 'helm_assessments' in raw:
+        raw['helm_assessments'] = [dict(row) for row in assessments(raw)]
+    record_handoff(raw, payload.get('sbom_images') or [])
     overview = normalize_overview(raw, skipped_images=payload.get('skipped_images') or [],
         skipped_charts=payload.get('skipped_charts') or [], incomplete=not execution.complete, digest_resolver=None)
     for item in overview['missing_evidence']:
@@ -299,16 +326,52 @@ def readiness(db, service, variant='current_service', remediation_id=None, *, _p
                          or payload.get('helm_charts') or payload.get('chart_inputs'))
     if helm_required and not files:
         blockers.append('Complete retained Helm chart sources are required for approved publication.')
-    if helm_required and not rendered.strip():
-        review_notes.append('Rendered deployment evidence is unavailable.')
+    private_renders = set()
+    for row in assessments(raw):
+        identity = row.get('chart_identity')
+        if exact_render(row) and (row.get('private_operator_values') or row.get('sensitive_render')) and isinstance(identity, dict):
+            private_renders.add((identity.get('name'), identity.get('version'), identity.get('digest')))
+    if helm_required and not rendered.strip() and not private_renders:
+        blockers.append('Verified Helm rendering evidence is required for chart publication.')
     for name in values:
         if name not in files:
             blockers.append('Missing retained scan values file: ' + str(name))
     charts = []
+    verify_tree = bool(helm_required and assessments(raw) and not candidate_path)
     try:
-        charts = _proposal_charts if _proposal_execution is not None and _proposal_charts is not None else _charts(files)
+        if _proposal_execution is not None and _proposal_charts is not None:
+            charts = _proposal_charts
+        else:
+            original_archive = original_tree = None
+            if verify_tree and execution.execution_key.startswith('public:'):
+                from . import main
+                from .scan_coordination import ScanJob
+                from .runtime_candidate_assessment import _archive
+                job = db.get(ScanJob, execution.execution_key.removeprefix('public:'))
+                if job and (job.service_key == service.service_key or job.payload.get('pipeline_execution_id') == execution.id):
+                    if job.payload.get('chart_archive_digest'):
+                        original_archive = _archive(job, job.payload['chart_archive_digest'])
+                    else:
+                        directory = 'worker-charts' if job.payload.get('worker_sources') else 'charts'
+                        tree = main.PUBLIC_JOB_ROOT / job.id / 'input' / directory
+                        if tree.is_dir():
+                            original_tree = tree
+            charts = _charts(files, original_archive=original_archive, original_tree=original_tree, verify_tree=verify_tree)
     except (ValueError, OSError, yaml.YAMLError, tarfile.TarError) as exc:
         blockers.append(str(exc))
+    if verify_tree:
+        source_identities = {(c['name'], c['version'], c.get('tree_digest')) for c in charts}
+        rendered_identities = set()
+        for row in assessments(raw):
+            identity = row.get('chart_identity')
+            if exact_render(row) and isinstance(identity, dict):
+                rendered_identities.add((identity.get('name'), identity.get('version'), identity.get('digest')))
+        if not source_identities or not source_identities.issubset(rendered_identities):
+            blockers.append('Each chart package must match an exact Helm assessment by name, version and original content digest.')
+        if not rendered.strip() and not source_identities.issubset(private_renders):
+            blockers.append('Each retained chart requires verified Helm rendering evidence.')
+        elif private_renders:
+            review_notes.append('Sensitive rendered manifests were withheld. The release contains the assessed chart sources.')
     # Charts discovered by the scanner must be represented, never quietly omitted.
     known = {(item['name'], item['version']) for item in charts}
     known.update((item['name'], item['version']) for chart in charts

@@ -36,7 +36,7 @@ For administrative automation, an authorized **portal session** can list or crea
 | --- | --- | --- |
 | Container in a registry the worker can read anonymously | `image` | JSON `reference`, preferably pinned by digest. |
 | Private or disconnected image | `docker-archive` | Multipart `file`. For example, have CI run `docker image save --output web.tar "$IMAGE_TAG"` against a locally available tagged image, then upload `web.tar`. Tagged OCI-layout archives are also supported. |
-| Helm chart | `helm-chart` | Upload a chart archive containing `Chart.yaml`, or send JSON such as `{"kind":"helm-chart","reference":"oci://registry.example.org/charts/web:1.2.3","version":"1.2.3"}` for an anonymously readable chart. Use a chart version tag for a specific chart version. The chart package must contain the values and dependencies needed for the intended render. |
+| Helm chart | `helm-chart` | Upload a chart archive containing `Chart.yaml`, or send JSON such as `{"kind":"helm-chart","reference":"oci://registry.example.org/charts/web:1.2.3","version":"1.2.3"}` for an anonymously readable chart. Use a chart version tag for a specific chart version. Include chart dependencies in the package. Supply optional assessment values with the submission. |
 | Docker Compose deployment | `compose` | Upload a Compose YAML file or a tar, gzip-compressed tar or ZIP containing a detectable Compose file or conventional base/override pair. |
 
 Omitting `kind` uses `auto` detection. For automation with a known artifact type, set it explicitly. The optional `version` labels evidence for the service. If omitted, CATS uses the service's current/manual version, falling back to `Unversioned`. It does not select a registry tag or choose the service. Project submissions add evidence for the artifact to the service and preserve the service's other inventory.
@@ -61,7 +61,7 @@ curl --fail-with-body -sS -o cats-receipt.json \
 
 ### Submit a packaged Helm chart
 
-For example, `helm package ./charts/web --destination dist` produces a versioned `.tgz`. Set `CHART_PACKAGE` to that file. Include chart dependencies and the intended `values.yaml` in the package. Each submission accepts one source. A standalone values file does not identify a chart. The worker still needs access to the images referenced by the rendered workloads for their image scans. A private image can be submitted separately as a tagged image archive.
+For example, `helm package ./charts/web --destination dist` produces a versioned `.tgz`. Set `CHART_PACKAGE` to that file. Include chart dependencies and chart defaults in the package. Each submission accepts one source. A standalone values file does not identify a chart. The worker still needs access to the images referenced by the rendered workloads for their image scans. A private image can be submitted separately as a tagged image archive.
 
 ```bash
 set -euo pipefail
@@ -73,6 +73,14 @@ curl --fail-with-body -sS -o cats-receipt.json \
   --form-string "version=${RELEASE_VERSION}" \
   "$CATS_PORTAL_URL/api/v1/artifact-submissions"
 ```
+
+To assess a specific values configuration, add `-F 'values_files=@assessment.yaml'` to the chart upload. For an OCI chart, send `-F 'reference=oci://registry.example/team/chart:1.0.0'` alongside the values files. The CLI accepts repeatable `--values-file PATH` arguments with either chart source. Supply up to eight UTF-8 YAML files. Helm applies them in request order, then applies an optional `values` YAML mapping supplied as form text. JSON chart-reference submissions also accept a `values` string. The combined values limit is 128 KiB, and JSON requests retain their 16 KiB body limit. Use the same ordered values on retries. Changing a value requires a new idempotency key.
+
+The portal encrypts these inputs using `CATS_CONFIG_ENCRYPTION_KEY`. The scan evidence records coverage. The receipt contains identifiers and submission status. For a reusable assessment in the portal, open the service's Artifacts tab and supply the values while acquiring a Helm chart or first materializing its selected repository version. **Assess original chart** reuses that chart's saved values. If the original archive contained files outside the retained text revision, the form requests the original package and verifies its digest.
+
+For standalone CI, point `CATS_HELM_OPERATOR_VALUES_DIR` at a private directory containing ordered `*.yaml` files such as `001-base.yaml` and `002-site.yaml`. Mount the same files for both `cats prepare` and `cats evaluate`. The scanner applies them in filename order and excludes that directory from the prepared workspace. Use a suitable Secret reference when a chart requires deployment credentials.
+
+Pass the full prepared directory between jobs, including hidden files, `preparation.json` and `helm-image-rendered/`. You can move the directory or retry evaluation. If the directory predates the evidence digest, or if evaluation reports missing or changed evidence, run `cats prepare` again from the original sources in a fresh workspace.
 
 ### Wait for retained evidence
 

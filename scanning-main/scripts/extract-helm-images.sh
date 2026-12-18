@@ -47,7 +47,7 @@ record_skip() {
   reason="${reason//$'\n'/ }"
   reason="${reason//$'\t'/ }"
   printf '%s\t%s\n' "$target" "$reason" >> "$SKIPPED_CHARTS_FILE"
-  echo "WARNING: Helm image handoff skipped for ${target}: ${reason}" >&2
+  echo "WARNING: Incomplete Helm image discovery for ${target}: ${reason}" >&2
 }
 
 chart_identity() {
@@ -58,6 +58,7 @@ chart_identity() {
 source_path_for() {
   local value="$1"
   case "$value" in
+    "$PWD") printf '.' ;;
     "$PWD"/*) printf '%s' "${value#"$PWD"/}" ;;
     *) printf '%s' "$value" ;;
   esac
@@ -167,16 +168,17 @@ render_chart() {
   identity="$(chart_identity "$chart_path")"
   chart_instance_id="$(jq -r '.chart_id // empty' <<< "$entry_json" 2>/dev/null || true)"
   [ -n "$chart_instance_id" ] && identity="${identity}|${chart_instance_id}"
-  [ -n "$chart_instance_id" ] || identity="${identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json")"
+  [ -n "$chart_instance_id" ] || identity="${identity}|$(jq -cS '{release,namespace,values,set}' <<< "$entry_json" | sha256sum | cut -d' ' -f1)"
   [ -n "${PROCESSED_CHARTS[$identity]:-}" ] && return
   PROCESSED_CHARTS["$identity"]=1
   declared_by="$(jq -r '.declared_by // empty' <<< "$entry_json" 2>/dev/null || true)"
   declared_enabled="$(jq -r '.declared_enabled // "unknown"' <<< "$entry_json" 2>/dev/null || printf unknown)"
   record_discovery "$chart_name" "$identity" "$declared_by" "$declared_enabled" "processing"
-  values_error="$(jq -r '(.values_errors // []) | join("; ")' <<< "$entry_json")"
-  if [ -n "$values_error" ]; then
-    record_skip "$chart_name" "$values_error"
-    return
+  local HELM_STATIC_ONLY=false
+  values_error="$(jq -r '(.values_errors // []) | length' <<< "$entry_json")"
+  if [ "$values_error" -gt 0 ]; then
+    record_skip "$chart_name" "A selected values file is missing or outside the chart source"
+    HELM_STATIC_ONLY=true
   fi
   if ! jq -e '.graph_discovery == true' <<< "$entry_json" >/dev/null 2>&1; then
     discover_components "$chart_path" "$(chart_identity "$chart_path")/values.yaml"
@@ -184,7 +186,7 @@ render_chart() {
   dependency_mode="$(jq -r --arg mode "$HELM_DEPENDENCY_MODE" '.dependency_mode // $mode' <<< "$entry_json" 2>/dev/null || printf '%s' "$HELM_DEPENDENCY_MODE")"
   if ! run_dependency_preparation "$chart_path" "$dependency_mode"; then
     record_skip "$chart_name" "Helm dependency preparation failed for image extraction (mode ${dependency_mode}): ${HELM_DEPENDENCY_FAILURE}"
-    return
+    HELM_STATIC_ONLY=true
   fi
   chart_name="${chart_name:-$(basename "$chart_path")}"
   metadata_name="$(yq -r '.name // ""' "${chart_path}/Chart.yaml")"
@@ -201,28 +203,36 @@ render_chart() {
     helm_command+=(--include-crds)
   fi
   while IFS= read -r values_file; do
-    [ -n "$values_file" ] && helm_command+=(-f "$values_file")
+    [ -n "$values_file" ] || continue
+    if [ ! -f "$values_file" ]; then
+      record_skip "$chart_name" "A selected values file is unavailable"
+      HELM_STATIC_ONLY=true
+      continue
+    fi
+    helm_command+=(-f "$values_file")
   done < <(jq -r '.values[]?' <<< "$entry_json" 2>/dev/null)
   while IFS= read -r set_value; do
     [ -n "$set_value" ] && helm_command+=(--set-string "$set_value")
   done < <(jq -r '(.set // []) | if type == "object" then to_entries[] | "\(.key)=\(.value)" else .[]? end' <<< "$entry_json" 2>/dev/null)
-  if ! helm_render "$rendered" "$chart_name" "$chart_path" "${helm_command[@]}"; then
+  if ! helm_render "$rendered" "$chart_name" "$chart_instance_id" "${helm_command[@]}"; then
     reason="helm template failed during image extraction"
     [ -n "$HELM_RENDER_LAST_ERROR" ] && reason="${reason}: ${HELM_RENDER_LAST_ERROR}"
     record_skip "$chart_name" "$reason"
+    return
+  fi
+  if ! jq -r 'if (.images|type) == "array" then .images[]?.reference else error("Invalid assessment") end' "${rendered%.yaml}.assessment.json" >> "$IMAGE_FILE"; then
+    record_skip "$chart_name" "Helm image assessment evidence was unavailable"
     return
   fi
   if [ ! -s "$rendered" ]; then
     record_skip "$chart_name" "helm template produced no manifests during image extraction"
     return
   fi
-  jq --arg namespace "$namespace" --arg release "$release" --arg path "$source_chart" --arg root "$chart_path" --arg instance "$chart_instance_id" \
-    '. + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:(.include_crds != false), chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
-  # A rendered ConfigMap or custom resource may also have an `image` field.
-  # Only pod container locations provide affirmative image evidence.
-  python3 "${SCRIPT_DIRECTORY}/extract-workload-images.py" "$rendered" >> "$IMAGE_FILE" || {
-    record_skip "$chart_name" "Unable to extract image references from rendered manifests"
-  }
+  # The prepare artifact carries references and provenance for this render.
+  rm -f -- "$rendered"
+  jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${rendered%.yaml}.assessment.json" >/dev/null || return 0
+  jq --arg namespace "$namespace" --arg release "$release" --arg path "$source_chart" --arg root "$(source_path_for "$chart_path")" --arg instance "$chart_instance_id" \
+    'del(.context) + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:(.include_crds != false), chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
 }
 
 render_values_file_apps() {

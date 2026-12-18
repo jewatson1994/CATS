@@ -14,6 +14,10 @@ if [ ! -f "$SCRIPT_DIR/prepare-inputs.sh" ] && [ -f /opt/cats/scanning/scripts/p
   SCRIPT_DIR=/opt/cats/scanning/scripts
 fi
 
+if [ -n "${CATS_HELM_OPERATOR_VALUES_DIR:-}" ]; then
+  CATS_HELM_OPERATOR_VALUES_DIR="$(cd "$CATS_HELM_OPERATOR_VALUES_DIR" && pwd -P)" || exit 1
+  export CATS_HELM_OPERATOR_VALUES_DIR
+fi
 mkdir -p "$OUTPUT_DIR" || exit 1
 cd "$OUTPUT_DIR" || exit 1
 
@@ -27,7 +31,12 @@ fatal_phase() {
   echo "[cats-scan] phase=$name exit=$rc (fatal; diagnostic files retained)" >&2
   exit "$rc"
 }
-cp -a "$INPUT_DIR"/. ./ 2>input_copy.log || fatal_phase input_copy "$?"
+if [ -n "${CATS_HELM_OPERATOR_VALUES_DIR:-}" ]; then
+  source "$SCRIPT_DIR/helm-render-helpers.sh" || fatal_phase input_copy "$?"
+  helm_copy_assessment_source "$INPUT_DIR" . 2>input_copy.log || fatal_phase input_copy "$?"
+else
+  cp -a "$INPUT_DIR"/. ./ 2>input_copy.log || fatal_phase input_copy "$?"
+fi
 
 # Syntax checks alone do not reject all CRLF scripts (e.g. a CR-tainted source
 # path). Check both before any phase runs, including indirectly sourced helpers.
@@ -65,7 +74,8 @@ echo "[cats-scan] image source: $CATS_IMAGE_SOURCE"
 # of uploaded images in the retained job output.
 CATS_IMAGE_CONFIGURATION_DIR=""
 cleanup_scan_scratch() {
-  rm -rf -- image-archives/.split
+  rm -rf -- image-archives/.split helm-image-rendered helm-rendered .cats-helm-graph trivy-results/charts
+  rm -f -- .cats-helm-graph.json .cats-helm-entries.jsonl
   [ -z "$CATS_IMAGE_CONFIGURATION_DIR" ] || rm -rf -- "$CATS_IMAGE_CONFIGURATION_DIR"
 }
 trap cleanup_scan_scratch EXIT
@@ -189,7 +199,14 @@ else
 fi
 
 if [ "$JOB_MODE" = "sbom" ]; then
+  printf '{}\n' > service-overview.json || fatal_phase summary "$?"
+  python3 "$SCRIPT_DIR/retain-helm-render-settings.py" . service-overview.json || fatal_phase summary "$?"
   if command -v jq >/dev/null 2>&1; then
+    skipped_chart_count=0
+    [ ! -f skipped_charts.txt ] || skipped_chart_count="$(grep -cve '^[[:space:]]*$' skipped_charts.txt || true)"
+    if [ "$skipped_chart_count" -gt 0 ] || ! jq -e 'all(.[]; .status == "exact" and .complete == true and .coverage == "complete")' helm-assessments.json >/dev/null; then
+      overall=incomplete
+    fi
     sbom_count=0
     report_count=0
     skipped_count=0
@@ -205,8 +222,8 @@ if [ "$JOB_MODE" = "sbom" ]; then
     fi
     jq -n --arg status "$overall" \
       --argjson sboms "$sbom_count" --argjson reports "$report_count" \
-      --argjson skipped_images "$skipped_count" --argjson formats "$formats" \
-      '{status:$status, sboms:$sboms, reports:$reports, formats:$formats, skipped_images:$skipped_images, skipped_charts:0, results:0, configuration_findings:0}' \
+      --argjson skipped_images "$skipped_count" --argjson formats "$formats" --argjson skipped_charts "$skipped_chart_count" --slurpfile assessments helm-assessments.json \
+      '{status:$status, sboms:$sboms, reports:$reports, formats:$formats, skipped_images:$skipped_images, skipped_charts:$skipped_charts, helm_assessments:$assessments[0], results:0, configuration_findings:0}' \
       > scan-summary.json || fatal_phase summary "$?"
   fi
   printf '%s\n' "$overall" > scan-status.txt || fatal_phase summary "$?"
@@ -226,11 +243,14 @@ if command -v jq >/dev/null 2>&1; then
   [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
   [ -f skipped_charts.txt ] && skipped_chart_count="$(grep -cve '^[[:space:]]*$' skipped_charts.txt || true)"
   [ -f portal-policy-findings.json ] && policy_count="$(jq 'length' portal-policy-findings.json 2>/dev/null || echo 0)"
-  jq -n --arg status "$overall" \
+  if [ "$skipped_chart_count" -gt 0 ] || ! jq -e 'all(.[]; .status == "exact" and .complete == true and .coverage == "complete")' helm-assessments.json >/dev/null; then
+    overall=incomplete
+  fi
+  jq -n --arg status "$overall" --slurpfile assessments helm-assessments.json \
     --argjson sboms "$sbom_count" --argjson results "$result_count" \
     --argjson skipped_images "$skipped_count" --argjson skipped_charts "$skipped_chart_count" \
     --argjson configuration_findings "$policy_count" \
-    '{status:$status, sboms:$sboms, results:$results, skipped_images:$skipped_images, skipped_charts:$skipped_charts, configuration_findings:$configuration_findings}' \
+    '{status:$status, sboms:$sboms, results:$results, skipped_images:$skipped_images, skipped_charts:$skipped_charts, configuration_findings:$configuration_findings, helm_assessments:$assessments[0]}' \
     > scan-summary.json || fatal_phase summary "$?"
 fi
 

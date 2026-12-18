@@ -12,7 +12,8 @@ class UploadLimitMiddleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
-        chart_upload = path == "/scan" or path.endswith("/artifacts/acquire") or path.endswith("/artifacts/upload")
+        chart_upload = (path == "/scan" or path.endswith("/artifacts/acquire") or path.endswith("/artifacts/upload")
+                        or ("/artifacts/charts/" in path and path.endswith(("/assess", "/materialize"))))
         exchange_upload = "/exchange/" in path and path.endswith("/preview")
         if scope["type"] != "http" or scope.get("method") != "POST" or not (chart_upload or exchange_upload):
             return await self.app(scope, receive, send)

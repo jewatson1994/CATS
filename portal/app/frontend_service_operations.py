@@ -154,7 +154,7 @@ def project_service_operations(template_name, context):
         data["legacy_helm_repository"] = fields(legacy, ("chart_count",)) if legacy else None
         data["artifact_rows"] = []
         for row in context.get("artifact_rows", []):
-            item = fields(row, ("semantic_type", "source_label", "validation", "chart_count"))
+            item = fields(row, ("semantic_type", "source_label", "validation", "chart_count", "assessment_saved", "assessment_archive_required"))
             item["validation"] = fields(field(row, "validation"), ("key", "label", "symbol", "run_key", "checked_at"))
             item["artifact"] = fields(field(row, "artifact"), ("id", "artifact_type", "artifact_name", "chart_name", "chart_version", "source_type", "source_reference", "source_metadata", "created_at", "last_refreshed_at"))
             metadata = field(field(row, "artifact"), "source_metadata", {}) or {}

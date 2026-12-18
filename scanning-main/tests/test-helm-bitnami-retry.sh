@@ -18,7 +18,7 @@ python3() {
 }
 helm_render "$TEMPORARY_DIRECTORY/good.yaml" chart chart helm template chart chart --set-string global.security.allowInsecureImages=true
 [ "$(wc -l < "$CALLS")" -eq 1 ]
-grep -Fq 'render-helm.py helm template chart chart --set-string global.security.allowInsecureImages=true' "$CALLS"
+grep -Fq -- '--chart-name chart --chart-instance chart helm template chart chart --set-string global.security.allowInsecureImages=true' "$CALLS"
 grep -Fq 'kind: Pod' "$TEMPORARY_DIRECTORY/good.yaml"
 : > "$CALLS"
 if MODE=failure helm_render "$TEMPORARY_DIRECTORY/bad.yaml" chart chart helm template chart chart; then

@@ -106,6 +106,32 @@ def test_retained_chart_ignores_embedded_dependency_as_separate_root():
     assert any("charts/common/Chart.yaml" in name for name in source)
 
 
+def test_legacy_values_only_snapshot_is_bounded_and_excludes_unrelated_documents(tmp_path, monkeypatch):
+    directory = tmp_path / "app"
+    directory.mkdir()
+    (directory / "values.yml").write_bytes(b"a: 1\n")
+    (directory / "private.yaml").write_bytes(b"ignored")
+    (directory / "README.md").write_bytes(b"ignored")
+    assert definition_acquisition._collect_helm_source_files(tmp_path) == {"app/values.yml": "a: 1\n"}
+    monkeypatch.setenv("CATS_ARTIFACT_SOURCE_MAX_BYTES", "4")
+    with pytest.raises(HTTPException, match="Retained Helm"):
+        definition_acquisition._collect_helm_source_files(tmp_path)
+
+
+def test_retained_chart_documents_are_byte_exact_and_scoped_to_chart_roots():
+    expected = {"app/Chart.yaml": b"name: app\nversion: 1.0.0",
+                "app/values.schema.json": b'\xef\xbb\xbf{"type":"object"}\r\n',
+                "app/.helmignore": b"*.tmp\n", "app/README.md": b"Chart help",
+                "app/LICENSE": b"License", "app/charts/lib/Chart.yaml": b"name: lib",
+                "app/charts/lib/LICENSE.md": b"License"}
+    excluded = ["group-values.yaml", "adjacent/README.md", "app/data/private.json",
+                "app/data/README.md", "app/notes.md"]
+    archive = package([*expected.items(), *((name, b"private") for name in excluded)])
+    sources, count = main._retained_helm_sources([(archive, "app.tgz")])
+    assert count == 1
+    assert {name.split("/", 1)[1]: body.encode("utf-8") for name, body in sources.items()} == expected
+
+
 def test_definition_acquires_oci_chart_with_embedded_dependency(monkeypatch):
     archive = package([
         ("nginx/Chart.yaml", b"name: nginx\nversion: 25.1.1\n"),

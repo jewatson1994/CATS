@@ -34,7 +34,9 @@ jobs:
           python -m pip install -r portal/requirements-dev.txt
           python .github/scripts/runtime-chart.py verify
           python portal/tests/test_action_supervisor.py
-          python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py
+          python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py \
+            scanning-main/tests/test_helm_render_settings.py scanning-main/tests/test_sbom_components.py \
+            scanning-main/tests/test_cats_cli_contract.py scanning-main/tests/test-helm-graph.py
           python -m pytest --noconftest -q portal/tests/test_runtime_collector.py
           python runtime-agent/tests/test_chart.py
       - name: Test offline intelligence builder and publication safeguards
@@ -66,7 +68,8 @@ jobs:
             tests/test_runtime_report_pages.py tests/test_runtime_release_expiration.py tests/test_runtime_integration.py \
             tests/test_runtime_discovery_collector.py tests/test_runtime_applications.py tests/test_runtime_candidates.py \
             tests/test_runtime_assessment_catalog.py tests/test_runtime_resolution_diagnostics.py tests/test_runtime_release_review.py \
-            tests/test_runtime_production_components.py
+            tests/test_runtime_production_components.py tests/test_helm_assessment_engine.py \
+            tests/test_helm_coverage.py tests/test_helm_ingestion.py tests/test_discovery_distributions.py
 
   image:
     name: Build and verify release images

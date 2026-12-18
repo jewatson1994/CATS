@@ -18,11 +18,13 @@ from sqlalchemy.exc import IntegrityError
 from . import discovery_gitlab, durable_jobs
 from .auth import AuthContext
 from .database import SessionLocal
+from .discovery_engine import inventory_helm_assessments
 from .discovery_limits import limit
 from .discovery_models import DiscoveryConfirmation, DiscoveryInventory, DiscoveryScan
 from .discovery_sources import encrypted_writer
 from .discovery_worker import upload_root
 from .models import Execution, Service, ServiceGroup, ServiceVersion, User, utcnow
+from .helm_coverage import exact_render, record_handoff
 from .overview import overview_image_references
 from .scan_artifacts import pack_scan_input, prepare_scan_input, public_job_root
 from .scan_coordination import ScanJob, TERMINAL, enqueue_job
@@ -346,6 +348,8 @@ def _scan_selection(inventory):
             or any(not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"]
                    or r.get("completeness") != "complete" for r in roots)):
         raise IntakeError("Discovery was incomplete. Review unresolved charts, sources and deployment roots.")
+    if any(not exact_render(row) for row in inventory_helm_assessments(data)):
+        raise IntakeError("Discovery lacks a complete exact assessment for a selected Helm chart.")
     ids = {r["id"] for r in roots}
     if (not isinstance(occurrences, list) or not occurrences
             or any(not isinstance(i, dict) or i.get("root_id") not in ids or i.get("completeness") != "complete"
@@ -359,10 +363,12 @@ def _scan_selection(inventory):
 
 
 def _scan_binding(source, project, revision, inventory, confirmation, group_id):
+    rows = inventory_helm_assessments(inventory.inventory)
     return {"source_id": source.id, "project_id": project.id, "revision_id": revision.id,
             "commit_sha": revision.commit_sha, "group_id": group_id, "inventory_id": inventory.id,
             "content_hash": inventory.content_hash, "source_hash": inventory.source_hash,
-            "confirmation_id": confirmation.id, "oci_charts": _chart_provenance(inventory)}
+            "confirmation_id": confirmation.id, "oci_charts": _chart_provenance(inventory),
+            **({"helm_assessments": rows} if rows else {})}
 
 
 def _admit_scan(db, source, project, revision, discovery):
@@ -480,10 +486,16 @@ def bind_result(data, payload, summary):
     data["complete"] = bool(expected and expected == seen and data.get("complete") is True
                             and payload.get("returncode") == 0 and summary.get("status") == "complete"
                             and not any(obj.get(key) for obj in (data, summary) for key in ("skipped_images", "skipped_charts")))
+    binding = payload["topic_intake"]
+    data["commit_sha"] = binding["commit_sha"]
+    overview = {**(data.get("service_overview") or {}),
+                "topic_intake": {key: value for key, value in binding.items() if key != "helm_assessments"}}
+    if binding.get("helm_assessments"):
+        overview["helm_assessments"] = [dict(row) for row in binding["helm_assessments"]]
+        record_handoff(overview, seen)
+        data["complete"] = data["complete"] and all(exact_render(row) for row in overview["helm_assessments"])
     data["scan_scope"] = "service" if data["complete"] else "evidence"
     data.pop("scope_image", None)
-    data["commit_sha"] = payload["topic_intake"]["commit_sha"]
-    overview = {**(data.get("service_overview") or {}), "topic_intake": payload["topic_intake"]}
     documented = {ref for ref, _ in overview_image_references(overview)}
     # Images with no findings or packages still belong in service inventory when
     # the scanner actually produced their SBOM. Preserve any observed digests.

@@ -241,14 +241,16 @@ def recover(db):
     return diagnostics
 
 
-def claim(worker_id):
+def claim(worker_id, *, helm_assessment_values=False):
     with SessionLocal() as db:
         diagnostics = recover(db)
         db.commit()
         for diagnostic in diagnostics:
             publish_diagnostic(diagnostic)
-        row = db.scalar(select(ScanJob).where(ScanJob.status == "queued", ScanJob.available_at <= now())
-                        .order_by(ScanJob.anonymous, ScanJob.created_at).with_for_update(skip_locked=True).limit(1))
+        eligible = select(ScanJob).where(ScanJob.status == "queued", ScanJob.available_at <= now())
+        if not helm_assessment_values:
+            eligible = eligible.where(ScanJob.payload["helm_values_configured"].as_boolean().is_not(True))
+        row = db.scalar(eligible.order_by(ScanJob.anonymous, ScanJob.created_at).with_for_update(skip_locked=True).limit(1))
         if row is None:
             db.commit()
             return None
@@ -306,6 +308,18 @@ def claim(worker_id):
                     "phase": "cancelled", "error": reason, "finished_at": finished.isoformat()}))
                 db.commit()
                 return None
+        private = {}
+        if row.payload.get("helm_values_configured"):
+            from .helm_assessment_values import load_job_values
+            from .main import PUBLIC_JOB_ROOT
+            try:
+                private["helm_values_yaml"] = load_job_values(PUBLIC_JOB_ROOT / row.id, row.id)
+            except (OSError, ValueError):
+                row.status, row.finished_at = "error", now()
+                row.payload = {**row.payload, "status": "error", "phase": "prepare",
+                               "error": "Saved Helm assessment values are unavailable"}
+                db.commit()
+                return None
         attempt_id, token = secrets.token_hex(16), secrets.token_urlsafe(32)
         # The conditional update also fences SQLite tests and concurrent callers.
         changed = db.execute(update(ScanJob).where(ScanJob.id == row.id, ScanJob.status == "queued")
@@ -319,7 +333,10 @@ def claim(worker_id):
         db.add(ScanAttempt(id=attempt_id, job_id=row.id, worker_id=worker_id,
                            token_hash=hashlib.sha256(token.encode()).hexdigest(), state="running"))
         db.commit()
-        return {**({"topic_intake_verified": True} if topic_verified else {}),
+        from .helm_coverage import admitted_assessments
+        receipts = admitted_assessments(row.payload)
+        return {**private, **({"helm_assessments": receipts} if receipts else {}),
+                **({"topic_intake_verified": True} if topic_verified else {}),
                 "job_id": row.id, "attempt_id": attempt_id, "attempt_token": token,
                 "lease_until": row.lease_until.isoformat(), "input_digest": row.input_digest, "service_key": row.service_key,
                 "service_version": row.service_version, "job": {key: value for key, value in row.payload.items() if key in {"job_kind", "image_list", "chart_url", "skipped_charts", "sbom_formats", "cyclonedx_spec_version", "definition_component", "definition_components", "compose_enabled", "compose_files", "compose_profiles", "compose_preview", "credential_policy"}}}

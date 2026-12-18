@@ -20,7 +20,7 @@ from collections import OrderedDict
 import time
 import tarfile
 import uuid
-from contextlib import asynccontextmanager, ExitStack, nullcontext
+from contextlib import asynccontextmanager, contextmanager, ExitStack, nullcontext
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -69,6 +69,7 @@ from .simplified_queries import upgrade_projection
 from .schema_migrations import create_index_if_missing
 from . import dependency_queries
 from .helm_sources import normalize_chart_reference, oci_pull_arguments
+from .definition_acquisition import _collect_helm_source_files
 from .helm_archives import extract_chart, compressed_limit
 from .runtime_diagnostics import runtime_failure_details
 from .helm_downloads import DownloadedChart, copy_bounded, close_downloads, check_space
@@ -91,7 +92,7 @@ from .models import (
     PoamHistory, PoamChangeRequest,
     PatchExecution,
     RemediationExecution,
-    DeploymentValidationRun, ServiceArtifact, ServiceArtifactRevision,
+    DeploymentValidationRun, ServiceArtifact, ServiceArtifactRevision, ServiceChartAssessmentValues,
     DependencyWatchlistEntry, DependencyWatchlistMatch,
     OidcClaimMapping,
     SecurityDataSource,
@@ -108,6 +109,7 @@ from .pipeline_api import (AmendmentReceipt, PipelineReceipt, bound_project_payl
                            require_pipeline, router as pipeline_router)
 from .policy_data import epss_scores, intelligence_status, kev_cves, observation_risk, risk_metadata
 from .overview import normalize_overview, overview_image_references
+from .helm_assessment_values import archive_digest, checked_values, open_values, sealed_values, submitted_values, save_job_values
 from .scan_artifacts import pack_scan_input, prepare_scan_input, public_job_root
 from .service_export import build_service_workbook, service_export_filename
 from .export_jobs import queued_export
@@ -3391,6 +3393,7 @@ def queue_dependency_projection(db: Session, background_tasks: BackgroundTasks, 
 
 def ingest_payload(payload: ExecutionPayload, db: Session, *, commit: bool = True, project_credential=None, topic_revision_id=None):
     from .imported_services import require_local_service
+    from .helm_coverage import coverage_gaps, record_handoff
     target = db.execute(select(Service.id, Service.lifecycle_status).where(Service.service_key == payload.service.id)
                         .execution_options(include_topic_intake=True)).first()
     if target is not None:
@@ -3402,6 +3405,9 @@ def ingest_payload(payload: ExecutionPayload, db: Session, *, commit: bool = Tru
                        TopicProject.service_id == target.id, TopicRevision.commit_sha == payload.commit_sha))
             if not scan_id or payload.execution_id != "public:" + scan_id:
                 raise HTTPException(409, "Unclaimed service ingestion requires the bound Discovery scan")
+    record_handoff(payload.service_overview, payload.sbom_images)
+    if coverage_gaps(payload.service_overview):
+        payload.complete = False
     if not payload.fixable_only:
         raise HTTPException(status_code=422, detail="Portal accepts fixable-only assessments")
     existing = db.scalar(select(Execution).where(Execution.execution_key == payload.execution_id))
@@ -3892,30 +3898,7 @@ def _public_chart_skip_entry(source: str, error: object) -> str:
     return f"{source} :: {detail[-500:] or 'chart could not be retrieved'}"
 
 
-def _collect_helm_source_files(charts_dir: Path) -> dict[str, str]:
-    """Collect editable text sources with bounded size and stable paths."""
-    if not charts_dir.is_dir():
-        return {}
-    limit = int(os.getenv("CATS_ARTIFACT_SOURCE_MAX_BYTES", str(100 * 1024 * 1024)))
-    total = 0
-    files: dict[str, str] = {}
-    allowed_names = {"Chart.yaml", "Chart.lock", "values.yaml", "values.yml"}
-    allowed_suffixes = {".yaml", ".yml", ".tpl", ".txt"}
-    for path in sorted(charts_dir.rglob("*")):
-        if not path.is_file() or (path.name not in allowed_names and path.suffix.lower() not in allowed_suffixes):
-            continue
-        if path.stat().st_size + total > limit:
-            raise HTTPException(413, detail="Retained Helm text sources exceed CATS_ARTIFACT_SOURCE_MAX_BYTES; scan archive size and retained-source size are separate limits")
-        raw = path.read_bytes()
-        total += len(raw)
-        try:
-            files[path.relative_to(charts_dir).as_posix()] = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            continue
-    return files
-
-
-def _retained_helm_sources(archives: list[tuple[bytes, str]], *, preserve_archives: bool = False) -> tuple[dict[str, str], int]:
+def _retained_helm_sources(archives: list[tuple[bytes, str]], *, preserve_archives: bool = False, assessment_profile: dict | None = None) -> tuple[dict[str, str], int]:
     """Use the scanner's guarded archive staging to produce one retained snapshot."""
     if not archives:
         raise HTTPException(status_code=422, detail="No Helm chart archives were supplied")
@@ -3923,12 +3906,20 @@ def _retained_helm_sources(archives: list[tuple[bytes, str]], *, preserve_archiv
         if not preserve_archives:
             cleanup.callback(close_downloads, archives)
         root = Path(temporary)
+        if assessment_profile is not None and len(archives) != 1:
+            raise HTTPException(422, 'Choose one chart archive when saving assessment values')
         for archive, filename in archives:
-            _stage_public_chart(root, archive, filename, close_archive=not preserve_archives)
+            _stage_public_chart(root, archive, filename, close_archive=not preserve_archives and assessment_profile is None)
         charts_dir = root / "charts"
         source = _collect_helm_source_files(charts_dir)
         if not source:
             raise HTTPException(status_code=422, detail="Helm source could not be retained within the configured source-size policy")
+        if assessment_profile is not None:
+            # Editable revisions retain bounded text only. Other chart files must be supplied again in the exact original archive.
+            complete = all(path.relative_to(charts_dir).as_posix() in source and
+                           path.read_bytes() == source[path.relative_to(charts_dir).as_posix()].encode('utf-8')
+                           for path in charts_dir.rglob('*') if path.is_file())
+            assessment_profile['required_archive_digest'] = None if complete else archive_digest(archives[0][0])
         chart_count = len(_primary_chart_markers(source))
         return source, chart_count
 
@@ -4007,16 +3998,25 @@ def _reconcile_repository_catalog(db: Session, auth: AuthContext, service: Servi
     return discovered
 
 
+def _save_chart_assessment(db, artifact_id, documents, profile):
+    if documents:
+        db.add(ServiceChartAssessmentValues(artifact_id=artifact_id, **profile,
+            ciphertext=sealed_values(f'artifact:{artifact_id}', documents)))
+
+
 def _materialize_repository_chart(db: Session, auth: AuthContext, chart: ServiceArtifact,
-                                  certificates: list[dict], version: str = "") -> ServiceArtifactRevision:
+                                  certificates: list[dict], version: str = "", documents=None) -> ServiceArtifactRevision:
     if chart.artifact_type != "helm_chart" or chart.source_type != "repository":
         raise HTTPException(422, detail="Only a discovered repository chart can be materialized this way")
     versions = (chart.source_metadata or {}).get("versions") or []
     selected = next((item for item in versions if not version or str(item.get("version")) == version), None)
     if not selected or not selected.get("url"):
         raise HTTPException(404, detail="The selected chart version is not present in the retained repository catalog")
+    if documents and chart.revisions:
+        raise HTTPException(409, "Assessment values can be saved when materializing the original chart")
     archives = _download_public_chart(str(selected["url"]), certificates)
-    source, _count = _retained_helm_sources(archives)
+    profile = {} if documents else None
+    source, _count = _retained_helm_sources(archives, assessment_profile=profile)
     actual_name, actual_version = _chart_identity(source)
     if actual_name != chart.chart_name or actual_version != str(selected.get("version") or ""):
         raise HTTPException(422, detail="Materialized chart identity does not match repository metadata")
@@ -4033,6 +4033,7 @@ def _materialize_repository_chart(db: Session, auth: AuthContext, chart: Service
         source_metadata=provenance,
     )
     db.add(revision)
+    _save_chart_assessment(db, chart.id, documents, profile)
     chart.chart_version = actual_version
     chart.updated_at = utcnow()
     record_audit(db, auth, "artifact.chart_materialized", "service_artifact", chart.id,
@@ -4237,10 +4238,20 @@ def _enrich_values_source_mappings(data: dict, source_files: dict[str, str]) -> 
 from concurrent.futures import ThreadPoolExecutor as _PreparationPool
 _SCAN_PREPARATION_POOL = _PreparationPool(max_workers=2, thread_name_prefix="scan-prepare")
 _SCAN_PREPARATION_SLOTS = threading.BoundedSemaphore(2)
-async def _prepare_public_scan(*args, **kwargs):
+
+
+@contextmanager
+def _scan_preparation_slot():
     if not _SCAN_PREPARATION_SLOTS.acquire(blocking=False):
         raise HTTPException(429, "Scan preparation is busy; retry shortly")
     try:
+        yield
+    finally:
+        _SCAN_PREPARATION_SLOTS.release()
+
+
+async def _prepare_public_scan(*args, **kwargs):
+    with _scan_preparation_slot():
         import functools
         future = asyncio.get_running_loop().run_in_executor(
             _SCAN_PREPARATION_POOL, functools.partial(_start_public_scan, *args, **kwargs))
@@ -4251,8 +4262,6 @@ async def _prepare_public_scan(*args, **kwargs):
             # the bounded background operation has finished.
             await asyncio.shield(future)
             raise
-    finally:
-        _SCAN_PREPARATION_SLOTS.release()
 
 
 def _stage_scan_inputs(directory, job_id, lines, chart_archives, image_archive, compose_uploads,
@@ -4320,7 +4329,7 @@ def _stage_scan_inputs(directory, job_id, lines, chart_archives, image_archive, 
     return skipped_charts, checksum
 
 
-def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] | None = None, chart_urls: list[str] | None = None, image_archive: tuple[bytes, str] | None = None, ingest_service_id: str | None = None, job_kind: str = "scan", sbom_formats: list[str] | None = None, cyclonedx_spec_version: str = "1.5", trusted_ca_certificates: list[dict] | None = None, definition_context: dict | None = None, definition_sources: list[str] | None = None, definition_skipped: list[str] | None = None, definition_summary: dict | None = None, ingest_service_version: str = "", definition_component: dict | None = None, definition_components: list[dict] | None = None, owner_user_id: int | None = None, capability_token: str | None = None, ingest_scope: str = "auto", compose_uploads: list[tuple[Any, str]] | None = None, compose_files: list[str] | None = None, compose_profiles: list[str] | None = None, compose_preview: bool = False, proposal_context: dict | None = None, schedule_context: dict | None = None, compose_variables: dict[str, str] | None = None) -> str:
+def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] | None = None, chart_urls: list[str] | None = None, image_archive: tuple[bytes, str] | None = None, ingest_service_id: str | None = None, job_kind: str = "scan", sbom_formats: list[str] | None = None, cyclonedx_spec_version: str = "1.5", trusted_ca_certificates: list[dict] | None = None, definition_context: dict | None = None, definition_sources: list[str] | None = None, definition_skipped: list[str] | None = None, definition_summary: dict | None = None, ingest_service_version: str = "", definition_component: dict | None = None, definition_components: list[dict] | None = None, owner_user_id: int | None = None, capability_token: str | None = None, ingest_scope: str = "auto", compose_uploads: list[tuple[Any, str]] | None = None, compose_files: list[str] | None = None, compose_profiles: list[str] | None = None, compose_preview: bool = False, proposal_context: dict | None = None, schedule_context: dict | None = None, compose_variables: dict[str, str] | None = None, helm_values: list[str] | None = None) -> str:
     from .compose_ingestion import ComposeInputError, validate_variables
     try:
         compose_variables = validate_variables({} if compose_variables is None else compose_variables)
@@ -4336,6 +4345,10 @@ def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] 
         ingest_service_version = ""
     chart_urls = [url.strip() for url in (chart_urls or []) if url.strip()]
     definition_sources = [url.strip() for url in (definition_sources or []) if url.strip()]
+    helm_values = checked_values(helm_values if helm_values is not None else [])
+    if helm_values and (job_kind != "scan" or compose_preview or not (
+            chart_archives or chart_urls or definition_component or definition_components)):
+        raise HTTPException(422, "Assessment values require a Helm chart scan")
     if job_kind not in {"scan", "sbom"}:
         raise HTTPException(status_code=400, detail="Unsupported analysis job type")
     format_values = sbom_formats if sbom_formats is not None else (["cyclonedx-json"] if job_kind == "sbom" else ["syft-json"])
@@ -4372,6 +4385,10 @@ def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] 
     security = admission_policy(owner_user_id, service_db_id)
     skipped_charts = list(definition_skipped or [])
     payload = {"job_id": job_id, "job_kind": job_kind, "status": "preparing", "phase": "prepare", "summary": {}, "skipped_charts": skipped_charts, "ingest_service_id": ingest_service_id or "", "ingest_service_version": ingest_service_version, "ingest_scope": ingest_scope, "image_list": "\n".join(lines), "chart_url": "\n".join(chart_urls), "chart_names": [name for _, name in chart_archives], "archive_names": [name for _, name in chart_archives] + ([image_archive[1]] if image_archive else []) + [name for _, name in compose_uploads], "compose_enabled": bool(compose_uploads), "compose_files": compose_files, "compose_profiles": compose_profiles, "compose_preview": compose_preview, "sbom_formats": requested_sbom_formats, "cyclonedx_spec_version": cyclonedx_spec_version, "definition_context": definition_context or {}, "definition_component": definition_component or {}, "definition_components": definition_components or [], "owner_user_id": owner_user_id, "definition_summary": definition_summary or {}, "created_at": utcnow().isoformat(), "input_digest": ""}
+    if chart_archives or chart_urls or definition_component or definition_components:
+        payload["helm_assessment_required"] = True
+    if helm_values:
+        payload["helm_values_configured"] = True
     payload["proposal_context"] = proposal_context or {}
     if schedule_context:
         payload["schedule_context"] = schedule_context
@@ -4388,6 +4405,7 @@ def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] 
     try:
         skipped_charts, input_digest = _stage_scan_inputs(job_input.parent, job_id, lines, chart_archives,
             image_archive, compose_uploads, compose_variables, trusted_ca_certificates, definition_skipped)
+        save_job_values(job_input.parent, job_id, helm_values)
         _public_job_update(job_id, status="queued", phase="queued", skipped_charts=skipped_charts, input_digest=input_digest)
     except BaseException:
         if job_input.parent.exists(): shutil.rmtree(job_input.parent)
@@ -4502,6 +4520,7 @@ async def public_scan_submit(request: Request, image_list: str = Form(""), chart
         if compose_preview:
             ingest_service_id = ""
             ingest_service_version = ""
+        helm_values = submitted_values(form.get("values"), form.getlist("values_files"))
         chart_uploads = [value for value in form.getlist("chart_archives") if hasattr(value, "read") and getattr(value, "filename", None)] or chart_uploads
         # Starlette already spools multipart files to disk. Keep that seekable
         # stream through synchronous staging instead of allocating another copy.
@@ -4567,7 +4586,7 @@ async def public_scan_submit(request: Request, image_list: str = Form(""), chart
                                     definition_skipped=definition_skipped, definition_summary=definition_summary,
                                     ingest_service_version=ingest_service_version, capability_token=capability_token, ingest_scope=ingest_scope,
                                     compose_uploads=compose_uploads, compose_files=compose_files, compose_profiles=compose_profiles, compose_preview=compose_preview,
-                                    compose_variables=compose_variables)
+                                    compose_variables=compose_variables, helm_values=helm_values)
     except HTTPException as exc:
         scoped = auth.accessible_service_ids("scan.ingest") if auth else set()
         services = list(db.scalars(select(Service).order_by(Service.name))) if scoped != set() else []
@@ -4659,7 +4678,8 @@ def create_public_scan_job(payload: dict, request: Request, db: Session = Depend
     trusted_cas = parse_json(get_global_configuration(db).get("trusted_ca_certificates"), [])
     job_id = _start_public_scan(str(payload.get("images", "")), chart_urls=[str(value) for value in chart_urls],
                                 trusted_ca_certificates=trusted_cas if isinstance(trusted_cas, list) else [],
-                                owner_user_id=auth.user.id if auth else None, capability_token=capability_token)
+                                owner_user_id=auth.user.id if auth else None, capability_token=capability_token,
+                                helm_values=submitted_values(payload.get("values")))
     result = {"job_id": job_id, "status_url": f"/api/public/jobs/{job_id}", "results_url": f"/api/public/jobs/{job_id}/results"}
     if capability_token:
         result["access_token"] = capability_token
@@ -4744,6 +4764,10 @@ def public_scan_job_results_view(request: Request, job_id: str, auth: AuthContex
         skipped_charts = [skipped_charts]
     overview_data.setdefault("source", "Helm rendered manifests" if overview_data else "Submitted scan evidence")
     overview_data.setdefault("description", service.get("description"))
+    from .helm_coverage import bind_job_handoff, coverage_gaps
+    bind_job_handoff(overview_data, job, payload.get("sbom_images") or [])
+    if coverage_gaps(overview_data):
+        payload["complete"] = False
     overview_data = normalize_overview(
         overview_data,
         skipped_images=skipped_images,
@@ -5098,6 +5122,10 @@ def ingest_public_scan(
     if not auth.has("scan.ingest", service.id):
         raise HTTPException(status_code=403, detail="The service is outside your scope")
     selected_scope = scan_scope or str(job.get("ingest_scope") or "auto")
+    chart_assessment = not project_job and job.get("helm_values_configured") and job.get("ingest_scope") == "evidence"
+    if chart_assessment and (service.id != job.get("ingest_service_db_id") or service_id != job.get("ingest_service_id")
+            or selected_scope != "evidence" or (service_version is not None and service_version != job.get("ingest_service_version"))):
+        raise HTTPException(409, "The chart assessment belongs to its original service, version and evidence scope")
     distribution_job = job.get("ingest_scope") == "distribution"
     if distribution_job and (job.get("ingest_service_id") != service_id or selected_scope != "distribution"):
         raise HTTPException(409, "A distribution scan belongs to its saved service and component selection")
@@ -5108,7 +5136,7 @@ def ingest_public_scan(
         context = job.get("definition_context") or {}
         if not selection or (selection.id, selection.selection_digest) != (context.get("distribution_id"), context.get("selection_digest")):
             raise HTTPException(409, "Distribution scan does not match its saved selection")
-    if selected_scope not in {"auto", "service"} and not distribution_job and not (project_job and selected_scope == "evidence"):
+    if selected_scope not in {"auto", "service"} and not distribution_job and not ((project_job or chart_assessment) and selected_scope == "evidence"):
         raise HTTPException(422, "Choose automatic scope or a full service assessment")
     if service_version is not None:
         service_version = service_version.strip()
@@ -5153,8 +5181,10 @@ def ingest_public_scan(
             if not distribution_job:
                 data["complete"] = False
             overview = data.get("service_overview") if isinstance(data.get("service_overview"), dict) else {}
-            overview["definition_provenance"] = definition_context
+            overview["definition_provenance"] = {k: v for k, v in definition_context.items() if k != "helm_assessments"}
             data["service_overview"] = overview
+        from .helm_coverage import bind_job_handoff
+        bind_job_handoff(data.setdefault("service_overview", {}), job, data.get("sbom_images") or [])
         stage_timings[ingest_stage] = round((time.perf_counter() - stage_started) * 1000, 2)
         ingest_stage = "collect_helm_sources"; stage_started = time.perf_counter()
         source_files = _collect_helm_source_files(PUBLIC_JOB_ROOT / job_id / "input" / ("worker-charts" if job.get("worker_sources") else "charts"))
@@ -5185,6 +5215,9 @@ def ingest_public_scan(
             # Registry inventory covers only part of a service's artifacts. Retain
             # findings without resolving unseen CVEs or configuration findings.
             data["scan_scope"], data["complete"] = "evidence", False
+            data.pop("scope_image", None)
+        if chart_assessment:
+            data["scan_scope"] = "evidence"
             data.pop("scope_image", None)
         if project_job:
             # Each build submits one artifact. Completeness describes that artifact only.
@@ -8796,8 +8829,9 @@ def service_detail(
             Execution.id == latest_execution.id)) if latest_execution else None
         original_files = dict(original_sources or {}) if isinstance(original_sources, dict) else {}
         artifact_rows = []
-        persisted, latest_revisions, latest_validation_by_revision, service_images = load_artifact_workspace(db, service.id)
-        for artifact in persisted:
+        persisted, latest_revisions, latest_validation_by_revision, service_images = load_artifact_workspace(
+            db, service.id, show_assessment_profiles=auth.has("scan.ingest", service.id))
+        for artifact, assessment_saved, assessment_archive_required in persisted:
             revision = latest_revisions.get(artifact.id)
             revision_files = revision.files if revision else {}
             chart_markers = [name for name in revision_files if str(name).endswith("Chart.yaml")]
@@ -8816,6 +8850,7 @@ def service_detail(
             artifact_rows.append({
                 "artifact": artifact, "revision": revision, "files": revision_files,
                 "chart_count": len(chart_markers), "semantic_type": semantic_type,
+                "assessment_saved": assessment_saved, "assessment_archive_required": assessment_archive_required,
                 "source_label": source_label,
                 "validation": artifact_validation_summary(latest_validation_by_revision.get(revision.id) if revision else None),
             })
@@ -9187,12 +9222,17 @@ def acquire_artifact_workspace(
     csrf_token: str = Form(),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_permission("service.edit", scoped=True)),
+    values: Annotated[str, Form()] = '',
+    values_files: Annotated[list[UploadFile | str] | None, File()] = None,
 ):
     """Acquire first-class Helm or Kubernetes evidence into an immutable revision."""
     check_csrf(auth, csrf_token)
     service = db.scalar(select(Service).where(Service.service_key == service_key))
     if not service:
         raise HTTPException(404)
+    documents = submitted_values(values, values_files or [])
+    if documents and (artifact_type not in {'helm', 'helm_chart'} or source_method not in {'upload', 'oci'}):
+        raise HTTPException(422, 'Assessment values require a concrete Helm chart')
     if artifact_type == "kubernetes":
         if source_method != "upload" or not files:
             raise HTTPException(422, detail="Choose one or more Kubernetes manifest files")
@@ -9251,18 +9291,20 @@ def acquire_artifact_workspace(
         if not files:
             raise HTTPException(422, detail="Choose a packaged Helm chart archive")
         archives = [(uploaded.file, uploaded.filename or "chart.tgz") for uploaded in files]
-    source, chart_count = _retained_helm_sources(archives)
+    profile = {} if documents else None
+    source, chart_count = _retained_helm_sources(archives, assessment_profile=profile)
     chart_name, chart_version = _chart_identity(source)
     safe_reference = ((files[0].filename or "chart.tgz")[:240] if source_method == "upload"
                       else _safe_artifact_source_reference(source_reference, source_method))
     label = {"oci": "OCI Helm chart", "upload": "Uploaded Helm chart"}[source_method]
-    _persist_uploaded_artifact(
+    artifact = _persist_uploaded_artifact(
         db, auth, service, "helm_chart", source, source_reference=safe_reference,
         artifact_name=f"chart:{uuid.uuid4().hex[:12]}", source_type=source_method,
         chart_name=chart_name, chart_version=chart_version,
         source_metadata={"source_type": source_method, "source": safe_reference,
                          "chart_name": chart_name, "chart_version": chart_version},
     )
+    _save_chart_assessment(db, artifact.id, documents, profile)
     record_audit(
         db, auth, "artifact.helm_acquired", "service", service.id,
         service_id=service.id, source_method=source_method,
@@ -9271,6 +9313,44 @@ def acquire_artifact_workspace(
     )
     db.commit()
     return RedirectResponse(f"/services/{service_key}?artifacts=true&artifact_added=helm", status_code=303)
+
+
+@app.post("/services/{service_key}/artifacts/charts/{artifact_id}/assess")
+def assess_original_chart(service_key: str, artifact_id: int, csrf_token: str = Form(),
+                          db: Session = Depends(get_db), auth: AuthContext = Depends(require_permission("scan.ingest", scoped=True)),
+                          archive: Annotated[UploadFile | None, File()] = None):
+    check_csrf(auth, csrf_token)
+    from .service_ownership import active_service_predicate
+    artifact = db.scalar(select(ServiceArtifact).join(Service).where(Service.service_key == service_key,
+        active_service_predicate(), ServiceArtifact.id == artifact_id, ServiceArtifact.artifact_type == "helm_chart",
+        ServiceArtifact.lifecycle_status == "active"))
+    profile = db.get(ServiceChartAssessmentValues, artifact_id) if artifact else None
+    if not profile:
+        raise HTTPException(404, "Saved chart assessment not found")
+    try:
+        documents = open_values(f'artifact:{artifact_id}', profile.ciphertext)
+    except ValueError:
+        raise HTTPException(503, "Saved Helm assessment values are unavailable") from None
+    with _scan_preparation_slot(), ExitStack() as cleanup:
+        if profile.required_archive_digest:
+            if not archive or archive_digest(archive.file) != profile.required_archive_digest:
+                raise HTTPException(422, "Supply the original chart archive to include all files in this assessment")
+            source, name = archive.file, archive.filename or "chart.tgz"
+        else:
+            original = db.scalar(select(ServiceArtifactRevision).where(ServiceArtifactRevision.artifact_id == artifact_id,
+                ServiceArtifactRevision.revision_number == 1))
+            if not original or not original.files:
+                raise HTTPException(409, "The original chart revision is unavailable")
+            source = cleanup.enter_context(tempfile.TemporaryFile())
+            with ZipFile(source, "w", compression=ZIP_DEFLATED) as package:
+                for path, text_value in original.files.items():
+                    package.writestr(_artifact_file_path(path), text_value.encode("utf-8"))
+            source.seek(0)
+            name = "chart.zip"
+        job_id = _start_public_scan("", chart_archives=[(source, name)], helm_values=documents,
+            ingest_service_id=service_key, ingest_scope="evidence", owner_user_id=auth.user.id,
+            trusted_ca_certificates=parse_json(get_global_configuration(db).get("trusted_ca_certificates"), []))
+    return RedirectResponse(f"/scan?job_id={job_id}", status_code=303)
 
 
 @app.post("/services/{service_key}/artifacts/repositories/{repository_id}/refresh")
@@ -9315,17 +9395,20 @@ def remove_helm_repository(service_key: str, repository_id: int, csrf_token: str
 @app.post("/services/{service_key}/artifacts/charts/{chart_id}/materialize")
 def materialize_helm_chart(service_key: str, chart_id: int, version: str = Form(default=""), csrf_token: str = Form(),
                            db: Session = Depends(get_db),
-                           auth: AuthContext = Depends(require_permission("service.edit", scoped=True))):
+                           auth: AuthContext = Depends(require_permission("service.edit", scoped=True)),
+                           values: Annotated[str, Form()] = '',
+                           values_files: Annotated[list[UploadFile | str] | None, File()] = None):
     check_csrf(auth, csrf_token)
     service = db.scalar(select(Service).where(Service.service_key == service_key))
     chart = db.scalar(select(ServiceArtifact).where(
         ServiceArtifact.id == chart_id, ServiceArtifact.service_id == service.id if service else False,
         ServiceArtifact.artifact_type == "helm_chart", ServiceArtifact.lifecycle_status == "active",
-    ).options(selectinload(ServiceArtifact.revisions))) if service else None
+    ).options(selectinload(ServiceArtifact.revisions)).with_for_update()) if service else None
     if not chart:
         raise HTTPException(404, detail="Helm chart was not found")
     certificates = parse_json(get_global_configuration(db).get("trusted_ca_certificates"), [])
-    _materialize_repository_chart(db, auth, chart, certificates if isinstance(certificates, list) else [], version)
+    _materialize_repository_chart(db, auth, chart, certificates if isinstance(certificates, list) else [], version,
+                                  documents=submitted_values(values, values_files or []))
     db.commit()
     return RedirectResponse(f"/services/{service_key}?artifacts=true&chart_materialized={chart.id}", status_code=303)
 
@@ -10499,13 +10582,15 @@ def _current_removable_evidence_keys(payload: dict, complete: bool) -> set[tuple
             key = _evidence_source_key(value, field, overview)
             if key:
                 keys.add(key)
-    if not complete and not keys:
+    from .helm_coverage import coverage_gaps
+    mandatory = {_missing_evidence_key(row) for row in coverage_gaps(overview)}
+    if not complete and not keys and not mandatory:
         keys.add(("other", "Assessment", ""))
     for value in overview.get("dependencies") or []:
         key = _evidence_source_key(value, "dependencies", overview)
         if key:
             keys.add(key)
-    return keys
+    return keys - mandatory
 
 
 @app.post("/services/{service_key}/missing-evidence/remove")
@@ -10536,7 +10621,8 @@ def remove_missing_evidence(
     displayed = normalize_overview(overview, skipped_images=payload.get("skipped_images") or [],
                                    skipped_charts=payload.get("skipped_charts") or [],
                                    incomplete=not latest.complete)["missing_evidence"]
-    if target not in {_missing_evidence_key(row) for row in displayed}:
+    if (target not in {_missing_evidence_key(row) for row in displayed}
+            or target not in _current_removable_evidence_keys(payload, latest.complete)):
         return stale()
     removed = False
     # The assessment-level row is a derived observation used only when an
@@ -10854,6 +10940,7 @@ def delete_service(
     db.execute(delete(DeploymentValidationRun).where(DeploymentValidationRun.service_id == service.id))
     artifact_ids = list(db.scalars(select(ServiceArtifact.id).where(ServiceArtifact.service_id == service.id)))
     if artifact_ids:
+        db.execute(delete(ServiceChartAssessmentValues).where(ServiceChartAssessmentValues.artifact_id.in_(artifact_ids)))
         db.execute(delete(ServiceArtifactRevision).where(ServiceArtifactRevision.artifact_id.in_(artifact_ids)))
         db.execute(delete(ServiceArtifact).where(ServiceArtifact.id.in_(artifact_ids)))
     from .models import DependencyProjection, DependencyProjectionRow, ExecutionSummary

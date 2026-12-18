@@ -1,16 +1,19 @@
 import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {requestJson, type PageData} from '../api';
 import '../styles/discovery.css';
+import {HelmAssessments, type ChartAssessment} from '../components/HelmAssessment';
 import {StageProgress} from '../components/ui';
 import {DiscoveryTuning, type TuningInventory} from './discovery-tuning';
 type Id = string | number;
 interface GitLabSource {repository_url: string; requested_ref: string; commit_sha: string; ref_kind?: 'branch' | 'tag'}
 interface GitLabRevision {name: string; kind?: string}
 interface GitLabRefs {branches: string[]; tags: string[]; truncated: boolean}
-interface Job {id: string; status: string; stage?: string; progress?: number; group_id?: Id; filename?: string; created_at?: string; cancel_requested?: boolean; error?: string; result?: {confirmed_inventory_id?: Id}; gitlab_source?: GitLabSource; options?: Record<string, unknown>; workspace_id?: string; previous_job_id?: string}
+import {HelmAssessmentValues} from '../components/HelmAssessmentValues';
+
+interface Job {helm_values_configured?: boolean; id: string; status: string; stage?: string; progress?: number; group_id?: Id; filename?: string; created_at?: string; cancel_requested?: boolean; error?: string; result?: {confirmed_inventory_id?: Id}; gitlab_source?: GitLabSource; options?: Record<string, unknown>; workspace_id?: string; previous_job_id?: string}
 interface Root {id: string; path: string; chart_name?: string; chart_version?: string; technology: string; completeness?: unknown; state?: string; chart_type?: string}
 interface Node {id: string; kind: string; name: string; root_id?: string; state?: string; provenance?: unknown}
-interface Inventory extends TuningInventory {completeness?: unknown; images: {reference: string; root_id?: string; component_id?: string; provenance?: unknown}[]; gitlab_source?: GitLabSource; roots: Root[]; nodes: Node[]; metrics?: Record<string, unknown>; selection?: Record<string, unknown>; candidate_environments?: unknown[]}
+interface Inventory extends TuningInventory {helm_assessments?: ChartAssessment[]; completeness?: unknown; images: {reference: string; root_id?: string; component_id?: string; provenance?: unknown}[]; gitlab_source?: GitLabSource; roots: Root[]; nodes: Node[]; metrics?: Record<string, unknown>; selection?: Record<string, unknown>; candidate_environments?: unknown[]}
 interface Catalog {jobs: Job[]; services: {id: Id; name: string; service_key: string; group_id?: Id}[]; groups: {id: Id; name: string; can_stage?: boolean}[]}
 interface ResolutionOptions extends Record<string, unknown> {values_files?: string[]; component_values?: Record<string, string[]>; component_overrides?: Record<string, string>}
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -186,6 +189,16 @@ export function Page({data}: {data: PageData}) {
   };
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); const body = new FormData(event.currentTarget);
+    const valuesText = event.currentTarget.elements.namedItem('assessment_values');
+    if (valuesText instanceof HTMLTextAreaElement) {
+      if (!valuesText.value.trim()) body.delete('assessment_values');
+      valuesText.value = '';
+    }
+    const valuesFiles = event.currentTarget.elements.namedItem('assessment_values_files');
+    if (valuesFiles instanceof HTMLInputElement) {
+      if (!valuesFiles.files?.length) body.delete('assessment_values_files');
+      valuesFiles.value = '';
+    }
     const tokenInput = event.currentTarget.elements.namedItem('git_token');
     if (tokenInput instanceof HTMLInputElement) {
       tokenInput.value = '';
@@ -297,6 +310,7 @@ export function Page({data}: {data: PageData}) {
         <p className="muted">Use an approved GitLab instance or project. Discovery downloads the selected revision when you start. For offline discovery, upload a repository archive.</p>
         <label className="discovery-root-choice"><input type="checkbox" name="acknowledge_non_secret" value="true" required/>I confirm the repository files contain no passwords, tokens, private keys or other secrets.</label>
       </>}
+      <HelmAssessmentValues discovery key={selected || 'new'} />
       <details><summary>Configuration context (optional)</summary>{source !== 'gitlab' && <label>Chart version (for a mirror reference)<input name="reference_version" placeholder="Exact mirrored version or digest"/></label>}<label>Environment<input name="environment" placeholder="e.g. staging"/></label><label>Values files, in override order<textarea name="values_files" rows={3} placeholder={'values.yaml\nvalues-staging.yaml'}/></label><p className="muted">Paths are relative to the input. Later values files override earlier files. Provide non-secret configuration only.</p></details>
       <p className="muted">Inspect repository archives, Helm charts, Kubernetes YAML, Kustomize and Compose definitions. Unsupported or incomplete content is reported for review.</p>
       <button disabled={busy || !catalog.groups.length}>{submittingSource === 'gitlab' ? 'Fetching repository…' : busy ? 'Working…' : 'Start discovery'}</button>
@@ -311,6 +325,7 @@ export function Page({data}: {data: PageData}) {
         <p>{gitlabSource.ref_kind === 'tag' ? 'Tag ' : gitlabSource.ref_kind === 'branch' ? 'Branch ' : ''}<code>{gitlabSource.requested_ref || 'Default branch'}</code></p>
         <p>Resolved commit <code>{gitlabSource.commit_sha}</code></p></div>}
       {inventory && <><div className="discovery-metrics"><div><strong>{inventory.roots.length}</strong> Deployment roots</div><div><strong>{inventory.nodes.length}</strong> Components</div><div><strong>{inventory.images.length}</strong> Image references</div></div><p><strong>Completeness:</strong> {describe(inventory.completeness)}</p>
+      <HelmAssessments rows={inventory.helm_assessments}/>
       {!inventory.roots.length && <p>No deployment roots were found. Review the diagnostics and try another input.</p>}
       {!currentInventory && <p className="notice" role="status">{rendering ? 'Rendering your changes. Previous results stay visible until this pass finishes.' : 'This pass did not produce a new inventory. Your previous results and tuning settings are preserved; correct the issue and render again.'}</p>}
       {failedPassInventory && <details className="discovery-diagnostics notice notice-error" open><summary>Latest render errors ({failedPassInventory.diagnostics?.length || 0})</summary><p>These errors are from your latest attempt. The inventory below is from the last usable render.</p>{failedPassInventory.diagnostics?.map((diagnostic, index) => <pre key={index}>{describe(diagnostic)}</pre>)}</details>}
@@ -320,6 +335,7 @@ export function Page({data}: {data: PageData}) {
         onAcknowledgeNonSecret={setAcknowledgeNonSecret} onRender={renderChanges} onSupplyFiles={() => {
           if (missingFiles.current) {missingFiles.current.open = true; missingFiles.current.scrollIntoView?.({behavior: 'smooth', block: 'center'}); missingFiles.current.querySelector('input')?.focus();}
         }}/>
+      {job?.helm_values_configured && <p>Private Helm assessment values are saved with this Discovery source.</p>}
       <details><summary>Advanced configuration</summary><p className="muted">Settings are retained between renders. Later values files override earlier files. External artifacts must be available in the worker mirror.</p>
         {Boolean(inventory.candidate_environments?.length) && <Evidence value={inventory.candidate_environments}/>}
         <label>Resolution settings<textarea rows={10} value={resolution} disabled={busy || rendering} onChange={event => {setResolution(event.target.value); setAcknowledgeNonSecret(false);}}/></label>

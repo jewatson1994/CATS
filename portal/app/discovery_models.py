@@ -48,7 +48,7 @@ class DiscoveryDistribution(Base):
                     discovery_inventory_id=selection['inventory_id'], discovery_confirmation_id=self.confirmation_id,
                     source_hash=selection['source_hash'], content_hash=selection['content_hash'],
                     root_ids=selection['root_ids'], discovery_completeness=selection['discovery_completeness'],
-                    discovery_images=selection['image_occurrences'])
+                    helm_assessments=selection.get('helm_assessments', []), discovery_images=selection['image_occurrences'])
 
 
 class DiscoveryDistributionScan(Base):

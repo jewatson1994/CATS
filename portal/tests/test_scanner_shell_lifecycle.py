@@ -43,7 +43,8 @@ def scan_fixture(tmp_path):
     scripts.mkdir()
     shutil.copyfile(SCRIPTS / "run-scan.sh", scripts / "run-scan.sh")
     for phase, filename in PHASES.items():
-        write_script(scripts / filename, f"echo phase-{phase}\ntouch ran-{phase}\nexit 0")
+        evidence = "printf '[]' > helm-assessments.json\n" if phase == "report_to_portal" else ""
+        write_script(scripts / filename, f"echo phase-{phase}\ntouch ran-{phase}\n{evidence}exit 0")
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     output = tmp_path / "output"
@@ -121,7 +122,8 @@ def test_required_phase_failure_preserves_exit_and_stops_downstream(bash, scan_f
 
 @pytest.mark.parametrize("exit_code", [0, 37])
 def test_phase_diagnostics_stream_live_and_survive_long_logs(bash, scan_fixture, exit_code):
-    scripts, _, output = scan_fixture
+    scripts, inputs, output = scan_fixture
+    (inputs / "images.yml").write_text("images: [registry.test/app:1]\n")
     diagnostic = "early scanner diagnostic: vulnerability database could not be opened"
     write_script(scripts / PHASES["scan_sboms"],
                  f"echo '{diagnostic}' >&2\n"
@@ -182,8 +184,9 @@ def test_missing_sourced_helpers_fail_real_phase(bash, scan_fixture, filename, p
 
 def test_zero_exit_skipped_phases_remain_successful(bash, scan_fixture):
     scripts, _, _ = scan_fixture
-    for filename in PHASES.values():
-        write_script(scripts / filename, "echo 'SKIPPED: no applicable input'\nexit 0")
+    for phase, filename in PHASES.items():
+        evidence = "printf '[]' > helm-assessments.json\n" if phase == "report_to_portal" else ""
+        write_script(scripts / filename, f"echo 'SKIPPED: no applicable input'\n{evidence}exit 0")
     result, output = run_scan(bash, scan_fixture)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (output / "scan-status.txt").read_text().strip() == "complete"

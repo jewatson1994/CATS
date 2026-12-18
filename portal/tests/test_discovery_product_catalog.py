@@ -55,6 +55,26 @@ def approved_charts(directory, charts):
     return LocalArtifactResolver(manifest)
 
 
+def test_private_catalog_coordinates_are_neither_fetched_nor_attributed_to_default_release(tmp_path):
+    source = tmp_path / 'upload'
+    write_product(source, '''services:
+  app:
+    sourceType: helm
+    helmRepo: {url: 'https://approved.test', chart: app, version: 1.2.3}
+''')
+    resolver = approved_charts(tmp_path, [('app', '1.2.3', 'https://approved.test/app',
+                                          {'templates/pod.yaml': pod('app', 'default:1')})])
+    private = 'https://confidential.invalid'
+    override = yaml.safe_dump({'services': {'app': {'helmRepo': {'url': private}}}})
+    with patch.object(resolver, 'resolve', side_effect=AssertionError('unexpected source lookup')):
+        inventory = run_discovery(source, runner=render_static_pod, artifact_resolver=resolver,
+                                  private_helm_values=[override])
+    assert private not in json.dumps(inventory) and not inventory['images']
+    assert inventory['completeness'] != 'complete'
+    root, = inventory['helm_assessments']
+    assert root['coverage'] == 'partial' and 'private_catalog_selection_unverified' in root['warnings']
+
+
 def test_product_renders_disabled_classic_and_oci_with_ordered_child_values(tmp_path):
     helm = shutil.which('helm')
     if not helm:
@@ -576,7 +596,8 @@ def test_vendored_helm_dependency_compares_exact_version_with_package_metadata(t
         assert result['completeness'] == 'complete', result['diagnostics']
     else:
         assert dep['state'] == 'unresolved' and 'chart_sha256' not in dep['provenance'][0]
-        assert not result['images']
+        assert {image['reference'] for image in result['images']} == {'suite:1'}
+        assert all(image['completeness'] == 'partial' for image in result['images'])
         diagnostic = next(d for d in result['diagnostics'] if d['component_id'] == dep['id'])
         assert '1.2.3' in diagnostic['message'] and 'Expected' in diagnostic['message']
 
@@ -601,7 +622,8 @@ def test_helm_dependency_range_retrieves_only_matching_locked_coordinate(tmp_pat
         assert result['completeness'] == 'complete', result['diagnostics']
     else:
         fetch.assert_not_called()
-        assert dep['state'] == 'unresolved' and not result['images']
+        assert dep['state'] == 'unresolved' and result['completeness'] == 'partial'
+        assert {image['reference'] for image in result['images']} == {'suite:1'}
         assert any('Chart.lock does not match' in d.get('message', '') for d in result['diagnostics'])
 
 

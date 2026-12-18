@@ -92,14 +92,14 @@ def _origin(db, job, service):
                                                      'definition_components'))):
             return False
         verified = next(discovery_charts.confirmed_charts(db, service, discovery, discovery['confirmation_id']), None)
-        return bool(verified and verified[0] == discovery)
+        return bool(verified and verified[0] == discovery and not job.payload.get('helm_values_configured'))
     if original_id:
         original = db.get(ScanJob, original_id)
         if not _project_job(db, original, service) or original.payload['pipeline_input_kind'] != kind:
             return False
         if kind == 'helm-chart':
             digest = job.payload.get('chart_archive_digest')
-            return bool(digest and original.payload.get('chart_archive_digest') == digest)
+            return bool(digest and original.payload.get('chart_archive_digest') == digest and not job.payload.get('helm_values_configured'))
         return kind == 'image' and job.payload['image_list'] == original.payload.get('image_list')
     return (kind == 'image'
             and trusted_scan_reference(db, service.id, job.payload['runtime_candidate_artifact']) == job.payload.get('image_list'))
@@ -160,7 +160,15 @@ def _receipt(db, service, asset, job):
     if utc(execution.scanned_at) > now() or freshness_deadline({'scanned_at': execution.scanned_at.isoformat()}) <= now():
         raise ValueError('The retained assessment has expired.')
     overview = raw.get('service_overview') or {}
-    if overview.get('missing_evidence') or overview.get('evidence'):
+    from .helm_coverage import assessments, coverage_gaps, record_handoff
+    overview = dict(overview, helm_assessments=[dict(row) for row in assessments(overview)])
+    record_handoff(overview, raw.get('sbom_images') or [])
+    if asset['kind'] == 'chart' and (job.payload.get('helm_values_configured') or any(
+            row.get('private_operator_values') for row in assessments(overview))):
+        raise ValueError('The runtime observation cannot verify the private values used to assess this chart.')
+    if asset['kind'] == 'chart' and not (overview.get('rendered_resources') or raw.get('rendered_resources')):
+        raise ValueError('Rendered Helm manifests are required to verify the observed runtime chart.')
+    if coverage_gaps(overview) or overview.get('missing_evidence') or overview.get('evidence'):
         raise ValueError('The retained scan reports missing assessment evidence.')
     raw_docs = raw.get('evidence_documents') or []
     result = {'job_id': job.id, 'execution_id': execution.id, 'payload_digest': execution.payload_digest,
@@ -187,15 +195,20 @@ def _receipt(db, service, asset, job):
             raise ValueError('The deployed chart must match its service-scoped original archive by digest.')
         archive = _archive(job, digest)
         try:
-            charts = approvals._charts(raw.get('helm_source_files') or {}, original_archive=archive)
+            charts = approvals._charts(raw.get('helm_source_files') or {}, original_archive=archive,
+                                      verify_tree=bool(assessments(overview)))
         except (tarfile.TarError, yaml.YAMLError) as exc:
             raise ValueError('The original Helm chart or its vendored dependencies could not be validated.') from exc
         if [(c['name'], c['version']) for c in charts] != [(asset['name'], asset['version'])]:
             raise ValueError('Retained chart name and version differ from the observed Helm chart.')
+        tree_digest = charts[0].get('tree_digest')
+        if tree_digest and not any((row.get('chart_identity') or {}).get('digest') == tree_digest
+                                   for row in assessments(overview)):
+            raise ValueError('The assessed chart tree differs from the observed original package.')
         from .discovery_distributions import _source
         dependencies = [{**dep, 'repository': _source(dep.get('repository'))} for dep in charts[0]['dependencies']]
         result.update(name=asset['name'], version=asset['version'], digest=digest,
-                      source_root=charts[0]['source_root'], dependencies=dependencies)
+                      source_root=charts[0]['source_root'], tree_digest=tree_digest, dependencies=dependencies)
         if job.payload.get('runtime_discovery_source'):
             result['discovery'] = job.payload['runtime_discovery_source']
         else:
@@ -250,6 +263,9 @@ def _connect(db, candidate, service, key, asset, admission):
             continue
         if original is None and not job.payload.get('runtime_candidate_artifact'):
             original = job
+        # Runtime observations identify the package, but cannot attest private values.
+        if asset['kind'] == 'chart' and job.payload.get('helm_values_configured'):
+            continue
         if job.status not in TERMINAL:
             if job.payload.get('runtime_candidate_artifact') and job.payload['runtime_candidate_artifact'] != key:
                 continue
@@ -409,9 +425,11 @@ def _aggregate(db, candidate, service, sources):
             prefix = f'chart-{e.id}/'
             raw['helm_source_files'].update({prefix + name: content for name, content in payload['helm_source_files'].items()})
             raw['helm_values_files'].extend(prefix + name for name in payload.get('helm_values_files', []))
+            raw['sbom_images'] = sorted(set(raw['sbom_images']).union(payload.get('sbom_images') or []))
             raw['policy_findings'].extend(payload.get('policy_findings', []))
             overview = payload.get('service_overview') or {}
             resources.extend(overview.get('rendered_resources') or [])
+            raw['service_overview'].setdefault('helm_assessments', []).extend(overview.get('helm_assessments') or [])
         else:
             for field in ('sbom_components', 'findings'):
                 raw[field].extend({**item, 'image': receipt['scan_reference'], 'image_digest': receipt['digest']}
@@ -597,7 +615,8 @@ def assess(db, row, service):
     # The ordinary scanner retains editable text while packaged vendored dependencies are binary.
     # _receipt checked those dependencies against the digest-verified original with the same release validator.
     verified_charts = [dict(kind='chart', name=r['name'], version=r['version'],
-                            source_root=f"chart-{e.id}/{r['source_root']}", dependencies=r['dependencies'])
+                            source_root=f"chart-{e.id}/{r['source_root']}", tree_digest=r.get('tree_digest'),
+                            dependencies=r['dependencies'])
                        for e, r in sources if r['kind'] == 'chart']
     review = (approvals.readiness(db, service, _proposal_execution=execution, _proposal_charts=verified_charts) if execution else
         dict(ready=False, blockers=[], execution=None, remediation=None, artifacts=[], overview={}, variant='current_service',

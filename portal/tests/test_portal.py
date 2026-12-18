@@ -1821,7 +1821,11 @@ def test_artifacts_page_lists_helm_charts_from_retained_scan_without_persisting_
 
 
 def test_service_artifact_acquisition_reuses_multi_chart_repository_pipeline(monkeypatch):
+    from cryptography.fernet import Fernet
+    from app.models import ServiceChartAssessmentValues
+    from app.helm_assessment_values import open_values
     from app import main as portal_main
+    monkeypatch.setenv('CATS_CONFIG_ENCRYPTION_KEY', Fernet.generate_key().decode())
     client = new_client(); ingest(client)
     catalog = {"repository_url": "https://charts.example.invalid/helm-charts", "index_url": "https://charts.example.invalid/helm-charts/index.yaml", "api_version": "v1", "generated": "now", "charts": [
         {"name": "alpha", "latest": {"version": "1.0.0", "url": "https://charts.example.invalid/alpha.tgz"}, "versions": [{"version": "1.0.0", "url": "https://charts.example.invalid/alpha.tgz"}]},
@@ -1849,12 +1853,15 @@ def test_service_artifact_acquisition_reuses_multi_chart_repository_pipeline(mon
     assert all(row["revision"] is None for row in charts)
     assert any(row["artifact"]["source_reference"] == catalog["repository_url"] for row in data["artifact_rows"])
     monkeypatch.setattr(portal_main, "_download_public_chart", lambda reference, certificates: [(_helm_chart_archive("alpha"), "alpha-1.0.0.tgz")])
-    materialized = client.post(f"/services/payments-service/artifacts/charts/{alpha_id}/materialize", data={"csrf_token": csrf(client), "version": "1.0.0"}, follow_redirects=False)
+    materialized = client.post(f"/services/payments-service/artifacts/charts/{alpha_id}/materialize", data={"csrf_token": csrf(client), "version": "1.0.0", "values":"token: repository-canary"}, follow_redirects=False)
     assert materialized.status_code == 303
     with SessionLocal() as db:
         revisions = db.scalars(select(ServiceArtifactRevision).where(ServiceArtifactRevision.artifact_id == alpha_id)).all()
         assert len(revisions) == 1 and revisions[0].source_metadata["repository_id"] == repository.id
         assert revisions[0].source_metadata["chart_version"] == "1.0.0"
+        profile = db.get(ServiceChartAssessmentValues, alpha_id)
+        assert open_values(f"artifact:{alpha_id}", profile.ciphertext) == ["token: repository-canary"]
+        assert "repository-canary" not in str(revisions[0].files) + str(revisions[0].source_metadata)
 
 
 def test_packaged_helm_and_existing_kubernetes_uploads_are_retained_and_rbac_enforced():
@@ -3288,3 +3295,81 @@ def test_service_ownership_editor_cannot_transfer_without_group_authority():
     assert editor.post("/admin/services/payments-service", data=form, follow_redirects=False).status_code == 403
     with SessionLocal() as db:
         assert [g.id for g in db.scalar(select(Service)).groups] == [original_id]
+
+
+def test_protected_acquired_chart_values_use_the_original_package(monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+    from app import main
+    from app.helm_assessment_values import load_job_values
+    from app.models import ServiceChartAssessmentValues
+    from app.scan_coordination import ScanJob
+
+    monkeypatch.setenv('CATS_CONFIG_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    monkeypatch.setattr(main, 'PUBLIC_JOB_ROOT', tmp_path / 'jobs')
+    client = new_client()
+    ingest(client)
+    with SessionLocal() as db:
+        service_id = db.scalar(select(Service.id).where(Service.service_key == 'payments-service'))
+    add_user('chart-assessor', 'Service Manager', service_id)
+    client = new_client('chart-assessor')
+    token = csrf(client)
+    for extra_name, archive_needed in [('values.schema.json', False), ('assets/program.bin', True)]:
+        name = 'complex' if archive_needed else 'simple'
+        archive = _helm_chart_archive(name, extra_name=extra_name, extra_content='{}')
+        response = client.post('/services/payments-service/artifacts/acquire', files=[
+            ('files', (name + '.tgz', archive, 'application/gzip')),
+            ('values_files', ('private-override.yaml', b'apiToken: first-canary'))],
+            data={'csrf_token':token, 'artifact_type':'helm', 'source_method':'upload', 'values':'password: pasted-canary'},
+            follow_redirects=False)
+        assert response.status_code == 303, response.text
+        with SessionLocal() as db:
+            artifact = db.scalar(select(ServiceArtifact).where(ServiceArtifact.chart_name == name))
+            profile = db.get(ServiceChartAssessmentValues, artifact.id)
+            assert bool(profile.required_archive_digest) is archive_needed
+            row = next(row for row in page_data(client.get('/services/payments-service?artifacts=true'))['artifact_rows']
+                       if row['artifact']['id'] == artifact.id)
+            assert row['assessment_saved'] and row['assessment_archive_required'] is archive_needed
+            for phrase in ('first-canary', 'pasted-canary', 'private-override.yaml'):
+                assert phrase not in str(row) + profile.ciphertext + str(artifact.revisions[0].files)
+            url = f'/services/payments-service/artifacts/charts/{artifact.id}/assess'
+        if archive_needed:
+            for files in [None, {'archive':('other.tgz', _helm_chart_archive('different'))}]:
+                assert client.post(url, data={'csrf_token':token}, files=files).status_code == 422
+        job = client.post(url, data={'csrf_token':token}, files={'archive':(name+'.tgz',archive)} if archive_needed else None,
+                          follow_redirects=False)
+        assert job.status_code == 303, job.text
+        job_id = job.headers['location'].split('job_id=')[1]
+        assert load_job_values(main.PUBLIC_JOB_ROOT / job_id, job_id) == ['apiToken: first-canary', 'password: pasted-canary']
+        with SessionLocal() as db:
+            payload = db.get(ScanJob, job_id).payload
+            assert payload['ingest_scope'] == 'evidence' and payload['ingest_service_id'] == 'payments-service'
+            assert 'first-canary' not in str(payload) and 'pasted-canary' not in str(payload)
+
+
+def test_custom_helm_values_self_service_form_and_reference_api(monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+    from app import main
+    from app.helm_assessment_values import load_job_values
+
+    client = new_client()
+    monkeypatch.setenv('CATS_CONFIG_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    monkeypatch.setattr(main, 'PUBLIC_JOB_ROOT', tmp_path / 'jobs')
+    inline = 'password: self-service-canary'
+    file_values = 'apiToken: uploaded-canary'
+    form = client.post('/scan', data={'values':inline}, files=[
+        ('chart_archives', ('app.tgz', _helm_chart_archive('app'))),
+        ('values_files', ('private-override.yaml', file_values.encode()))], follow_redirects=False)
+    assert form.status_code == 303, form.text
+    form_job = form.headers['location'].split('job_id=')[1]
+    assert load_job_values(main.PUBLIC_JOB_ROOT / form_job, form_job) == [file_values, inline]
+    chart = {'chart_url':'oci://registry.example/charts/app:1.0', 'values':inline}
+    response = client.post('/api/public/jobs', json=chart)
+    assert response.status_code == 200, response.text
+    api_job = response.json()['job_id']
+    assert load_job_values(main.PUBLIC_JOB_ROOT / api_job, api_job) == [inline]
+    for job in (form_job, api_job):
+        status = client.get('/api/public/jobs/' + job)
+        assert status.status_code == 200
+        assert all(value not in status.text for value in ('self-service-canary', 'uploaded-canary', 'private-override.yaml'))
+    refused = client.post('/api/public/jobs', json={'images':'nginx:latest', 'values':inline})
+    assert refused.status_code == 422 and 'self-service-canary' not in refused.text

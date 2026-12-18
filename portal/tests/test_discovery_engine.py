@@ -13,6 +13,86 @@ def write(root, name, text):
     p.write_text(text)
     return p
 
+@pytest.mark.parametrize('coordinates,expected', [
+    ({'repository': 'registry.test/team/custom'}, 'registry.test/team/custom:default'),
+    ({'tag': 'selected'}, 'registry.test/team/app:selected'),
+    ({'repository': 'registry.test/team/custom', 'tag': 'selected'}, 'registry.test/team/custom:selected'),
+])
+def test_private_chart_configuration_exposes_only_verified_image_coordinates(tmp_path, coordinates, expected):
+    import hashlib
+    import shutil
+    import subprocess
+
+    helm = shutil.which('helm')
+    if not helm:
+        pytest.skip('Native Helm is required to verify private chart rendering')
+    write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
+    write(tmp_path, 'values.yaml', 'image: {repository: registry.test/team/app, tag: default}\ntenant: public')
+    write(tmp_path, 'templates/pod.yaml', '''apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ .Values.tenant | sha256sum }}
+  namespace: {{ .Values.tenant }}
+spec:
+  containers:
+    - name: app
+      image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+''')
+    def native(tool, args, cwd):
+        return subprocess.run([helm, *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=30).stdout
+
+    private = 'confidential-tenant'
+    result = run_discovery(tmp_path, runner=native, private_helm_values=[yaml.safe_dump(dict(image=coordinates, tenant=private))])
+    assert result['completeness'] == 'complete', result['diagnostics']
+    assert {item['reference'] for item in result['images']} == {expected}
+    receipt, = result['helm_assessments']
+    assert receipt['private_operator_values'] and receipt['complete']
+    assert {item['reference'] for item in receipt['images']} == {expected}
+    serialized = json.dumps(result)
+    assert private not in serialized and hashlib.sha256(private.encode()).hexdigest() not in serialized
+    assert 'rendered_sha256' not in serialized
+
+
+def test_partial_exact_render_hands_off_static_custom_resource_candidates(tmp_path):
+    write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
+    manifest = write(tmp_path, 'templates/build.yaml', '''apiVersion: example.invalid/v1
+kind: Build
+metadata: {name: app}
+spec: {image: custom/app:1}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: pod}
+spec:
+  containers: [{name: worker, image: custom/worker:1}]
+''')
+    result = run_discovery(tmp_path, runner=lambda *_: manifest.read_text())
+    receipt, = result['helm_assessments']
+    assert receipt['status'] == 'exact' and receipt['coverage'] == 'partial'
+    assert sorted(item['reference'] for item in result['images']) == ['custom/app:1', 'custom/worker:1']
+    candidate = next(item for item in result['images'] if item['reference'] == 'custom/app:1')
+    assert candidate['completeness'] == 'partial'
+    assert candidate['provenance'][0]['source'] == 'template'
+    assert candidate['provenance'][0]['field_path'] == 'templates/build.yaml'
+
+
+def test_private_chart_generated_controller_cannot_export_affected_coordinates(tmp_path):
+    write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
+    write(tmp_path, 'templates/controller.yaml', '''apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: {{ .Values.tenant }}}
+spec: {}
+''')
+    private = 'private-controller'
+    def runner(tool, args, cwd):
+        return (tmp_path / 'templates/controller.yaml').read_text().replace('{{ .Values.tenant }}', private)
+    result = run_discovery(tmp_path, runner=runner, private_helm_values=[yaml.safe_dump({'tenant': private})])
+    assert private not in json.dumps(result)
+    assert result['completeness'] in ('partial', 'blocked')
+    assert result['helm_assessments'][0]['coverage'] == 'partial'
+    assert any(d['code'] == 'private_render_followup_unverified' for d in result['diagnostics'])
+
+
 def test_kubernetes_deterministic_and_secrets(tmp_path):
     write(tmp_path, 'pod.yaml', 'apiVersion: v1\nkind: Pod\nmetadata: {name: web}\nspec:\n  containers: [{name: web, image: nginx:1.27, env: [{name: PASSWORD, value: NEVER_RETAIN}]}]\n---\napiVersion: v1\nkind: Secret\nmetadata: {name: credentials}\nstringData: {password: NEVER_RETAIN}\n')
     a = run_discovery(tmp_path)
@@ -98,6 +178,7 @@ def test_remote_chart_unresolved():
     result = run_discovery(None, {'reference': 'oci://example.test/chart', 'reference_kind': 'chart'})
     assert result['completeness'] == 'blocked'
     assert not result['images']
+    assert [row['coverage'] for row in result['helm_assessments']] == ['unsuccessful']
 
 def test_compose_and_images(tmp_path):
     write(tmp_path, 'compose.yaml', 'services: {web: {image: nginx:1.27}}')
@@ -108,6 +189,10 @@ def test_compose_and_images(tmp_path):
 def test_generated_flux_release_uses_generated_values(tmp_path):
     write(tmp_path, 'parent/Chart.yaml', 'apiVersion: v2\nname: parent\nversion: 1.0.0')
     write(tmp_path, 'parent/charts/child/Chart.yaml', 'apiVersion: v2\nname: child\nversion: 1.0.0')
+    write(tmp_path, 'parent/charts/child/values.yaml', 'image: {repository: nginx, tag: latest}')
+    write(tmp_path, 'parent/charts/child/templates/pod.yaml',
+          'apiVersion: v1\nkind: Pod\nmetadata: {name: child}\nspec:\n  containers:\n'
+          '    - name: a\n      image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"\n')
     calls = []
     generated = '''apiVersion: v1
 kind: ConfigMap
@@ -460,7 +545,8 @@ def test_flux_chartref_local_artifacts(tmp_path, kind):
             return ''
         return 'apiVersion: v1\nkind: Pod\nmetadata: {name: app}\nspec: {containers: [{name: app, image: nginx:1}]}'
     result = run_discovery(tmp_path, {'source_map': {'OCIRepository/default/chart': 'artifact', 'GitRepository/default/git': '.'}}, runner=runner)
-    assert result['completeness'] == 'complete'
+    assert result['completeness'] == 'partial'  # The independent chart root rendered no objects.
+    assert {row['chart']: row['status'] for row in result['helm_assessments']} == {'app': 'exact', 'test': 'static'}
     assert any(tool == 'helm' and args[1] == 'app' for tool, args in calls)
 
 
@@ -521,6 +607,7 @@ def test_flux_optional_values_remain_fail_closed(tmp_path, reference, resource, 
     assert not calls
     assert code in {d['code'] for d in result['diagnostics']}
     assert 'flux_render_blocked_by_values' in {d['code'] for d in result['diagnostics']}
+    assert [(row['chart'], row['coverage']) for row in result['helm_assessments']] == [('test', 'unsuccessful')]
     assert 'NEVER_RETAIN' not in json.dumps(result)
 
 
@@ -741,6 +828,7 @@ spec:
     (tmp_path / 'component-last-values.yaml').unlink()
     changed = run_discovery(tmp_path, options, runner)
     assert any(d['code'] == 'component_values_file_unavailable' for d in changed['diagnostics'])
+    assert [row['coverage'] for row in changed['helm_assessments'] if row['component_id'] == alpha] == ['unsuccessful']
     assert {i['reference'] for i in changed['images']} == {'nginx:parent-selected'}
 
 
@@ -776,4 +864,5 @@ def test_kustomize_builds_overlay_but_not_helm_templates_or_components(tmp_path,
     inventory = run_discovery(archive, runner=runner, gitlab_archive=gitlab_import)
     assert calls == [('helm', 'product'), ('kustomize', 'prod')]
     assert [image['reference'] for image in inventory['images']] == ['app:production']
-    assert inventory['completeness'] == 'complete', inventory['diagnostics']
+    assert inventory['helm_assessments'][0]['coverage'] == 'unsuccessful'
+    assert inventory['completeness'] == 'partial', inventory['diagnostics']

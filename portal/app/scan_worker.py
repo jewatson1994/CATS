@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import logging
+from itertools import chain
 from datetime import datetime, timezone
 from .scan_intelligence import pin_databases, intelligence_status
 from . import scan_runtime
@@ -49,6 +50,20 @@ def workspace_bytes(directory):
     return total
 
 
+def _assign_job_owner(directory, uid, private_layers):
+    if uid is None:
+        return
+    for path in chain((directory,), directory.rglob("*")):
+        if path.is_symlink():
+            continue
+        mode = 0o770 if path.is_dir() else 0o660
+        if path == private_layers or path.parent == private_layers:
+            mode &= 0o700
+        os.chown(path, 0, 0)
+        path.chmod(mode)
+        os.chown(path, uid, 0)
+
+
 class Worker:
     def __init__(self):
         token = os.getenv("CATS_SCAN_WORKER_TOKEN", "").strip()
@@ -75,7 +90,7 @@ class Worker:
         return response
 
     def claim(self):
-        return self.request("POST", "/claim", json={"worker_id": self.worker_id}).json()
+        return self.request("POST", "/claim", json={"worker_id": self.worker_id, "helm_assessment_values": True}).json()
 
     def execute(self, job):
         # Concurrent attempts have separate UIDs, preventing cross-job /proc and
@@ -192,6 +207,23 @@ class Worker:
                     self.request("PUT", suffix + "/results", headers={**headers, "Content-Type": "application/x-tar"}, data=source, timeout=(5, 300))
                 return
             environment = scan_runtime.sanitized_environment()
+            # Keep private claim inputs outside scanner input and returned evidence.
+            environment.pop("CATS_HELM_OPERATOR_VALUES_DIR", None)
+            environment.pop("CATS_HELM_DISCOVERY_ASSESSMENTS", None)
+            layers = directory / "helm-operator-values"
+            values = job.pop("helm_values_yaml", [])
+            if values:
+                layers.mkdir(mode=0o700)
+                for index, content in enumerate(values):
+                    target = layers / f"{index:03}.yaml"
+                    target.write_text(content, encoding="utf-8")
+                    target.chmod(0o600)
+                environment["CATS_HELM_OPERATOR_VALUES_DIR"] = str(layers)
+            discovery_assessments = job.get("helm_assessments")
+            if discovery_assessments:
+                target = directory / "discovery-assessments.json"
+                target.write_text(json.dumps(discovery_assessments), encoding="utf-8")
+                environment["CATS_HELM_DISCOVERY_ASSESSMENTS"] = str(target)
             environment["HOME"] = str(directory)
             tmp = directory / "tmp"
             tmp.mkdir()
@@ -231,12 +263,7 @@ class Worker:
                     environment.pop(key)
             runtime = scan_runtime.identity(uid, environment)
             runtime.__enter__()
-            if uid is not None:
-                for path in [directory, *directory.rglob("*")]:
-                    if not path.is_symlink():
-                        os.chown(path, 0, 0)
-                        path.chmod(0o770 if path.is_dir() else 0o660)
-                        os.chown(path, uid, 0)
+            _assign_job_owner(directory, uid, layers)
 
             trust = inputs / ".cats-trust" / "ca-bundle.pem"
             certificates = [{"pem": trust.read_text(encoding="utf-8")}] if trust.exists() else []
@@ -287,12 +314,7 @@ class Worker:
             if trust.exists():
                 for key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
                     environment[key] = str(trust)
-            if uid is not None:
-                for path in directory.rglob("*"):
-                    if not path.is_symlink():
-                        os.chown(path, 0, 0)
-                        path.chmod(0o770 if path.is_dir() else 0o660)
-                        os.chown(path, uid, 0)
+            _assign_job_owner(directory, uid, layers)
             runner = os.getenv("CATS_SCANNER_RUNNER", "cats-scan")
             for tool in ("syft", "grype", "trivy", "dockle", "helm"):
                 authorized()
@@ -360,15 +382,23 @@ class Worker:
             provenance["image_digests"] = {path.name: path.read_text(encoding="utf-8").strip()
                                             for path in (output / "sboms").glob("*.digest")
                                             if path.is_file() and path.stat().st_size <= 4096}
+            assessments_path = output / "helm-assessments.json"
+            if assessments_path.is_file():
+                coverage = json.loads(assessments_path.read_text(encoding="utf-8"))
+                provenance["helm_coverage"] = {level: sum(item["coverage"] == level for item in coverage)
+                                               for level in ("complete", "partial", "unsuccessful")}
             (output / "worker-provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
             # Uploaded inputs remain immutable; only acquired sources are returned.
             if (components or payload.get("chart_url")) and (inputs / "charts").exists():
                 shutil.copytree(inputs / "charts", evidence / "sources")
             # Scanner preparation uses working copies; remove uploaded/acquired images
             # from returned evidence while retaining generated SBOMs/reports.
-            for name in ("image-archives", ".cats-images", ".cats-trust", "charts"):
+            for name in ("image-archives", ".cats-images", ".cats-trust", "charts", "helm-image-rendered",
+                         "helm-rendered", ".cats-helm-graph", "trivy-results/charts"):
                 candidate = output / name
                 if candidate.is_dir(): shutil.rmtree(candidate)
+            for name in (".cats-helm-entries.jsonl", ".cats-helm-graph.json"):
+                (output / name).unlink(missing_ok=True)
             results = directory / "results.tar.gz"
             identity = {key: job[key] for key in ("job_id", "attempt_id", "input_digest", "service_key", "service_version")}
             identity.update(returncode=process.returncode, worker_id=self.worker_id,

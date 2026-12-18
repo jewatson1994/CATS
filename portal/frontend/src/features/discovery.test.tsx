@@ -185,7 +185,12 @@ it.each([
   const tokenInput = screen.getByLabelText('Access token (optional)');
   expect(tokenInput).toHaveAttribute('type', 'password');
   if (ref) fireEvent.change(screen.getByLabelText('Branch or tag (optional)'), {target: {value: ref}});
-  if (token) fireEvent.change(tokenInput, {target: {value: token}});
+  const valuesInput = screen.getByLabelText('Values YAML');
+  const values = 'password: private-values-canary';
+  if (token) {
+    fireEvent.change(tokenInput, {target: {value: token}});
+    fireEvent.change(valuesInput, {target: {value: values}});
+  }
 
   const start = screen.getByRole('button', {name: 'Start discovery'});
   fireEvent.click(start);
@@ -194,6 +199,7 @@ it.each([
   fireEvent.click(start);
   expect(screen.getByRole('button', {name: 'Fetching repository…'})).toBeDisabled();
   expect(tokenInput).toHaveValue('');
+  expect(valuesInput).toHaveValue('');
 
   const posts = fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
   expect(posts).toHaveLength(1);
@@ -201,6 +207,7 @@ it.each([
   expect(Object.fromEntries((posts[0][1]?.body as FormData).entries())).toEqual({
     input_kind: 'gitlab', group_id: '1', repository_url: repository, git_ref: ref, git_token: token,
     acknowledge_non_secret: 'true', csrf_token: 'csrf', options: JSON.stringify({environment: '', values_files: []}),
+    ...(token ? {assessment_values: values} : {}),
   });
   finishFetch(Response.json({job_id: 'new'}));
   expect(await screen.findByText(source.commit_sha)).toBeVisible();

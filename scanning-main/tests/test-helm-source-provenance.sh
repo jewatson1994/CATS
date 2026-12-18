@@ -116,21 +116,24 @@ mkdir -p "$TEMPORARY_DIRECTORY/results" "$TEMPORARY_DIRECTORY/sboms"
 )
 
 jq -e '
-  ([.service_overview.rendered_resources[] | select(.kind == "Deployment")] | length == 2) and
+  (.service_overview.images | length == 0) and
+  ([.service_overview.rendered_resources[] | select(.kind == "Deployment")] | length == 1) and
+  ([.service_overview.rendered_resources[] | select(.kind == "Job")] | length == 1) and
+  ([.service_overview.rendered_resources[] | select(.kind == "StatefulSet")] | length == 1) and
   ([.service_overview.rendered_resources[] | select(.kind == "Service")] | length == 1) and
   ([.service_overview.rendered_resources[] | select(.kind == "ConfigMap")] | length == 1) and
-  (.service_overview.images | any(.[]; .image == "registry.example.com/project/api:1.0" and .source_file == "templates/deployment.yaml")) and
-  (.service_overview.images | any(.[]; .image == "registry.example.com/project/api:1.0" and .source_file == "templates/job.yaml")) and
-  (.service_overview.images | any(.[]; .image == "docker.io/library/postgres:17" and .source_file == "charts/postgresql/templates/primary/statefulset.yaml")) and
+  (.service_overview.declared_images | any(.[]; .image == "registry.example.com/project/api:1.0" and .source_file == "templates/deployment.yaml")) and
+  (.service_overview.declared_images | any(.[]; .image == "registry.example.com/project/api:1.0" and .source_file == "templates/job.yaml")) and
+  (.service_overview.declared_images | any(.[]; .image == "docker.io/library/postgres:17" and .source_file == "charts/postgresql/templates/primary/statefulset.yaml")) and
   (.service_overview.ports | any(.[]; .port == 9090 and .source_file == "templates/deployment.yaml")) and
   (.service_overview.ports | any(.[]; .port == 8080 and .source_file == "templates/service.yaml")) and
   (.service_overview.ports | any(.[]; .port == 5432 and .source_file == "charts/postgresql/templates/primary/statefulset.yaml")) and
-  ([.service_overview.images[] | select(.image == "registry.example.com/project/api:1.0")] | length == 2) and
-  ([.service_overview.images[] | select(.image == "docker.io/library/api:unknown")] | length == 0)
+  ([.service_overview.declared_images[] | select(.image == "registry.example.com/project/api:1.0")] | length == 2) and
+  ([.service_overview.declared_images[] | select(.image == "docker.io/library/api:unknown")] | length == 0)
 ' "$TEMPORARY_DIRECTORY/portal-result.json" >/dev/null
 
 # A document without a Helm source comment must not receive an invented path.
-jq -e 'all(.service_overview.images[]?, .service_overview.ports[]?; (.source_file // "") != "no-source")' \
+jq -e 'all(.service_overview.declared_images[]?, .service_overview.ports[]?; (.source_file // "") != "no-source")' \
   "$TEMPORARY_DIRECTORY/portal-result.json" >/dev/null
 
 echo "Helm source provenance extraction tests passed."

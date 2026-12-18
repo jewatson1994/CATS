@@ -20,7 +20,9 @@ from .models import Service, Group, ServiceGroup, PortalSetting, utcnow
 from . import discovery_gitlab as gitlab
 from .durable_jobs import DurableJob, submit
 from .discovery_models import DiscoveryInventory, DiscoveryConfirmation, DiscoveryScan
+from .discovery_engine import inventory_helm_assessments
 from .discovery_worker import upload_root
+from .helm_assessment_values import MAX_VALUES_BYTES, MAX_VALUES_FILES, PRIVATE_INPUT, save_job_values, submitted_values
 from .discovery_sources import encrypted_writer, storage_key, SourceStorageError
 
 router = APIRouter(prefix='/api/discovery', tags=['Discovery'])
@@ -74,6 +76,8 @@ def job_view(job):
                 previous_job_id=job.payload.get('previous_job_id'),
                 last_inventory_job_id=job.payload.get('last_inventory_job_id'),
                 options=job.payload.get('options', {}))
+    if job.payload.get('helm_values_configured'):
+        view['helm_values_configured'] = True
     if 'gitlab_source' in job.payload:
         view['gitlab_source'] = job.payload['gitlab_source']
     return view
@@ -268,7 +272,7 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
     # Enforce an optional operator budget while multipart files spool to disk.
     from .discovery_limits import limit as discovery_limit
     maximum = discovery_limit('UPLOAD_BYTES')
-    limit = maximum + 131072
+    limit = maximum + 131072 + MAX_VALUES_BYTES
     receive, received = request._receive, 0
     async def bounded_receive():
         nonlocal received
@@ -277,7 +281,7 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
         if maximum and received > limit: raise HTTPException(413, 'Discovery upload exceeds size limit')
         return message
     request._receive = bounded_receive
-    form = await request.form(max_files=1, max_fields=9, max_part_size=65536)
+    form = await request.form(max_files=1 + MAX_VALUES_FILES, max_fields=10, max_part_size=MAX_VALUES_BYTES)
     try:
         csrf(auth, form.get('csrf_token', request.headers.get('X-CSRF-Token', '')))
         try: group_id = int(form.get('group_id', ''))
@@ -286,10 +290,15 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
         try: selected = options(json.loads(str(form.get('options', '{}'))))
         except (ValueError, TypeError): raise HTTPException(422, 'Invalid discovery options') from None
         acknowledge_overrides(selected, form.get('acknowledge_non_secret') == 'true')
+        private_values = submitted_values(form.get('assessment_values'), form.getlist('assessment_values_files'))
+        if len(form.getlist('upload')) > 1:
+            raise HTTPException(422, 'Choose one Discovery source')
         upload, reference = form.get('upload'), str(form.get('reference', '')).strip()
         repository_url = form.get('repository_url', '')
         if sum(map(bool, (upload, reference, repository_url))) != 1:
             raise HTTPException(422, 'Choose one file, OCI reference, or GitLab repository URL')
+        if private_values and reference and not reference.startswith('oci://'):
+            raise HTTPException(422, 'Private assessment values require Helm chart input')
         source_kind = 'gitlab' if repository_url else 'upload' if upload else 'reference'
         if form.get('input_kind', source_kind) != source_kind:
             raise HTTPException(422, 'The selected source does not match the supplied input')
@@ -319,7 +328,7 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
         filename = 'repository.zip' if repository_url else 'images.txt'
         if upload:
             filename = Path(str(upload.filename or 'source.zip').replace('\\','/')).name
-            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,180}', filename): filename = 'source.zip'
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,180}', filename) or filename.casefold() == PRIVATE_INPUT: filename = 'source.zip'
         target = folder / filename
         digest, size = hashlib.sha256(), 0
         gitlab_source = None
@@ -353,6 +362,12 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
                 target.rename(folder / filename)
                 target = folder / filename
             payload = {'source_id': source_id, 'filename': filename, 'group_id': group_id, 'options': selected}
+            if private_values:
+                save_job_values(folder, source_id, private_values)
+                if os.name == 'posix':
+                    os.chown(folder / PRIVATE_INPUT, -1, int(os.getenv('CATS_DISCOVERY_GID', '10003')))
+                    (folder / PRIVATE_INPUT).chmod(0o640)
+                payload['helm_values_configured'] = True
             if gitlab_source:
                 group_scope(db, auth, group_id)
                 payload.update(source_hash=source_hash, gitlab_source=gitlab_source)
@@ -364,6 +379,7 @@ async def create(request: Request, auth: AuthContext = Depends(require_user), db
             return {'job_id': job.id}
         except BaseException:
             target.unlink(missing_ok=True)
+            (folder / PRIVATE_INPUT).unlink(missing_ok=True)
             folder.rmdir()
             raise
         finally:
@@ -579,6 +595,7 @@ async def scan(job_id: str, request: Request, auth: AuthContext = Depends(requir
         definition_context={'discovery_inventory_id':item.id, 'discovery_confirmation_id':confirmation.id,
             'source_hash':item.source_hash,'content_hash':item.content_hash,'root_ids':confirmation.root_ids,
             'discovery_completeness':item.inventory.get('completeness'),
+            'helm_assessments':[row for row in inventory_helm_assessments(item.inventory) if row.get('root_id') in confirmation.root_ids],
             'discovery_images':[image for image in item.inventory.get('images', []) if image.get('root_id') in confirmation.root_ids]})
     db.add(DiscoveryScan(confirmation_id=confirmation.id, scan_job_id=scan_id))
     record_audit(db, auth, 'discovery.scan.queued', 'service', service.id, inventory_id=item.id, scan_job_id=scan_id)
@@ -614,6 +631,7 @@ async def forget_source(job_id: str, request: Request, auth: AuthContext = Depen
     path = upload_root() / source_id / job.payload['filename']
     if not path.is_symlink() and path.resolve().is_relative_to(upload_root().resolve()):
         path.unlink(missing_ok=True)
+        (path.parent / PRIVATE_INPUT).unlink(missing_ok=True)
     from .discovery_supplements import remove_supplement_sources
     remove_supplement_sources(upload_root(), siblings)
     record_audit(db, auth, 'discovery.source.removed', 'discovery', job.id)

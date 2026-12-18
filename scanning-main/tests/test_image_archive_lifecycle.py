@@ -29,7 +29,8 @@ def pipeline(tmp_path):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     for name in ("prepare-inputs.sh", "scan-sboms.sh", "report.sh",
                  "report-to-portal.sh", "assemble-results.sh"):
-        write(scripts / name, '#!/bin/bash\ntouch "ran-$(basename "$0")"\n')
+        report = "printf '[]' > helm-assessments.json\n" if name == "report-to-portal.sh" else ""
+        write(scripts / name, '#!/bin/bash\ntouch "ran-$(basename "$0")"\n' + report)
     for name in ("normalize-trivy-config.sh", "normalize-dockle-config.sh"):
         write(scripts / name, r'''#!/bin/bash
 if [ "$FAILED_STAGE" = normalize ]; then exit 27; fi
@@ -272,15 +273,17 @@ elif kind == 'python':
     elif script == 'generate-sbom-formats.py':
         reports = [{'format': 'syft-json'} for _ in Path('sboms').glob('*.json')]
         Path('sboms/formats/manifest.json').write_text(json.dumps({'reports': reports}))
+    elif script == 'retain-helm-render-settings.py':
+        Path('helm-assessments.json').write_text('[]')
     elif script == 'extract-service-overview.py':
         pass
     else: raise AssertionError(args)
 elif kind == 'jq':
     if args[0] == '-n':
         variables = {}; index = 1
-        while args[index] in ('--arg', '--argjson'):
+        while args[index] in ('--arg', '--argjson', '--slurpfile'):
             flag, name, value = args[index:index+3]
-            variables[name] = json.loads(value) if flag == '--argjson' else value
+            variables[name] = [read(value)] if flag == '--slurpfile' else json.loads(value) if flag == '--argjson' else value
             index += 3
         if 'source_requested' in variables:
             emit({'enabled': variables['enabled'], 'complete': variables['complete'],
@@ -289,6 +292,8 @@ elif kind == 'jq':
                   'helm': {'requested': variables['helm_requested'], 'succeeded': variables['helm_succeeded'], 'skipped': variables['helm_skipped']},
                   'failures': variables['failures']})
         else: emit(variables)
+    elif args[0] == '-e' and args[-1] == 'helm-assessments.json':
+        assert read(args[-1]) == [], 'archive fixture only submits container images'
     elif args[0] == '-s':
         merged = read(args[-2]) + read(args[-1])
         emit(list({entry['fingerprint']: entry for entry in merged}.values()))

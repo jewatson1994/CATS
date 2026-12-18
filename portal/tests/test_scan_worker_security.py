@@ -166,6 +166,38 @@ def test_worker_pins_custom_sources_without_exposing_broker_configuration(worker
     assert not any(key.startswith("CATS_SCAN_") for key in snapshots[1])
 
 
+def test_worker_transports_admitted_helm_receipts_and_private_values(worker_harness, monkeypatch):
+    module, worker, job, _, _, uploaded, _, _, _ = worker_harness
+    receipts = [{"chart_instance_id": "agent", "status": "assessment", "coverage": "partial"}]
+    job.update(helm_assessments=receipts, helm_values_yaml=["existingSecret: worker-private-marker"])
+    observed = []
+    def scanner(*args, env, **kwargs):
+        layers = Path(env["CATS_HELM_OPERATOR_VALUES_DIR"])
+        observed.append((json.loads(Path(env["CATS_HELM_DISCOVERY_ASSESSMENTS"]).read_bytes()),
+                         (layers / "000.yaml").read_text()))
+        return SimpleNamespace(poll=lambda: 0, returncode=0, pid=987654321)
+    monkeypatch.setattr(module.subprocess, "Popen", scanner)
+    worker.execute(job)
+    assert observed == [(receipts, "existingSecret: worker-private-marker")]
+    with tarfile.open(fileobj=io.BytesIO(uploaded[0]), mode="r:*") as archive:
+        assert all(b"worker-private-marker" not in archive.extractfile(item).read()
+                   for item in archive.getmembers() if item.isfile())
+
+
+def test_job_owner_assignment_preserves_private_layer_modes(tmp_path, monkeypatch):
+    layers = tmp_path / "helm-operator-values"
+    layers.mkdir()
+    private = layers / "000.yaml"
+    private.touch()
+    ordinary = tmp_path / "ordinary.yaml"
+    ordinary.touch()
+    modes = {}
+    monkeypatch.setattr(scan_worker.os, "chown", lambda *args: None, raising=False)
+    monkeypatch.setattr(Path, "chmod", lambda path, mode: modes.update({path: mode}))
+    scan_worker._assign_job_owner(tmp_path, 10002, layers)
+    assert modes == {tmp_path: 0o770, ordinary: 0o660, layers: 0o700, private: 0o600}
+
+
 def test_worker_records_build_versions_without_native_tool_probes(worker_harness, monkeypatch):
     module, worker, job, _, _, uploaded, _, _, _ = worker_harness
     versions = {"syft": "Application: syft\nVersion: 1.31.0", "grype": "unavailable",

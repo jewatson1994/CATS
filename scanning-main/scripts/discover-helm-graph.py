@@ -96,8 +96,10 @@ def helm_reference(name: str, repository: str | None) -> str:
     return name
 
 
-def chart_identity(path: Path, name: str, version: str, context: dict) -> str:
-    material = f"{path.resolve()}|{name}|{version}|{json.dumps(context, sort_keys=True, default=str)}"
+def chart_identity(source: str, *declaration) -> str:
+    # A CI runner can move the prepared tree. Identify the chart instance by
+    # its source and declaration, independently of mutable render inputs.
+    material = json.dumps((source, *declaration), ensure_ascii=True)
     return hashlib.sha256(material.encode()).hexdigest()[:24]
 
 
@@ -283,7 +285,7 @@ def main() -> int:
                           if path.name == "Chart.yaml" and inside(path, roots)})
     for chart_path in chart_paths:
         name, version, chart_type = chart_meta(chart_path)
-        chart_id = chart_identity(chart_path, name, version, {})
+        chart_id = chart_identity(canonical_source(chart_path, root))
         charts[(str(chart_path), json.dumps({"context": {}, "instance": ""}, sort_keys=True))] = {"chart_id": chart_id, "chart": name, "instance": "", "version": version,
             "path": str(chart_path), "source": canonical_source(chart_path, root), "parent": None,
             "discovery_method": "filesystem", "discovery_source_file": None, "yaml_path": None,
@@ -307,7 +309,7 @@ def main() -> int:
         vendored_parent = max((item for item in charts.values()
                                if (Path(item["path"]) / "charts") in package_path.parents),
                               key=lambda item: len(Path(item["path"]).parts), default=None)
-        charts[key] = {"chart_id": chart_identity(packaged_chart, name, version, {}), "chart": name, "instance": "", "version": version,
+        charts[key] = {"chart_id": chart_identity(canonical_source(package_path, root)), "chart": name, "instance": "", "version": version,
             "path": str(packaged_chart), "source": canonical_source(package_path, root),
             "discovery_method": "packaged chart", "discovery_source_file": canonical_source(package_path, root),
             "discovery_source_path": str(package_path), "yaml_path": None, "reference": package_path.name,
@@ -406,7 +408,8 @@ def main() -> int:
                     ref_entry = {"parent_chart": relationship_parent, "parent_chart_name": chart.get("chart") if owner else "Root", "instance": candidate.get("instance") or "",
                                  "reference": raw, "repository": candidate.get("repository"),
                                  "version": (candidate.get("context") or {}).get("version"), "discovery_method": "recursive YAML reference",
-                                 "source_file": canonical_source(source_file, root), "yaml_path": candidate.get("yaml_path") or "—",
+                                 "source_file": canonical_source(source_file, root), "document_index": document_index,
+                                 "yaml_path": candidate.get("yaml_path") or "—",
                                  "source_path": str(source_file.resolve()), "context": candidate.get("context") or {},
                                  "confidence": "MEDIUM", "resolution_status": "UNRESOLVED"}
                     if resolved:
@@ -431,7 +434,8 @@ def main() -> int:
                         instance = str(candidate.get("instance") or "")
                         key = (str(child_path), json.dumps({"context": context, "instance": instance}, sort_keys=True, default=str))
                         if key not in charts and len(charts) < MAX_CHARTS:
-                            child_id = chart_identity(child_path, child_name, child_version, {**context, "__instance": instance})
+                            child_id = chart_identity(canonical_source(child_path, root), ref_entry["source_file"],
+                                                      document_index, ref_entry["yaml_path"])
                             embedded = bool(relationship_parent and (chart_path / "charts") in child_path.parents)
                             charts[key] = {"chart_id": child_id, "chart": child_name, "instance": instance, "version": child_version, "path": str(child_path),
                             "source": canonical_source(child_path, root), "parent": relationship_parent, "parent_chart_name": chart.get("chart") if relationship_parent else "Root", "discovery_method": ref_entry["discovery_method"],
@@ -514,7 +518,7 @@ def main() -> int:
     stable_references = []
     for reference in references:
         key = (reference.get("parent_chart"), reference.get("reference"), reference.get("repository"),
-               reference.get("version"), reference.get("source_file"), reference.get("yaml_path"))
+               reference.get("version"), reference.get("source_file"), reference.get("document_index"), reference.get("yaml_path"))
         if key in reference_keys:
             continue
         reference_keys.add(key)
@@ -593,11 +597,13 @@ def main() -> int:
             continue
         known_remote.add(key)
         complete_reference = helm_reference(raw, repository)
+        chart_id = chart_identity(complete_reference, reference.get("source_file"),
+                                  reference.get("document_index"), reference.get("yaml_path"))
         entry = {"name": Path(raw.rstrip("/")).name or raw, "instance": reference.get("instance") or "", "reference": complete_reference,
                         "repository": None if repository and repository.startswith("oci://") else repository,
                         "source_repository": repository,
                         "version": reference.get("version"), "declared_by": reference.get("source_file"),
-                        "declared_enabled": "unknown", "chart_id": hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24],
+                        "declared_enabled": "unknown", "chart_id": chart_id,
                         "parent_chart": reference.get("parent_chart"), "parent_chart_name": reference.get("parent_chart_name") or "Root", "discovery_method": reference.get("discovery_method"),
                         "discovery_source_file": reference.get("source_file"), "yaml_path": reference.get("yaml_path"),
                         "confidence": reference.get("confidence", "MEDIUM"), "graph_discovery": True}
@@ -609,7 +615,8 @@ def main() -> int:
         warnings.append({"type": "Helm Discovery", "item": "chart limit", "reason": f"Discovery limit {MAX_CHARTS} reached"})
     if len(references) >= MAX_REFS:
         warnings.append({"type": "Helm Discovery", "item": "reference limit", "reason": f"Discovery limit {MAX_REFS} references reached"})
-    graph = {"schema_version": "1.0", "root": str(root), "charts": list(charts.values()), "references": references,
+    graph = {"schema_version": "1.0", "root": str(root), "charts": [{k: v for k, v in row.items() if k != "context"} for row in charts.values()],
+             "references": [{k: v for k, v in row.items() if k != "context"} for row in references],
              "unresolved": unresolved, "warnings": warnings}
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(graph, indent=2), encoding="utf-8")
