@@ -1037,9 +1037,14 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                             and not {'invalid_rendered_document', 'sensitive_image_reference_withheld'}.intersection(assessment['warnings'])):
                         issue('helm_assessment_partial', rid, path, component_id=owner or rid)
                         result['diagnostics'][-1]['message'] = 'Chart assessment coverage is ' + assessment['coverage'] + '. See the chart assessment for image provenance and missing evidence.'
-                    if assessment['status'] != 'exact':
+                    if not assessment['complete']:
+                        # An exact Helm render may still leave a controller's
+                        # image unclassified. Keep its safe static candidates
+                        # separate from the workloads inventoried below.
+                        rendered_refs = {obs['reference'] for obs in assessment['images']
+                                         if obs['source'] in ('exact_render', 'assessment_render')}
                         for observation in assessment['images']:
-                            if observation['source'] == 'assessment_render':
+                            if observation['reference'] in rendered_refs:
                                 continue
                             start = len(result['images'])
                             image(observation['reference'], rid, owner or rid, path)

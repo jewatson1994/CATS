@@ -58,6 +58,7 @@ chart_identity() {
 source_path_for() {
   local value="$1"
   case "$value" in
+    "$PWD") printf '.' ;;
     "$PWD"/*) printf '%s' "${value#"$PWD"/}" ;;
     *) printf '%s' "$value" ;;
   esac
@@ -230,7 +231,7 @@ render_chart() {
   # The prepare artifact carries references and provenance for this render.
   rm -f -- "$rendered"
   jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${rendered%.yaml}.assessment.json" >/dev/null || return 0
-  jq --arg namespace "$namespace" --arg release "$release" --arg path "$source_chart" --arg root "$chart_path" --arg instance "$chart_instance_id" \
+  jq --arg namespace "$namespace" --arg release "$release" --arg path "$source_chart" --arg root "$(source_path_for "$chart_path")" --arg instance "$chart_instance_id" \
     'del(.context) + {namespace:$namespace, release:$release, source_chart:$path, render_chart_root:$root, include_crds:(.include_crds != false), chart_instance_id:$instance}' <<< "$entry_json" > "${rendered%.yaml}.chart.json"
 }
 

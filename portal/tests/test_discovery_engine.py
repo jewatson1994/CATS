@@ -53,6 +53,29 @@ spec:
     assert 'rendered_sha256' not in serialized
 
 
+def test_partial_exact_render_hands_off_static_custom_resource_candidates(tmp_path):
+    write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
+    manifest = write(tmp_path, 'templates/build.yaml', '''apiVersion: example.invalid/v1
+kind: Build
+metadata: {name: app}
+spec: {image: custom/app:1}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: pod}
+spec:
+  containers: [{name: worker, image: custom/worker:1}]
+''')
+    result = run_discovery(tmp_path, runner=lambda *_: manifest.read_text())
+    receipt, = result['helm_assessments']
+    assert receipt['status'] == 'exact' and receipt['coverage'] == 'partial'
+    assert sorted(item['reference'] for item in result['images']) == ['custom/app:1', 'custom/worker:1']
+    candidate = next(item for item in result['images'] if item['reference'] == 'custom/app:1')
+    assert candidate['completeness'] == 'partial'
+    assert candidate['provenance'][0]['source'] == 'template'
+    assert candidate['provenance'][0]['field_path'] == 'templates/build.yaml'
+
+
 def test_private_chart_generated_controller_cannot_export_affected_coordinates(tmp_path):
     write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: app\nversion: 1.0.0\n')
     write(tmp_path, 'templates/controller.yaml', '''apiVersion: helm.toolkit.fluxcd.io/v2

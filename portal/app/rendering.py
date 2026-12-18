@@ -389,7 +389,8 @@ def tool_version(tool: str) -> str:
 
 def helm_template(chart_root, *, source_root=None, release="cats", namespace="default",
                   values=(), set_values=(), include_crds=True, timeout=180,
-                  check_cancelled=None, kube_version=None, api_versions=(), set_typed=(), max_output=None):
+                  check_cancelled=None, kube_version=None, api_versions=(), set_typed=(), max_output=None,
+                  ignored_root_members=()):
     """Render an exact chart + ordered inputs using the common offline policy.
 
     Stage only the chart and selected values. Never mount the scan working
@@ -409,7 +410,8 @@ def helm_template(chart_root, *, source_root=None, release="cats", namespace="de
         raise RendererError("Invalid Helm namespace")
     with tempfile.TemporaryDirectory(prefix="cats-helm-") as directory:
         staging = Path(directory)
-        shutil.copytree(chart, staging / "chart", symlinks=True)
+        shutil.copytree(chart, staging / "chart", symlinks=True,
+                        ignore=lambda path, names: ignored_root_members if Path(path) == chart else ())
         args = ["template", release, str(staging / "chart"), "--namespace", namespace]
         if include_crds:
             args.append("--include-crds")
@@ -468,17 +470,19 @@ def _helm_options(args, cwd, include_crds):
     return options
 
 
-def render_action(tool, args, cwd, *, check_cancelled=None, include_crds=True, restrict_source=True, max_output=None):
+def render_action(tool, args, cwd, *, check_cancelled=None, include_crds=True, restrict_source=True, max_output=None,
+                  ignored_root_members=()):
     """Adapt native argument lists to the same source-only rendering action."""
     if tool != "helm":
         return isolated_runner(tool, args, cwd, max_output=max_output, check_cancelled=check_cancelled)
     options = _helm_options(args, cwd, include_crds)
     return helm_template(args[2], source_root=cwd if restrict_source else None,
-                         check_cancelled=check_cancelled, max_output=max_output, **options)
+                         check_cancelled=check_cancelled, max_output=max_output,
+                         ignored_root_members=ignored_root_members, **options)
 
 
 def assess_helm_action(args, cwd, runner, *, check_cancelled=None, restrict_source=True, private_values=(), action_root=None,
-                       service_catalog=False, observe_secrets=None):
+                       service_catalog=False, observe_secrets=None, ignored_root_members=()):
     """Apply the shared chart assessment to a scanner or discovery render callback."""
     from .helm_assessment import assess_helm
 
@@ -512,7 +516,8 @@ def assess_helm_action(args, cwd, runner, *, check_cancelled=None, restrict_sour
 
     result = assess_helm(chart, attempt if runner is not None else None, values=options["values"],
                          set_values=options["set_values"], set_typed=options["set_typed"], check_cancelled=check_cancelled,
-                         service_catalog=service_catalog, observe_secrets=observe_secrets)
+                         service_catalog=service_catalog, observe_secrets=observe_secrets,
+                         ignored_root_members=ignored_root_members)
     if result["assessment"]["status"] == "static" and result["assessment"]["attempts"]:
         invalidate = getattr(runner, "invalidate_last", None)
         if callable(invalidate):
@@ -520,6 +525,19 @@ def assess_helm_action(args, cwd, runner, *, check_cancelled=None, restrict_sour
     if last_failure and result["assessment"]["status"] == "static":
         result["render_failure"] = last_failure
     return result
+
+
+# A chart can itself be the scanner workspace. Keep scanner-owned state out of
+# both the byte identity and Helm's .Files, exclusively at the workspace root.
+_SCANNER_OUTPUTS = frozenset({
+    ".cats-helm-graph", ".cats-helm-graph.json", ".cats-helm-evaluation-graph.json", ".cats-helm-entries.jsonl",
+    "helm-image-rendered", "helm-rendered", "helm-images.txt", "helm-discovery.jsonl", "helm-render-warnings.json",
+    "helm-assessments.json", "preparation.json", "evaluation.json", "images.yml", "skipped_images.txt",
+    "skipped_charts.txt", "final_images.txt", "configuration-skipped.txt", "configuration-scan-status.json",
+    "portal-policy-findings.json", "portal-result.json", "service-overview.json", "results-export.tar.gz",
+    "results", "sboms", "trivy-results", "image-archives", "image-archive-map.tsv",
+    "prepare_inputs.log", "generate_sboms.log", "configuration_scan.log", "scan_sboms.log",
+})
 
 
 def main(argv=None):
@@ -541,18 +559,21 @@ def main(argv=None):
         args = options.arguments
         if args and args[0] == "helm":
             args = args[1:]
+        ignored = _SCANNER_OUTPUTS if len(args) >= 3 and Path(args[2]).resolve() == Path.cwd() else ()
         if options.assessment_output is None:
-            result = render_action("helm", args, Path.cwd(), include_crds=False, restrict_source=False)
+            result = render_action("helm", args, Path.cwd(), include_crds=False, restrict_source=False,
+                                   ignored_root_members=ignored)
         else:
             def native(tool, args, cwd):
-                return render_action(tool, args, cwd, include_crds=False, restrict_source=False)
+                return render_action(tool, args, cwd, include_crds=False, restrict_source=False,
+                                     ignored_root_members=ignored)
 
             operator_dir = os.environ.get("CATS_HELM_OPERATOR_VALUES_DIR")
             private = sorted(Path(operator_dir).glob("*.yaml")) if operator_dir else []
             if operator_dir and not private:
                 raise RendererError("Selected Helm values are unavailable")
             result = assess_helm_action(args, Path.cwd(), None if options.static_only else native,
-                                       restrict_source=True, private_values=private)
+                                       restrict_source=True, private_values=private, ignored_root_members=ignored)
             record = dict(result["assessment"], chart=options.chart_name, chart_identity=result["assessment"]["chart"],
                           chart_instance_id=options.chart_instance)
             from .helm_assessment_rules import SENSITIVE, public_boolean_setting

@@ -87,7 +87,11 @@ def _collect_helm_source_files(charts_dir: Path) -> dict[str, str]:
     chart_documents = {"chart.lock", ".helmignore", "values.schema.json",
                        "readme", "readme.md", "license", "license.md", "licence", "licence.md"}
     for path in sorted(charts_dir.rglob("*")):
-        if path.is_symlink() or not path.is_file() or chart_roots.isdisjoint(path.parents):
+        if path.is_symlink() or not path.is_file():
+            continue
+        # Older scan jobs retained only per-chart values files. Keep that
+        # projection without admitting adjacent inputs from a full archive.
+        if chart_roots.isdisjoint(path.parents) and (chart_roots or path.name not in {"values.yaml", "values.yml"}):
             continue
         if (path.suffix.lower() not in {".yaml", ".yml", ".tpl", ".txt"}
                 and not (path.parent in chart_roots and path.name.lower() in chart_documents)):

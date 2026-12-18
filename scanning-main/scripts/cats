@@ -73,25 +73,37 @@ copy_source() {
   done
 }
 
+# Bind the portable prepare artifact to its image manifest and public Helm
+# evidence. Include filenames so a missing or extra sidecar changes the digest.
+prepared_evidence_digest() (
+  export LC_ALL=C
+  shopt -s nullglob dotglob
+  sha256sum -- images.yml helm-images.txt .cats-helm-graph.json \
+    helm-image-rendered/*.assessment.json helm-image-rendered/*.chart.json | sha256sum | cut -d' ' -f1
+)
+
 prepare() {
-  local parsed source output
+  local parsed source output evidence
   mapfile -t parsed < <(parse_dirs "$@")
   [ "${#parsed[@]}" -eq 2 ] || { echo "Unable to parse prepare directories." >&2; exit 2; }
   source="${parsed[0]}"; output="${parsed[1]}"
   copy_source "$source" "$output"
   cd "$output"
+  rm -f -- preparation.json
   # Evaluate regenerates private graph entries from the supplied chart sources.
   trap 'rm -rf -- .cats-helm-graph/inline-values; rm -f -- .cats-helm-entries.jsonl helm-image-rendered/*.yaml' EXIT
   export CI_PROJECT_DIR="$output"
   export CATS_SCANNING_ROOT="${CATS_SCANNING_ROOT:-/opt/cats/scanning}"
+  export HELM_GRAPH_OUTPUT=.cats-helm-graph.json
   bash "$SCRIPT_DIR/prepare-inputs.sh"
-  jq -n --arg schema "1.0" \
-    '{schema_version:$schema, prepared_at:(now | todateiso8601)}' \
+  evidence="$(prepared_evidence_digest)"
+  jq -n --arg schema "1.0" --arg evidence "$evidence" \
+    '{schema_version:$schema, prepared_at:(now | todateiso8601), evidence_sha256:$evidence}' \
     > preparation.json
 }
 
 evaluate() {
-  local parsed input output
+  local parsed input output evidence
   mapfile -t parsed < <(parse_dirs "$@")
   [ "${#parsed[@]}" -eq 2 ] || { echo "Unable to parse evaluate directories." >&2; exit 2; }
   input="${parsed[0]}"; output="${parsed[1]}"
@@ -110,7 +122,16 @@ evaluate() {
   export DOCKLE_IMAGE_CONFIG_SCAN_ENABLED="${DOCKLE_IMAGE_CONFIG_SCAN_ENABLED:-false}"
   export REPORT_RAW_FINDINGS="${REPORT_RAW_FINDINGS:-false}"
   cd "$input"
-  trap 'rm -rf -- helm-rendered helm-image-rendered trivy-results/charts .cats-helm-graph; rm -f -- .cats-helm-graph.json .cats-helm-entries.jsonl' EXIT
+  if ! evidence="$(prepared_evidence_digest)" ||
+      ! jq -se --arg evidence "$evidence" 'length == 1 and .[0].evidence_sha256 == $evidence' preparation.json >/dev/null; then
+    echo "Prepared evidence is missing or has changed. Run cats prepare again." >&2
+    exit 1
+  fi
+  # Only evaluation scratch is disposable. Configuration scanning updates
+  # its own graph, so even a failed attempt leaves the prepare artifact usable.
+  export HELM_GRAPH_OUTPUT=.cats-helm-evaluation-graph.json
+  trap 'rm -rf -- helm-rendered trivy-results/charts .cats-helm-graph; rm -f -- .cats-helm-evaluation-graph.json .cats-helm-entries.jsonl' EXIT
+  cp -- .cats-helm-graph.json "$HELM_GRAPH_OUTPUT"
 
   if yq -e '(.images // [] | length > 0)' images.yml >/dev/null 2>&1; then
     bash "$SCRIPT_DIR/generate-sboms.sh"

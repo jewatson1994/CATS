@@ -106,6 +106,43 @@ def test_scanner_retains_only_replayable_public_settings(tmp_path, monkeypatch, 
     assert "private-override-marker" not in json.dumps(record)
 
 
+def test_scanner_root_chart_ignores_only_workspace_outputs_in_digest_and_render(tmp_path, monkeypatch):
+    from app import rendering
+
+    root = chart(tmp_path, values={"feature": {"enabled": False}})
+    nested = root / "data" / "preparation.json"
+    nested.parent.mkdir()
+    nested.write_text("{}")
+    baseline = assess_helm(root, None)["assessment"]["chart"]["digest"]
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("CATS_HELM_OPERATOR_VALUES_DIR", raising=False)
+
+    def render(tool, args, cwd, **kwargs):
+        staged = Path(args[2])
+        assert {p.name for p in staged.iterdir()} == {"Chart.yaml", "templates", "values.yaml", "data"}
+        assert (staged / "data/preparation.json").read_bytes() == nested.read_bytes()
+        return {"stdout": POD}
+
+    monkeypatch.setattr(rendering, "isolated_runner", render)
+    (root / "helm-image-rendered").mkdir()
+    sidecar = "helm-image-rendered/test.assessment.json"
+
+    def receipt(flag):
+        assert rendering.main(["--assessment-output", sidecar, "helm", "template", "app", ".",
+                               "--set-string", "feature.enabled=" + flag]) == 0
+        result = json.loads(Path(sidecar).read_bytes())
+        assert result["overrides"]["layers"][0]["flags"] == {"feature.enabled": flag == "true"}
+        return result["chart_identity"]["digest"]
+
+    assert receipt("true") == baseline
+    (root / "preparation.json").write_text('{"prepared_at":"now"}')
+    (root / "images.yml").write_text("images: []")
+    (root / ".cats-helm-evaluation-graph.json").write_text("{}")
+    assert receipt("false") == baseline
+    nested.write_text('{"changed":true}')
+    assert receipt("false") != baseline
+
+
 def test_numeric_assistance_preserves_type_exclusive_bounds_and_multiple():
     assert placeholder("port", {"type": "integer", "exclusiveMinimum": 4.5,
                                 "exclusiveMaximum": 9, "multipleOf": 1.5}, MISSING) == 6

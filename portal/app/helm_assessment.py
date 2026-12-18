@@ -96,6 +96,11 @@ def _operator_paths(sources, layers):
         entry = dict(source=source, paths=paths)
         flags = {path: lookup(layer, path) for path in paths if path in boolean_paths
                  and isinstance(lookup(layer, path), bool)}
+        if source == "--set-string":
+            # The scanner passes public flags through Helm's string form.
+            # Preserve their receipts without changing the typed render input.
+            flags.update({path: lookup(layer, path) == "true" for path in paths
+                          if path in boolean_paths and lookup(layer, path) in ("true", "false")})
         if flags:
             entry["flags"] = flags
         summaries.append(entry)
@@ -301,7 +306,7 @@ def _rendered(output, private_tokens, warnings, *, empty_catalog=False, observe_
 
 
 def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), check_cancelled=None,
-                service_catalog=False, observe_secrets=None):
+                service_catalog=False, observe_secrets=None, ignored_root_members=()):
     """Assess a local chart directory. Infrastructure/cancellation errors propagate.
 
     render(overlay) returns stdout or a mapping with stdout and an optional
@@ -317,7 +322,7 @@ def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), c
     result = dict(stdout="", assessment=assessment)
     warnings, operator_tokens, protected_tokens = set(), set(), set()
     try:
-        sources = Sources(Path(chart_root), check)
+        sources = Sources(Path(chart_root), check, ignored_root_members=ignored_root_members)
         selected, layers = _operator_values(values, set_values, set_typed, warnings)
         sources.index(selected, layers)
         declared, summaries = _operator_paths(sources, layers) if layers else (set(), [])

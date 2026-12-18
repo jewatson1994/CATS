@@ -259,8 +259,9 @@ if [ -s helm-discovery.jsonl ]; then
     rm -f "$HELM_DISCOVERY_FILE.tmp"
   fi
 fi
-if [ -s .cats-helm-graph.json ]; then
-  if jq -s -c '(map(select(type == "object"))[0] // {}) | del(.charts[]?.context, .references[]?.context)' .cats-helm-graph.json > "$HELM_CHART_GRAPH_FILE.tmp" 2>/dev/null; then
+graph_output="${HELM_GRAPH_OUTPUT:-.cats-helm-graph.json}"
+if [ -s "$graph_output" ]; then
+  if jq -s -c '(map(select(type == "object"))[0] // {}) | del(.charts[]?.context, .references[]?.context)' "$graph_output" > "$HELM_CHART_GRAPH_FILE.tmp" 2>/dev/null; then
     mv "$HELM_CHART_GRAPH_FILE.tmp" "$HELM_CHART_GRAPH_FILE"
   else
     rm -f "$HELM_CHART_GRAPH_FILE.tmp"

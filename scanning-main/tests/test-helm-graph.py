@@ -37,6 +37,27 @@ def discover(root: Path):
     return json.loads(output.read_text(encoding="utf-8")), [json.loads(line) for line in entries.read_text(encoding="utf-8").splitlines() if line]
 
 
+def test_chart_ids_survive_relocation_and_override_changes(tmp_path):
+    original, moved = tmp_path / "prepare", tmp_path / "evaluate"
+    chart(original, "apps/api", "api")
+    chart(original, "apps/standalone", "standalone")
+    release = ("services:\n  customer:\n    chart: ./apps/api\n    set: {enabled: true}\n"
+               "  admin:\n    chart: ./apps/api\n    set: {enabled: false}\n"
+               "  remote:\n    chart: oci://registry.example.invalid/app\n    set: {enabled: true}\n")
+    (original / "release.yaml").write_text(release)
+    shutil.copytree(original, moved)
+    (moved / "release.yaml").write_text(release.replace("true", "false"))
+    before, after = (discover(directory)[1] for directory in (original, moved))
+
+    def ids(entries):
+        return {(entry["name"], entry.get("instance")): entry["chart_id"] for entry in entries}
+
+    assert len(set(ids(before).values())) == 4
+    assert ids(before) == ids(after)
+    assert next(x for x in before if x.get("instance") == "customer")["set"] != next(
+        x for x in after if x.get("instance") == "customer")["set"]
+
+
 def count_yaml_reads(monkeypatch):
     reads = Counter()
     original_read_text = Path.read_text

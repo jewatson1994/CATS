@@ -77,7 +77,7 @@ def retain(root: Path, overview: Path, sbom_receipts: Path | None = None) -> Non
                 seen.add(identity)
                 settings.append(entry)
     value = json.loads(overview.read_text(encoding="utf-8"))
-    graph = root / ".cats-helm-graph.json"
+    graph = root / os.environ.get("HELM_GRAPH_OUTPUT", ".cats-helm-graph.json")
     if graph.is_file():
         for chart in json.loads(graph.read_text(encoding="utf-8")).get("charts", []):
             key = chart.get("chart_id")

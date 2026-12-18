@@ -64,7 +64,7 @@ def retained_tree_digest(sources):
 class Sources:
     """Hash original bytes and index only scanner-relevant members. Never extract into the chart."""
 
-    def __init__(self, root, check, *, original_members=None):
+    def __init__(self, root, check, *, original_members=None, ignored_root_members=()):
         self.files = {}
         self.maps = {}
         self.count = self.size = 0
@@ -82,6 +82,9 @@ class Sources:
         def walk_error(error):
             raise error
         for directory, names, files in os.walk(root, onerror=walk_error):
+            if Path(directory) == root and ignored_root_members:
+                names[:] = [name for name in names if name not in ignored_root_members]
+                files = [name for name in files if name not in ignored_root_members]
             names.sort()
             for name in names:
                 path = Path(directory) / name
