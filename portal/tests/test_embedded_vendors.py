@@ -123,6 +123,24 @@ def test_selection_cross_checks_indexes_and_directory_deterministically():
         vendors.select_paths('\n'.join(paths), changes, dirs, True)
 
 
+def test_short_publisher_serial_is_counted_but_never_selected():
+    valid = '2023/cve-2015-4588.json'
+    short = '2026/cve-2018-67.json'
+    dirs = {'2023': '<a href="cve-2015-4588.json">ok</a>', '2026': '<a href="cve-2018-67.json">skip</a>'}
+    changes = f'{short},{DATE}\n{valid},{DATE}'
+    selected, metrics = vendors.select_paths(valid + '\n' + short, changes, dirs, 2)
+    assert selected == [valid]
+    assert metrics['excluded_short_cve_serials'] == metrics['excluded_short_cve_change_rows'] == 1
+    assert vendors.validated_index(short) == (set(), 1)
+    for invalid in ['../' + short, short + '?x', short.replace('67', '6-7')]:
+        with pytest.raises(ValueError, match='Invalid'):
+            vendors.validated_index(invalid)
+        with pytest.raises(ValueError, match='Invalid'):
+            vendors.select_paths(valid, changes.replace(short, invalid), dirs, 2)
+    with pytest.raises(ValueError, match='Invalid'):
+        vendors.select_paths(valid, changes.replace(DATE, 'bad'), dirs, 2)
+
+
 def test_prepare_pins_data_license_and_returns_reviewable_metadata(tmp_path, monkeypatch, document):
     license_bytes = b'test license bytes, never production intelligence'
     monkeypatch.setattr(vendors, 'LICENSE_SHA256', hashlib.sha256(license_bytes).hexdigest())

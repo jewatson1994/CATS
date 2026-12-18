@@ -6,6 +6,10 @@ on:
       publish:
         type: boolean
         default: false
+    secrets:
+      CATS_INTELLIGENCE_SIGNING_KEY:
+        # Test-only calls have no key. Release calls must supply it.
+        required: false
 
 jobs:
   checks:
@@ -33,6 +37,12 @@ jobs:
           python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py
           python -m pytest --noconftest -q portal/tests/test_runtime_collector.py
           python runtime-agent/tests/test_chart.py
+      - name: Test offline intelligence builder and publication safeguards
+        working-directory: portal
+        run: |
+          python -m pip install -r ../scripts/requirements-intelligence-build.txt
+          python -m pytest -q tests/test_embedded_intelligence_build.py tests/test_intelligence_limits.py \
+            tests/test_intelligence_terms.py tests/test_intelligence_release.py tests/test_embedded_vendors.py
       - name: Verify portal enrollment, runtime discovery and release approval
         working-directory: portal
         run: |
@@ -47,7 +57,8 @@ jobs:
     needs: checks
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && inputs.publish
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    environment: intelligence-release
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,7 +71,26 @@ jobs:
         with:
           version: v3.17.3
       - name: Install release verification dependencies
-        run: python -m pip install -r portal/requirements-dev.txt
+        run: python -m pip install -r portal/requirements-dev.txt -r scripts/requirements-intelligence-build.txt
+      - name: Check signing identity before downloading publishers' data
+        env:
+          CATS_INTELLIGENCE_SIGNING_KEY: ${{ secrets.CATS_INTELLIGENCE_SIGNING_KEY }}
+        run: python -I .github/scripts/sign-intelligence.py --check-key
+      - name: Acquire current VEX and all companion feeds from publishers
+        timeout-minutes: 240
+        run: |
+          set -euo pipefail
+          sequence=$(date -u +%s%3N)
+          echo "CATS_SEQUENCE=$sequence" >> "$GITHUB_ENV"
+          cache=$(mktemp -d "$RUNNER_TEMP/cats-feeds.XXXXXXXX")
+          trap 'rm -rf -- "$cache"' EXIT
+          python -u scripts/build-embedded-intelligence.py --refresh --prepare-only \
+            --cache "$cache" --output "$RUNNER_TEMP/cats-current" \
+            --sequence "$sequence" --version "$(date -u +%Y.%m.%d).$sequence"
+      - name: Verify feed freshness and sign the new snapshot
+        env:
+          CATS_INTELLIGENCE_SIGNING_KEY: ${{ secrets.CATS_INTELLIGENCE_SIGNING_KEY }}
+        run: python -I .github/scripts/sign-intelligence.py
       - name: Set release image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/cats-tool" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3

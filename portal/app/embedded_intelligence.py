@@ -23,7 +23,7 @@ PINNED_KEY = PACKAGE_DIR / 'release-key.pem'
 from .embedded_payload import payload_paths, PayloadReader
 
 MAX_COMPRESSED = 2 * 1024 * 1024 * 1024
-MAX_UNCOMPRESSED = 8 * 1024 * 1024 * 1024
+MAX_UNCOMPRESSED = 12 * 1024 * 1024 * 1024
 MAX_LINE = 8 * 1024 * 1024
 KINDS = {'advisory', 'vulnerability', 'exploitation', 'risk_enrichment'}
 

@@ -60,7 +60,15 @@ class BoundedTarInfo(tarfile.TarInfo):
     _proc_gnusparse_10 = _reject_sparse
 
 
+class _StreamingTarFile(tarfile.TarFile):
+    def next(self):
+        # Python 3.12 caches every TarInfo even in pipe mode. These feeds only
+        # read regular files by their current TarInfo and never resolve links.
+        self.members.clear()
+        return super().next()
+
+
 def bounded_tar_open(name=None, mode='r|', *, fileobj=None):
     if mode not in ('r|', 'r|gz', 'r|xz'):
         raise ValueError('A supported streaming tar read mode is required')
-    return tarfile.open(name=name, mode=mode, fileobj=fileobj, tarinfo=BoundedTarInfo)
+    return _StreamingTarFile.open(name=name, mode=mode, fileobj=fileobj, tarinfo=BoundedTarInfo)

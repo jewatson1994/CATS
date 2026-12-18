@@ -6,7 +6,6 @@ adapters never perform HTTP, extract archives to disk, or manufacture VEX.
 import collections
 import csv
 import gzip
-import hashlib
 import json
 import math
 import re
@@ -87,9 +86,11 @@ def _epss_header(path):
 
 
 def prepare_supplemental_sources(acquire):
+    from intelligence_terms import matches_reviewed_terms
+
     inputs = {name: acquire(name, url) for name, url in INPUTS.items()}
     for name, expected in LICENSE_SHA256.items():
-        if hashlib.sha256(inputs[name][0].read_bytes()).hexdigest() != expected:
+        if not matches_reviewed_terms(name, inputs[name][0], expected):
             raise ValueError('Supplemental data terms changed; review required: ' + name)
     sources = []
 

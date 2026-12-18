@@ -61,7 +61,15 @@ The Sources page keeps latest-package snapshot counts separate from retained rep
 
 Freshness uses original document and score publication dates plus acquisition metadata, never deployment time. Downloading an old vendor document today does not make its applicability fresh. The source summary is acquisition health; individual assessment results also enforce original evidence age.
 
-## Connected release procedure
+## Published images
+
+Every release build on main (push, schedule or manual dispatch) downloads new publisher data with `--refresh` into an empty temporary cache. The October 2026 snapshot in the source tree is a historical fixture. The release job replaces the entire directory before Docker reads it. A failed acquisition, missing or empty source, changed reviewed licensing section, failed signature or stale VEX publication stops the build. There is no fallback to the fixture. PR checks use synthetic data and have no signing step. ARM64 remains the runtime collector.
+
+The GitHub job summary lists record counts, acquisition times, three VEX publisher dates, sequence and signed manifest digest. The release checks all 13 sources and requires Ubuntu archive and SUSE change-index modification times and the Red Hat weekly archive date to be within 14 days. Source-specific runtime age checks still apply. SUSE recommendation records remain informational. A successful rebuild updates `latest` only while its commit is still main. The original commit tag stays fixed. Pin the exact tested index digest in offline deliveries, especially after same-commit rebuilds.
+
+On December 18, 2026 the automated release moved to the public pin in `.github/scripts/intelligence-release.pem` (PEM SHA-256 `e8c621150df04e9de74c0ffbe08f3512e02fce1cb3ac7259aaa4e38afb5388e4`). The original signer was unavailable. Keep the Ed25519 PKCS#8 PEM secret `CATS_INTELLIGENCE_SIGNING_KEY` in the main-only GitHub environment `intelligence-release`. The release caller passes this named secret to the reusable workflow. Only the isolated key check and signing step receive it. The key must match the reviewed pin before acquisition starts. Rotation requires replacing both the environment secret and reviewed public pin. Old images retain their original pin. Upgrade using the complete new image. Do not transplant packages between signing identities.
+
+## Manual connected release procedure
 
 Install normal portal dependencies plus `scripts/requirements-intelligence-build.txt` in the connected build environment. The latter provides bounded zstd archive decoding for Red Hat; the deployed loader consumes canonical gzip JSONL and does not download or decode provider archives.
 
@@ -72,7 +80,7 @@ python scripts/build-embedded-intelligence.py --cache <external-cache> --private
 python scripts/build-cats-release.py --scanner-base catscan-base:local --tag cats:<release-id> --cats-version <release-id>
 ```
 
-Omit `--refresh` to rebuild entirely from the verified cache. The acquisition lock pins original input hashes, byte counts, URLs, retrieval dates, and available publication metadata. Retain that cache because live publisher URLs change. Canonical JSON, fixed gzip timestamps, deterministic signatures, and deterministic source selection make identical locked inputs/options reproducible. Reviewed licensing evidence is byte-pinned; changed terms or changed presentation require review rather than assumed permission. The builder publishes staged output only after success, with the manifest last. Build images only after it exits successfully.
+Omit `--refresh` only for manual replay of an existing verified cache. The acquisition lock pins original input hashes, byte counts, URLs, retrieval dates, and available publication metadata. Retain that cache for replay because live publisher URLs change. CI discards its temporary downloads. Canonical JSON, fixed gzip timestamps, deterministic signatures, and deterministic source selection make identical locked inputs/options reproducible. Static licenses are byte-pinned. Three changing HTML pages allow byte-pinned reviewed sections, with full download hashes retained. The builder publishes staged output only after success, with the manifest last. Build images only after it exits successfully.
 
 Both normal Dockerfiles verify the signed package. The release private key must never be copied into the repository, package, or image. Source license texts and attribution notices accompany the data. Their obligations apply to the corresponding data and adaptations, not an invented common license over all sources.
 
