@@ -22,15 +22,50 @@ SVC = "/services/perf-0001"
 # (name, url, tab link label, JS predicate for "useful content")
 def has(selector, text):
     return f"[...document.querySelectorAll({json.dumps(selector)})].some(e => {text}.test(e.textContent))"
+
+
 PAGES = [
     ("Services", "/", None, has("main table tbody td", "/Performance [0-9]+/")),
-    ("Cybersecurity", "/cybersecurity", None, has("main table tbody td", "/Performance [0-9]+/") + " && /Active vulnerabilities/.test(document.querySelector('main').textContent)"),
-    ("Service Overview", SVC + "?overview=true", "Overview", "/Active Fixable\\s*[0-9]/.test(document.querySelector('main').textContent) && /Declared resources\\s*[0-9]/.test(document.querySelector('main').textContent)"),
+    (
+        "Cybersecurity",
+        "/cybersecurity",
+        None,
+        has("main table tbody td", "/Performance [0-9]+/")
+        + " && /Active vulnerabilities/.test(document.querySelector('main').textContent)",
+    ),
+    (
+        "Service Overview",
+        SVC + "?overview=true",
+        "Overview",
+        "/Active Fixable\\s*[0-9]/.test(document.querySelector('main').textContent) && /Declared resources\\s*[0-9]/.test(document.querySelector('main').textContent)",
+    ),
     ("Findings", SVC + "?findings=true", "Findings", has("main table tbody td", "/CVE-/")),
-    ("Architecture", SVC + "?architecture=true", "Architecture", has("main svg text, main svg *", "/ConfigMap/") + " || " + has("main [class*=node]", "/ConfigMap/")),
-    ("Dependencies", SVC + "?dependencies=true", "Dependencies", has("main table tbody td", "/package-/")),
-    ("Deployment Validation", SVC + "?validation=true", "Deployment Validation", "/Validation run[\\s\\S]*(Verified|Could Not Validate|Partially Verified|Failed|Running|Queued)/i.test(document.querySelector('main').textContent)"),
-    ("Remediation", SVC + "?remediations=true&tab=pipeline", "Remediations", "/Remediation candidates/.test(document.querySelector('main').textContent) && [...document.querySelectorAll('main table tbody tr')].some(row => /R-BENCH|No remediation candidates/.test(row.textContent))"),
+    (
+        "Architecture",
+        SVC + "?architecture=true",
+        "Architecture",
+        has("main svg text, main svg *", "/ConfigMap/")
+        + " || "
+        + has("main [class*=node]", "/ConfigMap/"),
+    ),
+    (
+        "Dependencies",
+        SVC + "?dependencies=true",
+        "Dependencies",
+        has("main table tbody td", "/package-/"),
+    ),
+    (
+        "Deployment Validation",
+        SVC + "?validation=true",
+        "Deployment Validation",
+        "/Validation run[\\s\\S]*(Verified|Could Not Validate|Partially Verified|Failed|Running|Queued)/i.test(document.querySelector('main').textContent)",
+    ),
+    (
+        "Remediation",
+        SVC + "?remediations=true&tab=pipeline",
+        "Remediations",
+        "/Remediation candidates/.test(document.querySelector('main').textContent) && [...document.querySelectorAll('main table tbody tr')].some(row => /R-BENCH|No remediation candidates/.test(row.textContent))",
+    ),
 ]
 READY = "(() => { const m = document.querySelector('main'); if (!m || document.querySelector('.page-navigating')) return false; return %s; })()"
 

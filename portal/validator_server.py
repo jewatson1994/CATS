@@ -56,14 +56,20 @@ def tls_configuration() -> dict:
 
 
 if __name__ == "__main__":
-    configuration = uvicorn.Config("app.validator_api:app", host=os.getenv("CATS_VALIDATOR_LISTEN", "0.0.0.0"),
-                port=int(os.getenv("CATS_VALIDATOR_PORT", "8443")), proxy_headers=False,
-                http=MutualTLSH11Protocol,
-                **tls_configuration())
+    configuration = uvicorn.Config(
+        "app.validator_api:app",
+        host=os.getenv("CATS_VALIDATOR_LISTEN", "0.0.0.0"),
+        port=int(os.getenv("CATS_VALIDATOR_PORT", "8443")),
+        proxy_headers=False,
+        http=MutualTLSH11Protocol,
+        **tls_configuration(),
+    )
     configuration.load()
     from app.validator_logging import attach_server_logging
+
     attach_server_logging()
     configuration.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
     from app import validator_operations
+
     validator_operations.TLS_RELOAD = configuration.ssl.load_cert_chain
     uvicorn.Server(configuration).run()

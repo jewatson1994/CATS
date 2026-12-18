@@ -1,4 +1,5 @@
 """Build-only, pinned MetalLB native/L2 distribution. Never called by validation."""
+
 import hashlib
 import json
 from pathlib import Path
@@ -58,8 +59,7 @@ def verify_archive(path, name, config_digest):
                 raise ValueError(f"Image layer digest mismatch: {path.name}")
 
 
-def build(source, destination):
-    destination.mkdir(parents=True, exist_ok=True)
+def read_pinned_manifest(source):
     upstream = source / f"metallb-native-v{VERSION}.yaml"
     if upstream.is_file():
         raw = upstream.read_bytes()
@@ -69,6 +69,10 @@ def build(source, destination):
             raw = response.read(2_000_000)
     if hashlib.sha256(raw).hexdigest() != MANIFEST_SHA256:
         raise ValueError("Upstream MetalLB manifest SHA-256 mismatch")
+    return raw
+
+
+def prepare_offline_manifest(raw):
     documents = list(yaml.safe_load_all(raw))
     expected_images = {f"quay.io/metallb/{component}:v{VERSION}" for component in PINS}
     seen = set()
@@ -83,11 +87,23 @@ def build(source, destination):
             seen.add(container["image"])
     if seen != expected_images:
         raise ValueError("Incomplete provider manifest")
+    return documents
+
+
+def build(source, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    documents = prepare_offline_manifest(read_pinned_manifest(source))
     manifest = destination / "metallb-native.yaml"
     manifest.write_text(yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8")
-    inventory = {"schema_version": 1, "provider": "metallb", "version": VERSION,
-                 "architecture": "amd64", "source_manifest_sha256": MANIFEST_SHA256,
-                 "manifest": {"path": manifest.name, "sha256": sha256(manifest)}, "images": []}
+    inventory = {
+        "schema_version": 1,
+        "provider": "metallb",
+        "version": VERSION,
+        "architecture": "amd64",
+        "source_manifest_sha256": MANIFEST_SHA256,
+        "manifest": {"path": manifest.name, "sha256": sha256(manifest)},
+        "images": [],
+    }
     for component, (digest, config_digest) in PINS.items():
         name = f"quay.io/metallb/{component}:v{VERSION}"
         output = destination / f"{component}.tar"
@@ -95,13 +111,32 @@ def build(source, destination):
         if supplied.is_file():
             shutil.copyfile(supplied, output)
         else:
-            subprocess.run(["skopeo", "copy", "--override-os", "linux", "--override-arch", "amd64",
-                            f"docker://quay.io/metallb/{component}@sha256:{digest}",
-                            f"docker-archive:{output}:{name}"], check=True, timeout=600)
+            subprocess.run(
+                [
+                    "skopeo",
+                    "copy",
+                    "--override-os",
+                    "linux",
+                    "--override-arch",
+                    "amd64",
+                    f"docker://quay.io/metallb/{component}@sha256:{digest}",
+                    f"docker-archive:{output}:{name}",
+                ],
+                check=True,
+                timeout=600,
+            )
         verify_archive(output, name, config_digest)
-        inventory["images"].append({"name": name, "digest": f"sha256:{digest}",
-                                    "archive": output.name, "sha256": sha256(output)})
-    (destination / "bundle.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
+        inventory["images"].append(
+            {
+                "name": name,
+                "digest": f"sha256:{digest}",
+                "archive": output.name,
+                "sha256": sha256(output),
+            }
+        )
+    (destination / "bundle.json").write_text(
+        json.dumps(inventory, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

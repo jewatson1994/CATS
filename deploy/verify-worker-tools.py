@@ -41,7 +41,8 @@ def main():
     for name in ("syft", "grype", "trivy", "dockle"):
         executable = "/usr/local/bin/" + name
         static_elf(executable)
-        versions[name] = subprocess.check_output([executable, "version" if name in {"syft", "grype"} else "--version"], text=True).strip()
+        version_arg = "version" if name in {"syft", "grype"} else "--version"
+        versions[name] = subprocess.check_output([executable, version_arg], text=True).strip()
     versions["skopeo"] = subprocess.check_output(["skopeo", "--version"], text=True).strip()
     destination = Path("/opt/discovery/tool-versions.json")
     destination.parent.mkdir(parents=True, exist_ok=True)

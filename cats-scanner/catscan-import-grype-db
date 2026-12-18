@@ -15,6 +15,10 @@ grype db import "$DB_ARCHIVE"
 
 if [[ -s "$DB_DIR/latest.json" ]]; then
   echo "Bundled database metadata:"
-  jq -r '"built=" + (.built // "unknown") + " schema=" + ((.schemaVersion // "unknown")|tostring)' "$DB_DIR/latest.json" || true
+  # Metadata is informational once the archive import succeeds.
+  jq -r '
+    "built=" + (.built // "unknown")
+    + " schema=" + ((.schemaVersion // "unknown") | tostring)
+  ' "$DB_DIR/latest.json" || true
 fi
 

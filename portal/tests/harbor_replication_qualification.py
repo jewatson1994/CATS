@@ -467,13 +467,34 @@ def verify_probe(root, harbor_host):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=('setup', 'setup-scoped', 'inspect', 'replicate', 'seed', 'transfer-probe', 'verify-probe'))
+    parser.add_argument(
+        'phase',
+        choices=(
+            'setup',
+            'setup-scoped',
+            'inspect',
+            'replicate',
+            'seed',
+            'transfer-probe',
+            'verify-probe',
+        ),
+    )
     parser.add_argument('--workspace', type=Path, required=True)
-    parser.add_argument('--namespace', default='approved', help='Configured policy alias or exact scoped repository prefix')
-    parser.add_argument('--repository-prefix', help='Literal approved/ or qualification/ service subtree for setup-scoped')
+    parser.add_argument(
+        '--namespace',
+        default='approved',
+        help='Configured policy alias or exact scoped repository prefix',
+    )
+    parser.add_argument(
+        '--repository-prefix',
+        help='Literal approved/ or qualification/ service subtree for setup-scoped',
+    )
     parser.add_argument('--label', default='source')
-    parser.add_argument('--interrupt-after', type=float,
-                        help='Stop this execution after N seconds; requires incomplete tasks, never reports success')
+    parser.add_argument(
+        '--interrupt-after',
+        type=float,
+        help='Stop this execution after N seconds; requires incomplete tasks, never reports success',
+    )
     parser.add_argument('--original-workspace', type=Path)
     parser.add_argument('--source-host', default='publisher.test:5000')
     parser.add_argument('--harbor-host', default='harbor-source.test:8443')

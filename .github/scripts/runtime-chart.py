@@ -24,12 +24,16 @@ def verify():
     base = os.getenv("BASE_SHA")
     if not base or base == "0" * 40:
         return
-    previous = subprocess.run(["git", "show", f"{base}:{CHART.as_posix()}/Chart.yaml"], capture_output=True, text=True)
+    previous = subprocess.run(
+        ["git", "show", f"{base}:{CHART.as_posix()}/Chart.yaml"], capture_output=True, text=True
+    )
     if previous.returncode != 0:
         # First release in this history.
         return
     old = yaml.safe_load(previous.stdout)
-    changes = subprocess.check_output(["git", "diff", "--name-only", base, "HEAD", "--", str(RUNTIME)], text=True).splitlines()
+    changes = subprocess.check_output(
+        ["git", "diff", "--name-only", base, "HEAD", "--", str(RUNTIME)], text=True
+    ).splitlines()
     collector_changed = any(p.startswith("runtime-agent/cats_runtime/") for p in changes)
     if collector_changed and old["appVersion"] == metadata["appVersion"]:
         raise ValueError("Bump the collector version for a changed runtime collector")
@@ -56,9 +60,22 @@ def package():
         values_file.write_text(yaml.safe_dump(values, sort_keys=False))
         subprocess.run(["helm", "package", str(chart), "--destination", "dist"], check=True)
     archive = f"dist/cats-runtime-{metadata['version']}.tgz"
-    rendered = subprocess.check_output(["helm", "template", "cats", archive, "--set", "catsUrl=https://cats.example",
-                                        "--set", "linkingKeySecret=existing"], text=True)
-    deployment, = [item for item in yaml.safe_load_all(rendered) if item and item["kind"] == "Deployment"]
+    rendered = subprocess.check_output(
+        [
+            "helm",
+            "template",
+            "cats",
+            archive,
+            "--set",
+            "catsUrl=https://cats.example",
+            "--set",
+            "linkingKeySecret=existing",
+        ],
+        text=True,
+    )
+    (deployment,) = [
+        item for item in yaml.safe_load_all(rendered) if item and item["kind"] == "Deployment"
+    ]
     if deployment["spec"]["template"]["spec"]["containers"][0]["image"] != f"{image}@{digest}":
         raise ValueError("Packaged Helm chart does not deploy the tested CATS image")
     with open(os.environ["GITHUB_ENV"], "a") as env:

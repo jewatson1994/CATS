@@ -273,11 +273,39 @@ def main():
         return result
 
     with factory() as db:
-        database = db.execute(text("SELECT current_setting('transaction_read_only') AS read_only, version() AS version")).mappings().one()
+        database = (
+            db.execute(
+                text(
+                    "SELECT current_setting('transaction_read_only') AS read_only, version() AS version"
+                )
+            )
+            .mappings()
+            .one()
+        )
         assert database["read_only"] == "on"
-        installed = db.execute(text("SELECT version, sequence, counts, installed_at FROM intelligence_package_installs ORDER BY sequence DESC LIMIT 1")).mappings().one()
-        catalogs = list(db.execute(text("SELECT source_key, kind, record_count, metadata_json FROM intelligence_package_catalogs WHERE install_id = (SELECT id FROM intelligence_package_installs ORDER BY sequence DESC LIMIT 1) ORDER BY source_key")).mappings())
-        indexes = list(db.execute(text("SELECT tablename, indexname, indexdef FROM pg_indexes WHERE tablename IN ('vex_statements','vex_documents','intelligence_records','intelligence_package_members') ORDER BY tablename,indexname")).mappings())
+        installed = (
+            db.execute(
+                text(
+                    "SELECT version, sequence, counts, installed_at FROM intelligence_package_installs ORDER BY sequence DESC LIMIT 1"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        catalogs = list(
+            db.execute(
+                text(
+                    "SELECT source_key, kind, record_count, metadata_json FROM intelligence_package_catalogs WHERE install_id = (SELECT id FROM intelligence_package_installs ORDER BY sequence DESC LIMIT 1) ORDER BY source_key"
+                )
+            ).mappings()
+        )
+        indexes = list(
+            db.execute(
+                text(
+                    "SELECT tablename, indexname, indexdef FROM pg_indexes WHERE tablename IN ('vex_statements','vex_documents','intelligence_records','intelligence_package_members') ORDER BY tablename,indexname"
+                )
+            ).mappings()
+        )
     print("Evaluating all real capture findings", flush=True)
     coverage_measurement, details = evaluate(records, keep=True)
     write(options.details, {"as_of": now.isoformat(), "source": "actual scanner observations; original exact PURLs", "findings": details})

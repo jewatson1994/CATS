@@ -378,14 +378,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('setup', 'source', 'patch', 'patched'))
     parser.add_argument('--workspace', type=Path, required=True)
-    parser.add_argument('--service-key', help='Unique service identity for a new workspace; defaults to nginx-replica-acceptance')
-    parser.add_argument('--hardened-receipt', type=Path,
-        help='Patched phase only: verified hardening derivative of the actual package patch')
+    parser.add_argument(
+        '--service-key',
+        help='Unique service identity for a new workspace; defaults to nginx-replica-acceptance',
+    )
+    parser.add_argument(
+        '--hardened-receipt',
+        type=Path,
+        help='Patched phase only: verified hardening derivative of the actual package patch',
+    )
     parser.add_argument('--image', default='docker.io/library/nginx:1.28.0-alpine3.21')
-    parser.add_argument('--retry-scan', action='store_true', help='Resubmit a retained unsuccessful scan after correcting its cause')
-    parser.add_argument('--retry-patch', action='store_true', help='Resubmit a retained unsuccessful patch after correcting its cause')
-    parser.add_argument('--replace-failed-publication', action='store_true',
-        help='Keep an unpublished failed approval in history and scan again for a fresh approval')
+    parser.add_argument(
+        '--retry-scan',
+        action='store_true',
+        help='Resubmit a retained unsuccessful scan after correcting its cause',
+    )
+    parser.add_argument(
+        '--retry-patch',
+        action='store_true',
+        help='Resubmit a retained unsuccessful patch after correcting its cause',
+    )
+    parser.add_argument(
+        '--replace-failed-publication',
+        action='store_true',
+        help='Keep an unpublished failed approval in history and scan again for a fresh approval',
+    )
     args = parser.parse_args()
     if args.hardened_receipt is not None and args.phase != 'patched':
         parser.error('--hardened-receipt is only valid for the patched phase')

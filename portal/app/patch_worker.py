@@ -59,10 +59,14 @@ def retained_manifest_metadata(run, reference: str) -> dict:
         platform = descriptor.get("platform") or {}
         media = descriptor.get("mediaType")
         if descriptor.get("digest") != reference.rsplit("@", 1)[1] or media not in {
-            "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}:
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        }:
             return {}
         parts = [platform.get("os"), platform.get("architecture")]
-        if not all(isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]+", value) for value in parts):
+        if not all(
+            isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]+", value) for value in parts
+        ):
             return {}
         variant = platform.get("variant")
         if variant:
@@ -85,14 +89,18 @@ def retained_scan_evidence(output: Path, artifact_digest: str) -> dict:
             report = output / f"grype-full-{label}.json"
             sbom = output / f"sbom-{label}.json"
             binding = json.loads(report.with_suffix(".binding").read_bytes())
-            if (binding.get("only_fixed") is not False
-                    or evidence_digest(report.read_bytes()) != binding.get("scanner_report_digest")
-                    or evidence_digest(sbom.read_bytes()) != binding.get("sbom_digest")
-                    or not binding.get("scanner_database_digest")):
+            if (
+                binding.get("only_fixed") is not False
+                or evidence_digest(report.read_bytes()) != binding.get("scanner_report_digest")
+                or evidence_digest(sbom.read_bytes()) != binding.get("sbom_digest")
+                or not binding.get("scanner_database_digest")
+            ):
                 raise ValueError("Scanner evidence binding is incomplete")
             databases.add(binding["scanner_database_digest"])
-            receipt[label] = {"sha256": binding["scanner_report_digest"],
-                              "sbom_digest": binding["sbom_digest"]}
+            receipt[label] = {
+                "sha256": binding["scanner_report_digest"],
+                "sbom_digest": binding["sbom_digest"],
+            }
         if len(databases) != 1:
             raise ValueError("Scanner databases differ between before and after")
         receipt["scanner_database_digest"] = databases.pop()
@@ -699,16 +707,26 @@ def execute() -> int:
                 delivery_error = publication_error(redact(exc, secrets), destination)
                 log(f"OCI delivery failed after patch completed: {delivery_error}")
                 result = {
-                    "status": "failed", "patch_status": comparison.get("patch_status", "FAILED"),
-                    "source_image": source_ref, "patched_image": patched_ref,
-                    "destination_image": destination, "output_mode": output_mode, **comparison,
-                    "artifact_available": artifact_available, "artifact_format": artifact_format,
-                    "artifact_sha256": artifact_digest, "validated_source": "flattened-rootfs",
+                    "status": "failed",
+                    "patch_status": comparison.get("patch_status", "FAILED"),
+                    "source_image": source_ref,
+                    "patched_image": patched_ref,
+                    "destination_image": destination,
+                    "output_mode": output_mode,
+                    **comparison,
+                    "artifact_available": artifact_available,
+                    "artifact_format": artifact_format,
+                    "artifact_sha256": artifact_digest,
+                    "validated_source": "flattened-rootfs",
                     "artifact_validation": "docker-load",
-                    "delivery_status": "failed", "delivery_error": delivery_error,
-                    "immutable_destination": immutable_destination, "signature_status": signature_status,
+                    "delivery_status": "failed",
+                    "delivery_error": delivery_error,
+                    "immutable_destination": immutable_destination,
+                    "signature_status": signature_status,
                 }
-                (output / "patch-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+                (output / "patch-result.json").write_text(
+                    json.dumps(result, indent=2), encoding="utf-8"
+                )
                 state("failed", current_phase, error=delivery_error, result=result)
                 return 1
         else:
@@ -716,17 +734,25 @@ def execute() -> int:
 
         check_cancelled()
         result = {
-            "status": "complete", "patch_status": comparison.get("patch_status", "FAILED"),
-            "source_image": source_ref, "patched_image": patched_ref,
+            "status": "complete",
+            "patch_status": comparison.get("patch_status", "FAILED"),
+            "source_image": source_ref,
+            "patched_image": patched_ref,
             "destination_image": config.get("destination_image") if output_mode == "push" else None,
-            "output_mode": output_mode, **comparison,
-            "artifact_available": artifact_available, "artifact_format": artifact_format,
-            "artifact_sha256": artifact_digest, "validated_source": "flattened-rootfs",
+            "output_mode": output_mode,
+            **comparison,
+            "artifact_available": artifact_available,
+            "artifact_format": artifact_format,
+            "artifact_sha256": artifact_digest,
+            "validated_source": "flattened-rootfs",
             "artifact_validation": "docker-load",
             "scan_evidence": retained_scan_evidence(output, artifact_digest),
-            "delivery_status": "failed" if delivery_error else ("delivered" if output_mode == "push" else "download"),
+            "delivery_status": "failed"
+            if delivery_error
+            else ("delivered" if output_mode == "push" else "download"),
             "delivery_error": delivery_error,
-            "immutable_destination": immutable_destination, "signature_status": signature_status,
+            "immutable_destination": immutable_destination,
+            "signature_status": signature_status,
             "signature": signature_metadata,
             "attestations": attestations,
             "scanner_input_digest": scanner_binding.digest if scanner_binding else None,
@@ -737,7 +763,13 @@ def execute() -> int:
         if execution_binding is not None:
             result["consumed_inputs"] = execution_binding.receipt(config, immutable_destination)
         (output / "patch-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        state("complete", "completed", summary={k: v for k, v in comparison.items() if not isinstance(v, list)}, patched_image=patched_ref, destination_image=result["destination_image"])
+        state(
+            "complete",
+            "completed",
+            summary={k: v for k, v in comparison.items() if not isinstance(v, list)},
+            patched_image=patched_ref,
+            destination_image=result["destination_image"],
+        )
         return 0
     except PatchCancelled as exc:
         message = redact(exc, secrets)

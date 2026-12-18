@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 
+inspect_chart_dependencies() {
+  "${HELM_DEPENDENCY_PYTHON:-python3}" "${SCRIPT_DIRECTORY}/inspect-helm-dependencies.py" "$@" >/dev/null
+}
+
 verify_vendored_dependencies() {
-  "${HELM_DEPENDENCY_PYTHON:-python3}" "${SCRIPT_DIRECTORY}/inspect-helm-dependencies.py" "$1" >/dev/null
+  inspect_chart_dependencies "$1"
 }
 
 chart_dependencies_local() {
@@ -10,26 +14,36 @@ chart_dependencies_local() {
 
 prepare_chart_dependencies() {
   local chart_dir="$1" mode="${2:-$HELM_DEPENDENCY_MODE}"
-  case "$mode" in auto|vendored|local|online) ;; *)
-    echo "Unknown Helm dependency mode" >&2; return 1 ;;
+  case "$mode" in
+    auto|vendored|local|online) ;;
+    *)
+      echo "Unknown Helm dependency mode" >&2
+      return 1
+      ;;
   esac
   # Even an OCI repository declaration needs no retrieval when its artifact
   # already contains valid dependencies. All modes share this first decision.
   verify_vendored_dependencies "$chart_dir" && return 0
-  if ! "${HELM_DEPENDENCY_PYTHON:-python3}" "${SCRIPT_DIRECTORY}/inspect-helm-dependencies.py" "$chart_dir" --can-build >/dev/null; then
-    echo "Invalid or unsafe Helm dependency metadata" >&2; return 1
+  if ! inspect_chart_dependencies "$chart_dir" --can-build; then
+    echo "Invalid or unsafe Helm dependency metadata" >&2
+    return 1
   fi
   case "$mode" in
-    vendored) echo "Missing or invalid vendored dependencies" >&2; return 1 ;;
+    vendored)
+      echo "Missing or invalid vendored dependencies" >&2
+      return 1
+      ;;
     local)
-      if ! "${HELM_DEPENDENCY_PYTHON:-python3}" "${SCRIPT_DIRECTORY}/inspect-helm-dependencies.py" "$chart_dir" --local-only >/dev/null; then
-        echo "Dependency repository is not local or metadata is invalid" >&2; return 1
+      if ! inspect_chart_dependencies "$chart_dir" --local-only; then
+        echo "Dependency repository is not local or metadata is invalid" >&2
+        return 1
       fi
       helm dependency build --skip-refresh "$chart_dir" && verify_vendored_dependencies "$chart_dir"
       ;;
     auto|online)
       if ! is_true "${HELM_ALLOW_NETWORK:-false}"; then
-        echo "HELM_ALLOW_NETWORK=false" >&2; return 1
+        echo "HELM_ALLOW_NETWORK=false" >&2
+        return 1
       fi
       helm dependency build "$chart_dir" && verify_vendored_dependencies "$chart_dir"
       ;;

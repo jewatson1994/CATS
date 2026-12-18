@@ -72,6 +72,48 @@ function Invoke-Docker {
     return $exitCode
 }
 
+function Write-IngestInputs {
+    param(
+        [Parameter(Mandatory)][psobject]$Service,
+        [Parameter(Mandatory)][string]$JobPath
+    )
+    $inputPath = Join-Path $JobPath "input"
+    New-Item -ItemType Directory -Path $inputPath -Force | Out-Null
+
+    $serviceYaml = @"
+service:
+  id: $($Service.Id)
+  name: "$($Service.Name)"
+  version: "$($Service.Version)"
+  owner: "CATS Local Demo"
+  poc: "Not provided"
+  groups:
+    - "Real Image Scans"
+overview:
+  description: "$($Service.Description), scanned locally by CATS from its real public image."
+"@
+    $imagesYaml = @"
+images:
+  - "$($Service.Image)"
+"@
+    [IO.File]::WriteAllText((Join-Path $inputPath "service.yml"), $serviceYaml, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $inputPath "images.yml"), $imagesYaml, [Text.UTF8Encoding]::new($false))
+
+    # Keep the Bash syntax out of PowerShell's native argument marshaller.
+    # Passing only the script path to `bash` works in Windows PowerShell 5.1
+    # and PowerShell 7 without command-substitution quoting problems.
+    $runnerPath = Join-Path $JobPath "run-ingest.sh"
+    $runnerScript = @'
+#!/usr/bin/env bash
+set -euo pipefail
+export CATS_PORTAL_TOKEN="$(cat /run/secrets/cats_portal_token)"
+cats prepare --source /job/input --output /job/prepared
+cats evaluate --source /job/prepared --output /job/results
+cats push assessment --input /job/results/portal-result.json
+'@
+    [IO.File]::WriteAllText($runnerPath, $runnerScript, [Text.UTF8Encoding]::new($false))
+}
+
 $services = @(
     [pscustomobject]@{ Id = "real-alpine"; Name = "Real Image - Alpine"; Version = "3.19.1"; Image = "docker.io/library/alpine:3.19.1"; Description = "Alpine Linux container image" },
     [pscustomobject]@{ Id = "real-busybox"; Name = "Real Image - BusyBox"; Version = "1.36.1"; Image = "docker.io/library/busybox:1.36.1"; Description = "BusyBox container image" },
@@ -133,41 +175,7 @@ try {
         $service = $services[$index]
         $number = $index + 1
         $jobPath = Join-Path $runPath $service.Id
-        $inputPath = Join-Path $jobPath "input"
-        New-Item -ItemType Directory -Path $inputPath -Force | Out-Null
-
-        $serviceYaml = @"
-service:
-  id: $($service.Id)
-  name: "$($service.Name)"
-  version: "$($service.Version)"
-  owner: "CATS Local Demo"
-  poc: "Not provided"
-  groups:
-    - "Real Image Scans"
-overview:
-  description: "$($service.Description), scanned locally by CATS from its real public image."
-"@
-        $imagesYaml = @"
-images:
-  - "$($service.Image)"
-"@
-        [IO.File]::WriteAllText((Join-Path $inputPath "service.yml"), $serviceYaml, [Text.UTF8Encoding]::new($false))
-        [IO.File]::WriteAllText((Join-Path $inputPath "images.yml"), $imagesYaml, [Text.UTF8Encoding]::new($false))
-
-        # Keep the Bash syntax out of PowerShell's native argument marshaller.
-        # Passing only the script path to `bash` works in Windows PowerShell 5.1
-        # and PowerShell 7 without command-substitution quoting problems.
-        $runnerPath = Join-Path $jobPath "run-ingest.sh"
-        $runnerScript = @'
-#!/usr/bin/env bash
-set -euo pipefail
-export CATS_PORTAL_TOKEN="$(cat /run/secrets/cats_portal_token)"
-cats prepare --source /job/input --output /job/prepared
-cats evaluate --source /job/prepared --output /job/results
-cats push assessment --input /job/results/portal-result.json
-'@
-        [IO.File]::WriteAllText($runnerPath, $runnerScript, [Text.UTF8Encoding]::new($false))
+        Write-IngestInputs -Service $service -JobPath $jobPath
 
         Write-Host ""
         Write-Host "[$number/$($services.Count)] Scanning and ingesting $($service.Name) ($($service.Image))" -ForegroundColor Cyan
@@ -194,15 +202,20 @@ cats push assessment --input /job/results/portal-result.json
         if ($exitCode -eq 0 -and (Test-Path -LiteralPath $resultFile -PathType Leaf)) {
             $payload = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
             $summary.Add([pscustomobject]@{
-                Service = $service.Name; Image = $service.Image; Status = "Ingested"
+                Service = $service.Name
+                Image = $service.Image
+                Status = "Ingested"
                 Findings = @($payload.findings).Count
                 ConfigurationFindings = @($payload.policy_findings).Count
             })
         }
         else {
             $summary.Add([pscustomobject]@{
-                Service = $service.Name; Image = $service.Image; Status = "Failed"
-                Findings = "-"; ConfigurationFindings = "-"
+                Service = $service.Name
+                Image = $service.Image
+                Status = "Failed"
+                Findings = "-"
+                ConfigurationFindings = "-"
             })
         }
     }

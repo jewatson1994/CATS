@@ -39,11 +39,19 @@ def run():
         results = [history, export]
         for result in results:
             print(json.dumps(result), flush=True)
-        (ROOT / "docs/backend-history-export-final.json").write_text(json.dumps({
-            "method": "SQLite shared 100k findings fixture, history additionally 1000 retained scans. Actual history route plus DTO serialization; focused export database extraction with row consumption, workbook generation excluded. cProfile/tracemalloc instrumentation enabled.",
-            "results": results}, indent=2) + "\n")
+        (ROOT / "docs/backend-history-export-final.json").write_text(
+            json.dumps(
+                {
+                    "method": "SQLite shared 100k findings fixture, history additionally 1000 retained scans. Actual history route plus DTO serialization; focused export database extraction with row consumption, workbook generation excluded. cProfile/tracemalloc instrumentation enabled.",
+                    "results": results,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
         engine.dispose()
         default_engine.dispose()
+
 
 if __name__ == "__main__":
     run()

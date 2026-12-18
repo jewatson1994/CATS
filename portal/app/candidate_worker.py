@@ -38,6 +38,13 @@ def validate_request(payload: dict) -> None:
         render_settings=payload.get("render_settings"), values_files=payload.get("helm_values_files", []))
 
 
+def _validation_status(checks: dict, required_checks: list) -> str:
+    for name in required_checks:
+        if checks[name]["status"] not in {"PASS", "NOT_APPLICABLE"}:
+            return "FAIL"
+    return "PASS"
+
+
 def validate_candidate(candidate_dir: Path, payload: dict, plan: dict, validation: dict) -> dict:
     """Run available Level 1 tools and keep missing tools explicit."""
     checks = validation["checks"]
@@ -64,8 +71,7 @@ def validate_candidate(candidate_dir: Path, payload: dict, plan: dict, validatio
             configuration_applicable=bool(applicability.get("configuration")), policy_validation=config_status,
             helm_render="NOT_APPLICABLE")
         _image_scan_check(plan, checks)
-        validation["status"] = "PASS" if all(checks[name]["status"] in {"PASS", "NOT_APPLICABLE"}
-                                            for name in validation["required_checks"]) else "FAIL"
+        validation["status"] = _validation_status(checks, validation["required_checks"])
         return validation
     # Planning checks describe the original persisted render. Only this attempt's
     # output can establish these checks for the materialized candidate.
@@ -113,23 +119,38 @@ def validate_candidate(candidate_dir: Path, payload: dict, plan: dict, validatio
         try:
             objects = [item for item in yaml.safe_load_all(rendered_text) if isinstance(item, dict) and item.get("kind")]
             checks["yaml_parsing"] = {"status": "PASS" if objects else "FAIL", "detail": f"Parsed {len(objects)} candidate Kubernetes resources."}
-            expected = Counter(plan.get("validation_expected_resources", plan["before"].get("resource_identities", [])))
+            expected_identities = plan.get(
+                "validation_expected_resources", plan["before"].get("resource_identities", [])
+            )
+            expected = Counter(expected_identities)
             actual = Counter(resource_identity(item) for item in objects)
-            legacy_release = chart_roots and payload.get("render_settings") is None and (payload.get("service_overview") or {}).get("helm_render_settings") is None
+            legacy_release = (
+                chart_roots
+                and payload.get("render_settings") is None
+                and (payload.get("service_overview") or {}).get("helm_render_settings") is None
+            )
             if legacy_release:
                 # Helm's verification release differs from the original scan's
                 # release, so generated names/namespaces can legitimately differ.
                 # Portal also compares baseline and candidate renders under the
                 # same release to prove exact scope; retain multiplicity here.
-                expected = Counter(str(value).split("/")[-2] for value in plan.get("validation_expected_resources", plan["before"].get("resource_identities", [])) if "/" in str(value))
+                expected = Counter(
+                    str(value).split("/")[-2] for value in expected_identities if "/" in str(value)
+                )
                 actual = Counter(str(item.get("kind")) for item in objects)
             from .remediation_sources import verify_rendered_changes
-            checks["intended_changes"] = verify_rendered_changes(objects, plan.get("configuration_changes", []))
+
+            checks["intended_changes"] = verify_rendered_changes(
+                objects, plan.get("configuration_changes", [])
+            )
             if "intended_changes" not in validation["required_checks"]:
                 validation["required_checks"].append("intended_changes")
-            checks["expected_resources"] = {"status": "PASS" if objects and expected <= actual else "FAIL",
-                                             "detail": "Expected resource kinds and counts must remain present in the candidate render." if chart_roots
-                                             else "Expected resource identities and counts must remain present in the candidate render."}
+            checks["expected_resources"] = {
+                "status": "PASS" if objects and expected <= actual else "FAIL",
+                "detail": "Expected resource kinds and counts must remain present in the candidate render."
+                if chart_roots
+                else "Expected resource identities and counts must remain present in the candidate render.",
+            }
             rendered_path = candidate_dir / ".cats-rendered.yaml"
             rendered_path.write_text(rendered_text, encoding="utf-8")
             from .offline_schema import validate_resources
@@ -160,7 +181,7 @@ def validate_candidate(candidate_dir: Path, payload: dict, plan: dict, validatio
         report_path.unlink(missing_ok=True)
     _image_scan_check(plan, checks)
     plan.setdefault("after", {})["helm_render"] = checks.get("helm_template", {}).get("status", "UNAVAILABLE")
-    validation["status"] = "PASS" if all(checks[name]["status"] in {"PASS", "NOT_APPLICABLE"} for name in validation["required_checks"]) else "FAIL"
+    validation["status"] = _validation_status(checks, validation["required_checks"])
     return validation
 
 

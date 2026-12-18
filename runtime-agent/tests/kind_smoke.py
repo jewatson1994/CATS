@@ -201,12 +201,18 @@ def main():
     os.umask(0o077)
     command("kind", "load", "docker-image", "--name", CLUSTER, image)
     networks = json.loads(command("docker", "network", "inspect", "kind", capture=True))
-    address = next(item["Gateway"] for item in networks[0]["IPAM"]["Config"]
-                   if item.get("Gateway") and ipaddress.ip_address(item["Gateway"]).version == 4)
+    address = next(
+        item["Gateway"]
+        for item in networks[0]["IPAM"]["Config"]
+        if item.get("Gateway") and ipaddress.ip_address(item["Gateway"]).version == 4
+    )
     kube("create", "namespace", NAMESPACE)
     kube("create", "namespace", WITNESS_NS)
-    kube("-n", WITNESS_NS, "run", "witness", "--image="+image, "--image-pull-policy=Never",
-         "--restart=Never", "--command", "--", "/opt/cats-venv/bin/python", "-c", "import time; time.sleep(1800)")
+    kube(
+        "-n", WITNESS_NS, "run", "witness",
+        "--image=" + image, "--image-pull-policy=Never", "--restart=Never",
+        "--command", "--", "/opt/cats-venv/bin/python", "-c", "import time; time.sleep(1800)",
+    )
     kube("-n", WITNESS_NS, "wait", "--for=condition=Ready", "pod/witness", "--timeout=180s")
     witness = json.loads(kube("-n", WITNESS_NS, "get", "pod", "witness", "-o", "json", capture=True))
 
@@ -216,13 +222,22 @@ def main():
         kube("-n", NAMESPACE, "create", "secret", "generic", "portal-ca", f"--from-file=ca.crt={ca}")
         with portal_https(work, address, ca, cert, key) as (url, client):
             env_id, keyfile = create_key(client, work)
-            command("helm", "install", "cats-runtime", CHART, "--kube-context", CONTEXT, "-n", NAMESPACE,
-                    "--set-string", f"catsUrl={url.removeprefix('https://')}", "--set-file", f"linkingKey={keyfile}",
-                    "--set-string", f"image.reference={image}", "--set-string", "image.pullPolicy=Never",
-                    "--set-string", "caSecret=portal-ca", "--wait", "--timeout", "4m")
-            kube("-n", NAMESPACE, "exec", "deployment/cats-runtime", "--", "/opt/cats-venv/bin/python", "-c",
-                 "import os; assert os.geteuid() == os.getegid() == 10001; "
-                 "assert os.statvfs('/').f_flag & os.ST_RDONLY")
+            command(
+                "helm", "install", "cats-runtime", CHART,
+                "--kube-context", CONTEXT, "-n", NAMESPACE,
+                "--set-string", f"catsUrl={url.removeprefix('https://')}",
+                "--set-file", f"linkingKey={keyfile}",
+                "--set-string", f"image.reference={image}",
+                "--set-string", "image.pullPolicy=Never",
+                "--set-string", "caSecret=portal-ca",
+                "--wait", "--timeout", "4m",
+            )
+            kube(
+                "-n", NAMESPACE, "exec", "deployment/cats-runtime", "--",
+                "/opt/cats-venv/bin/python", "-c",
+                "import os; assert os.geteuid() == os.getegid() == 10001; "
+                "assert os.statvfs('/').f_flag & os.ST_RDONLY",
+            )
             original_uid = collector_uid()
             deployment_uid = kube("-n", NAMESPACE, "get", "deployment/cats-runtime",
                                   "-o", "jsonpath={.metadata.uid}", capture=True).strip()

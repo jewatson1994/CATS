@@ -280,11 +280,12 @@ render_values_file_apps() {
     path="$(find "$download_dir" -mindepth 1 -maxdepth 2 -type f -name Chart.yaml -print -quit | xargs -r dirname)"
     [ -n "$path" ] || { record_skip "$app_name" "Downloaded chart did not contain Chart.yaml"; continue; }
     render_chart "$path" "$app_name" "${RENDER_ROOT}/values-${safe_name_value}.yaml" "$entry"
-  done < <(yq -o=json '.services // {} | to_entries[] | {name:.key, enabled:(.value.enabled // null), source_type:(.value.sourceType // .value.source_type // ""), repo_name:(.value.helmRepo.repoName // .value.helm_repo.repo_name // ""), repo_url:(.value.helmRepo.repoUrl // .value.helm_repo.repo_url // ""), version:(.value.helmRepo.version // .value.helm_repo.version // ""), chart_ref:(.value.helmRepo.chart // .value.helm_repo.chart // .value.chart // ""), values:(.value.valuesFiles // .value.values_files // [])} ' "$values_file" 2>/dev/null | jq -r '. | @base64' 2>/dev/null)
+  done < <(helm_values_app_entries "$values_file")
 }
 
-if [ -s "$GRAPH_ENTRIES" ]; then
-  graph_index=0
+render_graph_entries() {
+  local graph_index=0 graph_entry chart_path chart_name reference repository version download_dir
+  local -a pull_command
   while IFS= read -r graph_entry; do
     [ -n "$graph_entry" ] || continue
     if jq -e '.embedded_dependency == true or .chart_type == "library"' <<< "$graph_entry" >/dev/null 2>&1; then
@@ -321,7 +322,11 @@ if [ -s "$GRAPH_ENTRIES" ]; then
     render_chart "$chart_path" "$chart_name" "${RENDER_ROOT}/graph-${graph_index}.yaml" \
       "$(jq -c '. + {graph_discovery:true}' <<< "$graph_entry")"
   done < "$GRAPH_ENTRIES"
-elif [ -f charts.yml ]; then
+}
+
+render_chart_catalog() {
+  local encoded entry path reference repository version name download_dir
+  local -a pull_command
   while IFS= read -r encoded; do
     [ -n "$encoded" ] || continue
     entry="$(printf '%s' "$encoded" | base64 -d 2>/dev/null || true)"
@@ -354,7 +359,10 @@ elif [ -f charts.yml ]; then
     fi
     render_chart "$path" "$name" "${RENDER_ROOT}/$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '-').yaml" "$entry"
   done < <(yq -o=json '.charts // []' charts.yml 2>/dev/null | jq -r '.[] | @base64' 2>/dev/null)
-else
+}
+
+render_chart_directory() {
+  local chart_yaml chart_path chart_name
   while IFS= read -r chart_yaml; do
     chart_path="$(dirname "$chart_yaml")"
     case "$chart_path" in
@@ -363,6 +371,16 @@ else
     chart_name="$(yq -r '.name // "chart"' "$chart_yaml" 2>/dev/null || echo chart)"
     render_chart "$chart_path" "$chart_name" "${RENDER_ROOT}/$(printf '%s' "$chart_name" | tr -cs 'A-Za-z0-9._-' '-').yaml"
   done < <(find charts -type f -name Chart.yaml -print 2>/dev/null | sort)
+}
+
+# Graph entries retain instance settings. Older inputs use the explicit catalog
+# when present, then the local chart directory. Values-file apps augment each path.
+if [ -s "$GRAPH_ENTRIES" ]; then
+  render_graph_entries
+elif [ -f charts.yml ]; then
+  render_chart_catalog
+else
+  render_chart_directory
 fi
 
 while IFS= read -r values_file; do

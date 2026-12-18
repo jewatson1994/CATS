@@ -32,6 +32,27 @@ def parse_dataset(value: str) -> tuple[int, int]:
         raise argparse.ArgumentTypeError("dataset must look like 20x1000") from exc
 
 
+def explain_slowest_query(engine, slowest_query):
+    if engine.dialect.name == "sqlite":
+        command = "EXPLAIN QUERY PLAN"
+        error_label = command
+    elif engine.dialect.name == "postgresql":
+        command = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)"
+        error_label = "EXPLAIN ANALYZE"
+    else:
+        return []
+
+    sql = slowest_query["sql"]
+    if not sql.lstrip().upper().startswith("SELECT"):
+        return []
+    try:
+        with engine.connect() as connection:
+            rows = connection.exec_driver_sql(f"{command} {sql}", slowest_query["parameters"])
+            return [list(row) for row in rows]
+    except Exception as exc:
+        return [f"{error_label} unavailable: {exc}"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=parse_dataset, action="append")
@@ -109,7 +130,6 @@ def main() -> None:
         now = datetime.now(timezone.utc)
         vuln_per_service = int(findings_per_service * 0.8)
         policy_per_service = findings_per_service - vuln_per_service
-        services = []
         groups = [{"id": 1, "name": "Benchmark Operations", "description": "Synthetic production-shaped group"}]
         service_rows = []
         group_rows = []
@@ -235,9 +255,13 @@ def main() -> None:
             connection.execute(insert(PoamEntry), poam_rows)
             if archive_rows:
                 connection.execute(insert(ServiceArchiveEvent), archive_rows)
+        models = (
+            Service, Group, ServiceGroup, ServiceImage, Execution, Finding, FindingObservation,
+            ExceptionRecord, PolicyFinding, PolicyExceptionRecord, PoamEntry, ServiceArchiveEvent,
+        )
         counts = {}
         with SessionLocal() as db:
-            for model in (Service, Group, ServiceGroup, ServiceImage, Execution, Finding, FindingObservation, ExceptionRecord, PolicyFinding, PolicyExceptionRecord, PoamEntry, ServiceArchiveEvent):
+            for model in models:
                 counts[model.__tablename__] = db.scalar(select(func.count()).select_from(model)) or 0
         counts["missing_evidence_items"] = service_count * 3
         counts["total_database_rows"] = sum(value for key, value in counts.items() if key != "missing_evidence_items")
@@ -252,6 +276,52 @@ def main() -> None:
         render_timings.append((time.perf_counter() - started) * 1000)
         return result
 
+    def measure(client, loader):
+        main_module.service_overview_rows = loader
+        calls: list[dict] = []
+        durations: list[float] = []
+        starts: list[float] = []
+
+        def before_listener(connection, cursor, statement, parameters, context, executemany):
+            starts.append(time.perf_counter())
+            calls.append({"sql": statement, "parameters": parameters})
+
+        def after_listener(connection, cursor, statement, parameters, context, executemany):
+            durations.append((time.perf_counter() - starts.pop(0)) * 1000)
+
+        event.listen(engine, "before_cursor_execute", before_listener)
+        event.listen(engine, "after_cursor_execute", after_listener)
+        render_timings.clear()
+        timing_records.clear()
+        try:
+            started = time.perf_counter()
+            response = client.get("/")
+            request_ms = (time.perf_counter() - started) * 1000
+        finally:
+            event.remove(engine, "before_cursor_execute", before_listener)
+            event.remove(engine, "after_cursor_execute", after_listener)
+
+        slowest_duration, slowest_query = max(
+            zip(durations, calls),
+            default=(0.0, {"sql": "", "parameters": ()}),
+            key=lambda item: item[0],
+        )
+        explain = explain_slowest_query(engine, slowest_query)
+        return {
+            "status": response.status_code,
+            "sql_queries": len(calls),
+            "sql_ms": round(sum(durations), 2),
+            "slowest_query_ms": round(slowest_duration, 2),
+            "slowest_query": slowest_query["sql"].splitlines()[0][:240],
+            "explain_query_plan": explain,
+            "server_processing_ms": round(request_ms, 2),
+            "serialization_ms": round(sum(render_timings), 2),
+            "api_response_ms": round(request_ms, 2),
+            "response_bytes": len(response.content),
+            "frontend_requests": 1,
+            "stage_timings_ms": timing_records[-1] if timing_records else {},
+        }
+
     _TemplateResponse.render = timed_render
     try:
         optimized_loader = main_module.service_overview_rows
@@ -262,63 +332,13 @@ def main() -> None:
             if login.status_code != 303:
                 raise RuntimeError(f"benchmark login failed: {login.status_code}")
 
-            def measure(loader):
-                main_module.service_overview_rows = loader
-                calls: list[dict] = []
-                durations: list[float] = []
-                starts: list[float] = []
-                before_listener = lambda *args: (starts.append(time.perf_counter()), calls.append({"sql": args[2], "parameters": args[3]}))
-                after_listener = lambda *args: durations.append((time.perf_counter() - starts.pop(0)) * 1000)
-                event.listen(engine, "before_cursor_execute", before_listener)
-                event.listen(engine, "after_cursor_execute", after_listener)
-                render_timings.clear()
-                timing_records.clear()
-                try:
-                    started = time.perf_counter()
-                    response = client.get("/")
-                    request_ms = (time.perf_counter() - started) * 1000
-                finally:
-                    event.remove(engine, "before_cursor_execute", before_listener)
-                    event.remove(engine, "after_cursor_execute", after_listener)
-                slowest_duration, slowest_query = max(zip(durations, calls), default=(0.0, {"sql": "", "parameters": ()}), key=lambda item: item[0])
-                explain = []
-                if engine.dialect.name == "sqlite" and slowest_query["sql"].lstrip().upper().startswith("SELECT"):
-                    try:
-                        with engine.connect() as connection:
-                            explain = [list(row) for row in connection.exec_driver_sql(
-                                "EXPLAIN QUERY PLAN " + slowest_query["sql"], slowest_query["parameters"]
-                            )]
-                    except Exception as exc:
-                        explain = [f"EXPLAIN QUERY PLAN unavailable: {exc}"]
-                elif engine.dialect.name == "postgresql" and slowest_query["sql"].lstrip().upper().startswith("SELECT"):
-                    try:
-                        with engine.connect() as connection:
-                            explain = [list(row) for row in connection.exec_driver_sql(
-                                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + slowest_query["sql"],
-                                slowest_query["parameters"],
-                            )]
-                    except Exception as exc:
-                        explain = [f"EXPLAIN ANALYZE unavailable: {exc}"]
-                return {
-                    "status": response.status_code,
-                    "sql_queries": len(calls), "sql_ms": round(sum(durations), 2),
-                    "slowest_query_ms": round(slowest_duration, 2),
-                    "slowest_query": slowest_query["sql"].splitlines()[0][:240],
-                    "explain_query_plan": explain,
-                    "server_processing_ms": round(request_ms, 2),
-                    "serialization_ms": round(sum(render_timings), 2),
-                    "api_response_ms": round(request_ms, 2),
-                    "response_bytes": len(response.content), "frontend_requests": 1,
-                    "stage_timings_ms": timing_records[-1] if timing_records else {},
-                }
-
-            before = measure(main_module.service_overview_rows_detailed)
+            before = measure(client, main_module.service_overview_rows_detailed)
             # Exercise the real HTTP lifecycle multiple times. The first
             # optimized request includes application/SQLite page-cache warmup;
             # the second and repeated samples show steady-state behavior.
-            first = measure(optimized_loader)
-            second = measure(optimized_loader)
-            repeated = [measure(optimized_loader) for _ in range(3)]
+            first = measure(client, optimized_loader)
+            second = measure(client, optimized_loader)
+            repeated = [measure(client, optimized_loader) for _ in range(3)]
             after = {
                 **first,
                 "first_request": first,

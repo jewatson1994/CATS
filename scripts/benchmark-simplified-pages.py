@@ -55,32 +55,65 @@ def main():
         first = measure(engine, 100000, 'simplified_all_target_first', plan=True)
         assert first.get('page_metadata', {}).get('total_items', 0) >= 3000, 'Many-group fixture must expose at least 3000 visible groups'
         last = max(1, first.get('page_metadata', {}).get('total_pages', 1))
-        for page, label in ((max(1, last//2), 'middle'), (last, 'late')):
+        for page, label in ((max(1, last // 2), 'middle'), (last, 'late')):
             measure(engine, 100000, f'simplified_all_target_{label}', kwargs={'page': page})
-        for label, kwargs in [('search', {'q': 'package-00012'}), ('resource', {'resource': 'images/bench-12'}),
-                              ('severity', {'severity': ['High']}), ('active', {'finding_state': 'active'}),
-                              ('resolved', {'finding_state': 'resolved'}), ('exceptions', {'finding_state': 'exceptions'}),
-                              ('noncompliant', {'finding_state': 'noncompliant'})]:
+        for label, kwargs in [
+            ('search', {'q': 'package-00012'}),
+            ('resource', {'resource': 'images/bench-12'}),
+            ('severity', {'severity': ['High']}),
+            ('active', {'finding_state': 'active'}),
+            ('resolved', {'finding_state': 'resolved'}),
+            ('exceptions', {'finding_state': 'exceptions'}),
+            ('noncompliant', {'finding_state': 'noncompliant'}),
+        ]:
             measure(engine, 100000, f'simplified_filter_{label}', kwargs=kwargs)
         raw = measure(engine, 100000, 'raw_all_target_first', view='raw')
         raw_last = max(1, raw.get('page_metadata', {}).get('total_pages', 1))
-        for page, label in ((max(1, raw_last//2), 'middle'), (raw_last, 'late')):
+        for page, label in ((max(1, raw_last // 2), 'middle'), (raw_last, 'late')):
             measure(engine, 100000, f'raw_all_target_{label}', view='raw', kwargs={'page': page})
-        measure(engine, 100000, 'raw_all_target_filter', view='raw', kwargs={'severity': ['High'], 'resource': 'images/bench-11'})
+        measure(
+            engine,
+            100000,
+            'raw_all_target_filter',
+            view='raw',
+            kwargs={'severity': ['High'], 'resource': 'images/bench-11'},
+        )
         engine.dispose()
         engine = run_fixture(100000, 'all-target-large-members', all_target=True)
         with Session(engine) as db:
-            group_id = db.scalar(select(FindingObservation.simplified_key).where(FindingObservation.package == 'package-00002').limit(1))
-        member = measure(engine, 100000, 'members_first', members=True, kwargs={'group_id': group_id}, plan=True)
+            group_id = db.scalar(
+                select(FindingObservation.simplified_key)
+                .where(FindingObservation.package == 'package-00002')
+                .limit(1)
+            )
+        member = measure(
+            engine, 100000, 'members_first', members=True, kwargs={'group_id': group_id}, plan=True
+        )
         member_last = max(1, member.get('page_metadata', {}).get('total_pages', 1))
-        for page, label in ((max(1, member_last//2), 'middle'), (member_last, 'late')):
-            measure(engine, 100000, f'members_{label}', members=True, kwargs={'group_id': group_id, 'page': page})
+        for page, label in ((max(1, member_last // 2), 'middle'), (member_last, 'late')):
+            measure(
+                engine,
+                100000,
+                f'members_{label}',
+                members=True,
+                kwargs={'group_id': group_id, 'page': page},
+            )
         engine.dispose()
         default_engine.dispose()
-    files = ('portal/app/main.py', 'portal/app/simplified_queries.py', 'portal/app/findings_sql.py',
-             'scripts/benchmark-backend.py', 'scripts/benchmark-simplified-pages.py')
-    report = {'method': 'Actual route bodies plus DTO/JSON serialization in fresh ORM sessions. Disposable SQLite fixtures, cProfile and tracemalloc enabled. No HTTP middleware/authentication/network. DBAPI rows fetched measured; internal database rows examined and Python rows considered not measured. Each fixture has three scans per service and one observation per finding. Default splits half findings into target service; all-target scenarios put all 100000 there. Many-group fixture has 5000 package/remediation groups before risk/state filters. Exceptions and overdue/resolved findings are present in state-filter fixture. Member fixture has 30 groups, including one with thousands of findings. SQLite query plans captured for representative CTE statements. Not PostgreSQL or production latency.',
-              'source_sha256': {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in files}, 'results': results}
+    files = (
+        'portal/app/main.py',
+        'portal/app/simplified_queries.py',
+        'portal/app/findings_sql.py',
+        'scripts/benchmark-backend.py',
+        'scripts/benchmark-simplified-pages.py',
+    )
+    report = {
+        'method': 'Actual route bodies plus DTO/JSON serialization in fresh ORM sessions. Disposable SQLite fixtures, cProfile and tracemalloc enabled. No HTTP middleware/authentication/network. DBAPI rows fetched measured; internal database rows examined and Python rows considered not measured. Each fixture has three scans per service and one observation per finding. Default splits half findings into target service; all-target scenarios put all 100000 there. Many-group fixture has 5000 package/remediation groups before risk/state filters. Exceptions and overdue/resolved findings are present in state-filter fixture. Member fixture has 30 groups, including one with thousands of findings. SQLite query plans captured for representative CTE statements. Not PostgreSQL or production latency.',
+        'source_sha256': {
+            name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in files
+        },
+        'results': results,
+    }
     (ROOT/args.output).write_text(json.dumps(report, indent=2) + '\n')
 
 

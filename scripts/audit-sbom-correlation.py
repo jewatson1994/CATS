@@ -279,47 +279,91 @@ def main():
         if not original_records_preserved:
             raise AssertionError("Original observation records changed")
         if source_hashes != {name: digest((ROOT / name).read_bytes()) for name in SOURCE_FILES}:
-            raise AssertionError("Audit source changed during measurement; rerun after edits finish")
-        report = {"schema_version": 1, "audit_kind": "offline_identity_only", "measured_at": now.isoformat(),
-            "baseline_ref": BASELINE, "manifest_sha256": digest(manifest_bytes),
+            raise AssertionError(
+                "Audit source changed during measurement; rerun after edits finish"
+            )
+        report = {
+            "schema_version": 1,
+            "audit_kind": "offline_identity_only",
+            "measured_at": now.isoformat(),
+            "baseline_ref": BASELINE,
+            "manifest_sha256": digest(manifest_bytes),
             "raw_evidence_directory": str(raw_root.resolve()),
             "comparison": "Current original observation_identity plus unchanged package resolver versus new observation_identities plus the same resolver, on identical raw-record reconstruction. This is not a historical code checkout or VEX corpus comparison.",
-            "environment": {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-                            "platform": platform.platform(), "database": "disposable in-memory SQLite",
-                            "network": "blocked", "resolver_version": RESOLVER_VERSION},
+            "environment": {
+                "python": platform.python_version(),
+                "sqlite": sqlite3.sqlite_version,
+                "platform": platform.platform(),
+                "database": "disposable in-memory SQLite",
+                "network": "blocked",
+                "resolver_version": RESOLVER_VERSION,
+            },
             "source_sha256": source_hashes,
             "inputs": provenance,
-            "real_scans": {"raw_files_verified": sum(len(item["raw_files"]) for item in provenance),
-                "components_retained": components_total, "unique_cve_roots": len(finding_ids),
-                "exact_raw_artifact_and_finding_joins": len(observations), "per_image": image_counts,
+            "real_scans": {
+                "raw_files_verified": sum(len(item["raw_files"]) for item in provenance),
+                "components_retained": components_total,
+                "unique_cve_roots": len(finding_ids),
+                "exact_raw_artifact_and_finding_joins": len(observations),
+                "per_image": image_counts,
                 "baseline": candidate_summary(baseline_identities, baseline_resolutions),
                 "new": candidate_summary(new_identities, new_resolutions),
-                "identities_unchanged": len(observations), "resolver_results_unchanged": len(observations),
+                "identities_unchanged": len(observations),
+                "resolver_results_unchanged": len(observations),
                 "original_records_preserved": original_records_preserved,
                 "complete_identity_sql_statements": complete_queries.get("sql_statements", 0),
-                "complete_identity_sbom_lookups": complete_queries.get("sbom_lookup_statements", 0)},
-            "controlled_perturbation": {"description": "In-memory removal of top-level/scanner-artifact PURL and attached SBOM projection; exact artifact ID retained. Verified capture hash supplied as a controlled consumed-document assertion, not a recovered scan-time sidecar. Image manifest/platform accepted only by current scanner verifier.",
-                "before_sufficient_identity": sum(bool(item["context"]) for item in perturbed_before),
+                "complete_identity_sbom_lookups": complete_queries.get("sbom_lookup_statements", 0),
+            },
+            "controlled_perturbation": {
+                "description": "In-memory removal of top-level/scanner-artifact PURL and attached SBOM projection; exact artifact ID retained. Verified capture hash supplied as a controlled consumed-document assertion, not a recovered scan-time sidecar. Image manifest/platform accepted only by current scanner verifier.",
+                "before_sufficient_identity": sum(
+                    bool(item["context"]) for item in perturbed_before
+                ),
                 "after": candidate_summary(recovered, recovered_resolutions),
-                "binding_statuses": dict(sorted(statuses.items())), "binding_reasons": dict(sorted(reasons.items())),
+                "binding_statuses": dict(sorted(statuses.items())),
+                "binding_reasons": dict(sorted(reasons.items())),
                 "matched_context_equals_real_original": len(matched),
-                "matched_candidate_sets_equal_real_original": sum(recovered_resolutions[i]["candidates"] == baseline_resolutions[i]["candidates"] for i in matched),
-                "per_image": {key: dict(sorted(Counter(recovered[i].get("sbom_binding", {}).get("status", "no_lookup")
-                    for i, item in enumerate(observations) if item.execution_id == number).items()))
-                    for number, key in enumerate(PRIMARY, 1)}},
+                "matched_candidate_sets_equal_real_original": sum(
+                    recovered_resolutions[i]["candidates"] == baseline_resolutions[i]["candidates"]
+                    for i in matched
+                ),
+                "per_image": {
+                    key: dict(
+                        sorted(
+                            Counter(
+                                recovered[i].get("sbom_binding", {}).get("status", "no_lookup")
+                                for i, item in enumerate(observations)
+                                if item.execution_id == number
+                            ).items()
+                        )
+                    )
+                    for number, key in enumerate(PRIMARY, 1)
+                },
+            },
             "synthetic_scope_microbenchmark": {
                 "description": "The same real package rows are assigned an artificial execution/image name, synthetic sha256 image-manifest digest and linux/amd64 scope in disposable SQLite. The actual SBOM byte digest and exact package tuples remain unchanged. This is a lookup-mechanism fixture, not verified real-image identity recovery or VEX coverage.",
-                "observations": len(synthetic), "binding_statuses": dict(sorted(synthetic_statuses.items())),
+                "observations": len(synthetic),
+                "binding_statuses": dict(sorted(synthetic_statuses.items())),
                 "binding_reasons": dict(sorted(synthetic_reasons.items())),
                 "matched_context_equals_real_original": len(synthetic_matches),
-                "trusted_applicability_evaluated": False},
-            "performance": {"scope": "identity recovery only; excludes inventory ingest, package resolver, VEX/advisory evaluation and network; warmed same-process repeated runs on a shared host; repeated observations add load, not findings",
-                "lookup_batch": LOOKUP_BATCH, "maximum_rows_per_exact_key": MAX_MATCHES + 1,
-                "sqlite_lookup_plan": plan_details, "workloads": performance},
-            "vex": {"new_corpus_evaluation_performed": False, "new_trusted_applicable_count": None,
-                "new_excluded_count": None, "historical_trusted_applicable_count": 0,
+                "trusted_applicability_evaluated": False,
+            },
+            "performance": {
+                "scope": "identity recovery only; excludes inventory ingest, package resolver, VEX/advisory evaluation and network; warmed same-process repeated runs on a shared host; repeated observations add load, not findings",
+                "lookup_batch": LOOKUP_BATCH,
+                "maximum_rows_per_exact_key": MAX_MATCHES + 1,
+                "sqlite_lookup_plan": plan_details,
+                "workloads": performance,
+            },
+            "vex": {
+                "new_corpus_evaluation_performed": False,
+                "new_trusted_applicable_count": None,
+                "new_excluded_count": None,
+                "historical_trusted_applicable_count": 0,
                 "historical_source": "docs/evidence/authoritative-package-identity/README.md",
-                "limitation": "No imported PostgreSQL VEX corpus available. Identity candidates are not VEX statements. No synthetic VEX was inserted. Legacy captures lack the new scan-time consumed-SBOM sidecar; the perturbation is not production backfill evidence."}}
+                "limitation": "No imported PostgreSQL VEX corpus available. Identity candidates are not VEX statements. No synthetic VEX was inserted. Legacy captures lack the new scan-time consumed-SBOM sidecar; the perturbation is not production backfill evidence.",
+            },
+        }
     engine.dispose()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -115,34 +115,77 @@ def database_coverage(db, now=None):
     from sqlalchemy import select, func, case
     from app.vex_models import VexSource, VexDocument, VexStatement
     from app.intelligence_models import IntelligenceRecord
+
     started = perf_counter()
     now = aware(now or datetime.now(timezone.utc))
     source_rows = list(db.scalars(select(VexSource)))
-    sources = {source.id: {'name': source.name, 'enabled': source.enabled, 'trusted': source.trusted,
-                           'max_age_days': source.max_age_days, 'documents': 0, 'statements': 0,
-                           'supplemental_records': 0, 'statuses': {}, 'versioned_statuses': {}, 'categories': {}}
-               for source in source_rows}
-    for source_id, total, first, last in db.execute(select(VexDocument.source_id, func.count(),
-            func.min(VexDocument.issued_at), func.max(VexDocument.issued_at)).group_by(VexDocument.source_id)):
-        sources[source_id].update(documents=total, earliest_document_issued_at=aware(first).isoformat(),
-                                 latest_document_issued_at=aware(last).isoformat())
-    versioned = (VexStatement.product_id.like('pkg:%') & VexStatement.identity['version'].as_string().is_not(None)
-                 & (VexStatement.identity['version'].as_string() != ''))
+    sources = {
+        source.id: {
+            'name': source.name,
+            'enabled': source.enabled,
+            'trusted': source.trusted,
+            'max_age_days': source.max_age_days,
+            'documents': 0,
+            'statements': 0,
+            'supplemental_records': 0,
+            'statuses': {},
+            'versioned_statuses': {},
+            'categories': {},
+        }
+        for source in source_rows
+    }
+    for source_id, total, first, last in db.execute(
+        select(
+            VexDocument.source_id,
+            func.count(),
+            func.min(VexDocument.issued_at),
+            func.max(VexDocument.issued_at),
+        ).group_by(VexDocument.source_id)
+    ):
+        sources[source_id].update(
+            documents=total,
+            earliest_document_issued_at=aware(first).isoformat(),
+            latest_document_issued_at=aware(last).isoformat(),
+        )
+    versioned = (
+        VexStatement.product_id.like('pkg:%')
+        & VexStatement.identity['version'].as_string().is_not(None)
+        & (VexStatement.identity['version'].as_string() != '')
+    )
     contextual = VexStatement.identity['csaf_product_context'].as_string().is_not(None)
     distributed = VexStatement.identity['distro'].as_string().is_not(None)
-    aggregates = [func.count(), func.count(func.distinct(VexStatement.cve)),
-                  func.count(func.distinct(VexStatement.product_id)),
-                  func.sum(case((versioned, 1), else_=0)),
-                  func.sum(case((versioned & contextual, 1), else_=0)),
-                  func.sum(case((versioned & distributed, 1), else_=0))]
-    fields = ('statements', 'unique_statement_cves', 'unique_statement_product_ids', 'versioned_purl_statements',
-              'versioned_csaf_context_statements', 'versioned_distro_statements')
-    for row in db.execute(select(VexDocument.source_id, *aggregates).join(VexStatement,
-            VexStatement.document_id == VexDocument.id).group_by(VexDocument.source_id)):
+    aggregates = [
+        func.count(),
+        func.count(func.distinct(VexStatement.cve)),
+        func.count(func.distinct(VexStatement.product_id)),
+        func.sum(case((versioned, 1), else_=0)),
+        func.sum(case((versioned & contextual, 1), else_=0)),
+        func.sum(case((versioned & distributed, 1), else_=0)),
+    ]
+    fields = (
+        'statements',
+        'unique_statement_cves',
+        'unique_statement_product_ids',
+        'versioned_purl_statements',
+        'versioned_csaf_context_statements',
+        'versioned_distro_statements',
+    )
+    for row in db.execute(
+        select(VexDocument.source_id, *aggregates)
+        .join(VexStatement, VexStatement.document_id == VexDocument.id)
+        .group_by(VexDocument.source_id)
+    ):
         sources[row[0]].update(zip(fields, (int(value or 0) for value in row[1:])))
-    for source_id, status, total, versioned_total in db.execute(select(VexDocument.source_id, VexStatement.status, func.count(), func.sum(case((versioned, 1), else_=0)))
-            .join(VexStatement, VexStatement.document_id == VexDocument.id)
-            .group_by(VexDocument.source_id, VexStatement.status)):
+    for source_id, status, total, versioned_total in db.execute(
+        select(
+            VexDocument.source_id,
+            VexStatement.status,
+            func.count(),
+            func.sum(case((versioned, 1), else_=0)),
+        )
+        .join(VexStatement, VexStatement.document_id == VexDocument.id)
+        .group_by(VexDocument.source_id, VexStatement.status)
+    ):
         sources[source_id]['statuses'][status] = total
         sources[source_id]['versioned_statuses'][status] = int(versioned_total or 0)
     freshness_started = perf_counter()
@@ -150,37 +193,87 @@ def database_coverage(db, now=None):
     freshness_seconds = perf_counter() - freshness_started
     for source_id, counts in freshness.items():
         sources[source_id].update(counts)
-    pairs = select(VexDocument.source_id, VexStatement.cve, VexStatement.product_id).join(VexStatement,
-        VexStatement.document_id == VexDocument.id).distinct().subquery()
-    for source_id, total in db.execute(select(pairs.c.source_id, func.count()).group_by(pairs.c.source_id)):
+    pairs = (
+        select(VexDocument.source_id, VexStatement.cve, VexStatement.product_id)
+        .join(VexStatement, VexStatement.document_id == VexDocument.id)
+        .distinct()
+        .subquery()
+    )
+    for source_id, total in db.execute(
+        select(pairs.c.source_id, func.count()).group_by(pairs.c.source_id)
+    ):
         sources[source_id]['unique_cve_product_pairs'] = total
-    for row in db.execute(select(IntelligenceRecord.source_id, IntelligenceRecord.kind, func.count(),
-            func.count(func.distinct(IntelligenceRecord.cve)), func.count(func.distinct(IntelligenceRecord.product)))
-            .group_by(IntelligenceRecord.source_id, IntelligenceRecord.kind)):
-        sources[row[0]]['categories'][row[1]] = {'records': row[2], 'unique_cves': row[3], 'unique_product_ids': row[4]}
+    for row in db.execute(
+        select(
+            IntelligenceRecord.source_id,
+            IntelligenceRecord.kind,
+            func.count(),
+            func.count(func.distinct(IntelligenceRecord.cve)),
+            func.count(func.distinct(IntelligenceRecord.product)),
+        ).group_by(IntelligenceRecord.source_id, IntelligenceRecord.kind)
+    ):
+        sources[row[0]]['categories'][row[1]] = {
+            'records': row[2],
+            'unique_cves': row[3],
+            'unique_product_ids': row[4],
+        }
         sources[row[0]]['supplemental_records'] += row[2]
-    source_cves = select(VexDocument.source_id, VexStatement.cve).join(VexStatement, VexStatement.document_id == VexDocument.id).union(select(IntelligenceRecord.source_id, IntelligenceRecord.cve)).subquery()
-    for source_id, total in db.execute(select(source_cves.c.source_id, func.count()).group_by(source_cves.c.source_id)):
+    source_cves = (
+        select(VexDocument.source_id, VexStatement.cve)
+        .join(VexStatement, VexStatement.document_id == VexDocument.id)
+        .union(select(IntelligenceRecord.source_id, IntelligenceRecord.cve))
+        .subquery()
+    )
+    for source_id, total in db.execute(
+        select(source_cves.c.source_id, func.count()).group_by(source_cves.c.source_id)
+    ):
         sources[source_id]['unique_cves_across_all_categories'] = total
     all_cves = select(VexStatement.cve).union(select(IntelligenceRecord.cve)).subquery()
-    all_products = select(VexStatement.product_id.label('product')).union(
-        select(IntelligenceRecord.product.label('product')).where(IntelligenceRecord.product.is_not(None))).subquery()
+    all_products = (
+        select(VexStatement.product_id.label('product'))
+        .union(
+            select(IntelligenceRecord.product.label('product')).where(
+                IntelligenceRecord.product.is_not(None)
+            )
+        )
+        .subquery()
+    )
     global_pairs = select(VexStatement.cve, VexStatement.product_id).distinct().subquery()
     overall = {
         'documents': sum(source['documents'] for source in sources.values()),
         'statements': sum(source['statements'] for source in sources.values()),
         'supplemental_records': sum(source['supplemental_records'] for source in sources.values()),
         'unique_cves_across_all_categories': db.scalar(select(func.count()).select_from(all_cves)),
-        'unique_product_ids_across_all_categories': db.scalar(select(func.count()).select_from(all_products)),
+        'unique_product_ids_across_all_categories': db.scalar(
+            select(func.count()).select_from(all_products)
+        ),
         'unique_vex_cve_product_pairs': db.scalar(select(func.count()).select_from(global_pairs)),
         'unique_vex_cves': db.scalar(select(func.count(func.distinct(VexStatement.cve)))),
-        'unique_vex_product_ids': db.scalar(select(func.count(func.distinct(VexStatement.product_id)))),
-        'statuses': dict(sum((Counter(source['statuses']) for source in sources.values()), Counter())),
-        'versioned_statuses': dict(sum((Counter(source['versioned_statuses']) for source in sources.values()), Counter()))}
-    overall['freshness_identity_eligible_statuses'] = dict(sum(
-        (Counter(source['freshness_identity_eligible_statuses']) for source in sources.values()), Counter()))
-    for field in ('fresh_verified_documents', 'freshness_identity_eligible_statements',
-                  'freshness_identity_eligible_csaf_context_statements', 'freshness_identity_eligible_distro_statements'):
+        'unique_vex_product_ids': db.scalar(
+            select(func.count(func.distinct(VexStatement.product_id)))
+        ),
+        'statuses': dict(
+            sum((Counter(source['statuses']) for source in sources.values()), Counter())
+        ),
+        'versioned_statuses': dict(
+            sum((Counter(source['versioned_statuses']) for source in sources.values()), Counter())
+        ),
+    }
+    overall['freshness_identity_eligible_statuses'] = dict(
+        sum(
+            (
+                Counter(source['freshness_identity_eligible_statuses'])
+                for source in sources.values()
+            ),
+            Counter(),
+        )
+    )
+    for field in (
+        'fresh_verified_documents',
+        'freshness_identity_eligible_statements',
+        'freshness_identity_eligible_csaf_context_statements',
+        'freshness_identity_eligible_distro_statements',
+    ):
         overall[field] = sum(source[field] for source in sources.values())
     for field in fields[3:]:
         overall[field] = sum(source.get(field, 0) for source in sources.values())
@@ -188,9 +281,15 @@ def database_coverage(db, now=None):
     # rows never enter Python. Package names are decoded as structured parts.
     package_sets = {source_id: set() for source_id in sources}
     unparsed = Counter()
-    products = select(VexDocument.source_id, VexStatement.product_id.label('product')).join(VexStatement,
-        VexStatement.document_id == VexDocument.id).union(select(IntelligenceRecord.source_id,
-        IntelligenceRecord.product.label('product')).where(IntelligenceRecord.product.is_not(None)))
+    products = (
+        select(VexDocument.source_id, VexStatement.product_id.label('product'))
+        .join(VexStatement, VexStatement.document_id == VexDocument.id)
+        .union(
+            select(IntelligenceRecord.source_id, IntelligenceRecord.product.label('product')).where(
+                IntelligenceRecord.product.is_not(None)
+            )
+        )
+    )
     for source_id, product in db.execute(products.execution_options(yield_per=1000)):
         name = package_name(product)
         if name is not None:
@@ -201,16 +300,22 @@ def database_coverage(db, now=None):
         source['unique_package_names'] = len(package_sets[source_id])
         source['non_purl_product_ids'] = unparsed[source_id]
     overall['unique_package_names'] = len(set().union(*package_sets.values()))
-    return {'scope': 'All immutable rows currently stored in this database, including historical revisions; not a claim of current package membership or applicability.',
-            'definitions': {
-                'unique_cve_product_pairs': 'Distinct CVE + exact product_id; repeated CVE/USN applicability rows collapse, but differing required CSAF contexts share a pair.',
-                'unique_package_names': 'Distinct parsed (PURL type, decoded namespace components, decoded name); excludes version, qualifiers and subpath. Supplemental embedded JSON package names without a normalized product PURL are not counted.',
-                'versioned_purl_statements': 'Rows with a PURL and explicit nonempty version. These require an exact observed identity and any distro/CSAF product context; this count is not fresh applicable matches.',
-                'freshness_identity_eligible_statements': 'Retained versioned-PURL rows with currently enabled/trusted source authority, current TLS host or signature-key verification, nonwithdrawn document, and original issued_at <= as_of < issued_at + source max_age_days. Historical revisions may overlap. These are row preconditions, NOT unique resolved applicability or conflict-free matches; an exact observed identity and any required distro/CSAF context remain necessary.',
-                'freshness_identity_eligible_csaf_context_statements': 'Eligible rows whose normalized identity requires exact resolved CSAF containing-product context. Unresolved CSAF products were excluded by normalization; this is not evidence that the scanned package supplied that context.',
-                'fresh_matches': 'Measured separately by real scoped lookup examples at current time; source-as-of diagnostics are explicitly historical.'},
-            'freshness_as_of': now.isoformat(), 'freshness_scan_seconds': freshness_seconds,
-            'totals': overall, 'by_source': list(sources.values()), 'seconds': perf_counter() - started}
+    return {
+        'scope': 'All immutable rows currently stored in this database, including historical revisions; not a claim of current package membership or applicability.',
+        'definitions': {
+            'unique_cve_product_pairs': 'Distinct CVE + exact product_id; repeated CVE/USN applicability rows collapse, but differing required CSAF contexts share a pair.',
+            'unique_package_names': 'Distinct parsed (PURL type, decoded namespace components, decoded name); excludes version, qualifiers and subpath. Supplemental embedded JSON package names without a normalized product PURL are not counted.',
+            'versioned_purl_statements': 'Rows with a PURL and explicit nonempty version. These require an exact observed identity and any distro/CSAF product context; this count is not fresh applicable matches.',
+            'freshness_identity_eligible_statements': 'Retained versioned-PURL rows with currently enabled/trusted source authority, current TLS host or signature-key verification, nonwithdrawn document, and original issued_at <= as_of < issued_at + source max_age_days. Historical revisions may overlap. These are row preconditions, NOT unique resolved applicability or conflict-free matches; an exact observed identity and any required distro/CSAF context remain necessary.',
+            'freshness_identity_eligible_csaf_context_statements': 'Eligible rows whose normalized identity requires exact resolved CSAF containing-product context. Unresolved CSAF products were excluded by normalization; this is not evidence that the scanned package supplied that context.',
+            'fresh_matches': 'Measured separately by real scoped lookup examples at current time; source-as-of diagnostics are explicitly historical.',
+        },
+        'freshness_as_of': now.isoformat(),
+        'freshness_scan_seconds': freshness_seconds,
+        'totals': overall,
+        'by_source': list(sources.values()),
+        'seconds': perf_counter() - started,
+    }
 
 
 FRESH_EXAMPLE_DOCUMENT_LIMIT = 128
