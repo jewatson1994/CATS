@@ -26,7 +26,7 @@ Packaging uses Python's standard library and includes no images by default. Tran
 | Main with HTTPS ingress | [templates/compose.main.yaml](templates/compose.main.yaml) and [main.env.example](templates/main.env.example) |
 | Replica with HTTPS ingress | [templates/compose.replica.yaml](templates/compose.replica.yaml) and [replica.env.example](templates/replica.env.example) |
 | Local main stack using HTTP | [templates/compose.local.yaml](templates/compose.local.yaml) and [local.env.example](templates/local.env.example) |
-| Replica behind your own HTTPS ingress | [templates/compose.replica.external-ingress.yaml](templates/compose.replica.external-ingress.yaml) and [replica.external-ingress.env.example](templates/replica.external-ingress.env.example) |
+| Replica behind your own HTTPS ingress | [templates/compose.replica.external-ingress.yaml](templates/compose.replica.external-ingress.yaml) and [replica.env.example](templates/replica.env.example) |
 | Dedicated validator sandbox | [templates/compose.validator.yaml](templates/compose.validator.yaml) and [validator.env.example](templates/validator.env.example) |
 
 See [template instructions](templates/README.md) for exact commands, certificate paths, environment settings, and upgrade procedures. The optional [local Nginx overlay](templates/compose.local-nginx.yaml) adds HTTPS to the local stack. Keep replica and main deployments separate.
