@@ -1,0 +1,34 @@
+{{- if .Values.ingress.enabled }}
+{{- $portalHost := required "ingress.portalHost is required for HTTPS ingress" .Values.ingress.portalHost }}
+{{- $ociHost := required "ingress.ociHost is required for HTTPS ingress" .Values.ingress.ociHost }}
+{{- if eq $portalHost $ociHost }}{{ fail "Portal and OCI ingress hostnames must differ" }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "cats.fullname" . | quote }}
+  labels:
+    {{- include "cats.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  tls:
+    - hosts: [{{ $portalHost | quote }}, {{ $ociHost | quote }}]
+      secretName: {{ required "ingress.tlsSecret must name the certificate Secret for both hosts" .Values.ingress.tlsSecret | quote }}
+  rules:
+    {{- range $host, $backend := dict $portalHost "portal" $ociHost "oci" }}
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "cats.fullname" $ }}-{{ $backend }}
+                port: {name: http}
+    {{- end }}
+{{- end }}

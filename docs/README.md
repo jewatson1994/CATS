@@ -4,6 +4,7 @@ Start with the [project README](../README.md) for an overview. The guides below 
 
 ## Install and operate
 
+- [Deploy CATS with Helm](../deploy/helm/cats/README.md) covers full and replica installations on Kubernetes, worker node preparation, credentials and persistent storage.
 - [Guided main and replica setup](guided-setup.md): small installer bundles, local images, TLS, registry setup, and offline ingress.
 - [Deployment templates](../templates/README.md): HTTPS main/replica, local development, external-ingress replica, and validator configuration.
 - [Nginx ingress](nginx-ingress.md): hostnames, certificates, and migration.

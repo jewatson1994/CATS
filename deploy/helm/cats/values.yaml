@@ -1,0 +1,81 @@
+# Use separate Helm releases and storage for full and replica installations.
+mode: full
+existingSecret: cats-credentials
+bootstrapUsername: admin
+
+image:
+  # A complete image reference overrides the repository and appVersion tag.
+  reference: ""
+  repository: ghcr.io/jewatson1994/cats-tool
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+# Extra scheduling constraints apply to all pods.
+nodeSelector: {}
+
+database:
+  enabled: true
+  image: postgres:16-alpine
+  # An existing PostgreSQL service is required when enabled is false.
+  host: ""
+  port: 5432
+  name: cats
+  username: cats
+  size: 20Gi
+  storageClass: ""
+  resources: {}
+
+# Full mode only. Embedded intelligence uses a separate PostgreSQL database.
+intelligenceDatabase:
+  enabled: true
+  image: postgres:16-alpine
+  host: ""
+  port: 5432
+  name: cats_intelligence
+  username: cats_intelligence
+  size: 64Gi
+  storageClass: ""
+  resources: {}
+
+persistence:
+  # Use a dedicated filesystem that supports POSIX ownership and permissions.
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteMany]
+  size: 100Gi
+
+ingress:
+  enabled: false
+  className: ""
+  portalHost: ""
+  ociHost: ""
+  tlsSecret: ""
+  # Source IPs or dedicated CIDRs of the TLS proxy that rewrites forwarded headers.
+  trustedProxyIPs: []
+  annotations: {}
+
+# Set the public OCI hostname here when providing your own ingress.
+ociHostname: ""
+# Keep enabled for HTTPS. Disable only for a loopback HTTP test.
+secureCookies: true
+# Approved HTTPS GitLab origins or project URLs for deployment discovery.
+discoveryGitlabSources: []
+
+actionWorkers:
+  enabled: true
+  # Relative to the kubelet's seccomp profile directory on each eligible node.
+  seccompProfile: cats/discovery-seccomp.json
+  # On AppArmor nodes, set to the loaded profile name, cats-worker-actions.
+  appArmorProfile: ""
+  nodeSelector: {}
+  # Each concurrent scan needs room for its workspace and an archive.
+  scanConcurrency: 2
+  scanDiskGiB: 20
+  # Optional registry credentials for scan acquisition.
+  registryAuthSecret: ""
+  # Topic scans stay anonymous unless explicitly scoped to registry/repository paths.
+  topicScanRegistryPrefixes: []
+  # An explicit host socket enables the patch broker on dedicated Docker nodes.
+  patchDockerSocket: ""
+
+# Kubernetes resources blocks keyed by component name, e.g. portal or scan-worker.
+workerResources: {}

@@ -1,0 +1,181 @@
+{{- if and (eq .Values.mode "full") .Values.actionWorkers.enabled }}
+{{- $components := list "discovery-worker" "scan-worker" "remediation-worker" }}
+{{- if .Values.actionWorkers.patchDockerSocket }}
+{{- $components = append $components "patch-worker" }}
+{{- end }}
+{{- $selector := mergeOverwrite (deepCopy (default dict .Values.nodeSelector)) (default dict .Values.actionWorkers.nodeSelector) }}
+{{- $podContext := merge (dict "Values" (merge (dict "nodeSelector" $selector) .Values)) . }}
+{{- range $component := $components }}
+{{- $ctx := dict "root" $ "component" $component }}
+{{- $defaults := dict "discovery-worker" (dict "cpu" "1" "memory" "1Gi") "scan-worker" (dict "cpu" "2" "memory" "4Gi") "remediation-worker" (dict "cpu" "1" "memory" "2Gi") }}
+{{- $resources := dict }}
+{{- with get $defaults $component }}
+{{- $resources = dict "limits" . }}
+{{- end }}
+{{- with get ($.Values.workerResources | default dict) $component }}
+{{- $resources = mergeOverwrite $resources . }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cats.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  # A replacement takes over only after the previous broker exits.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/component: {{ $component }}
+  template:
+    metadata:
+      labels:
+        {{- include "cats.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $component }}
+    spec:
+      {{- include "cats.podSpec" $podContext | nindent 6 }}
+      # The pod sandbox reaps orphans if an action supervisor exits early.
+      shareProcessNamespace: true
+      initContainers:
+        {{- include "cats.waitForPortal" $ | nindent 8 }}
+        - name: prepare-scratch
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              chmod 1777 /tmp
+              {{- if eq $component "scan-worker" }}
+              chmod 0711 /var/lib/cats-scan
+              mkdir -p /var/lib/cats-scan/tmp
+              {{- end }}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+            {{- if eq $component "scan-worker" }}
+            - {name: scan-jobs, mountPath: /var/lib/cats-scan}
+            {{- end }}
+        - name: renderer-preflight
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["/opt/cats-venv/bin/python", "-B", "-m", "app.rendering", "--probe"]
+          securityContext:
+            {{- include "cats.actionSecurity" $ctx | nindent 12 }}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+        {{- if and (eq $component "scan-worker") $.Values.actionWorkers.registryAuthSecret }}
+        - name: registry-preflight
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["/opt/cats-venv/bin/python", "-B", "-m", "app.scan_worker", "--check-registry-auth"]
+          securityContext:
+            {{- include "cats.actionSecurity" $ctx | nindent 12 }}
+          env:
+            {{- include "cats.scanRegistryEnv" $ | nindent 12 }}
+          volumeMounts:
+            - {name: registry-auth, mountPath: /run/cats-scan-control/registry-auth, readOnly: true}
+        {{- end }}
+      containers:
+        - name: {{ $component }}
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          {{- if eq $component "patch-worker" }}
+          command: ["uvicorn", "app.patch_service:app", "--host", "0.0.0.0", "--port", "8010"]
+          ports:
+            - {name: patch, containerPort: 8010}
+          {{- else }}
+          command: ["/opt/cats-venv/bin/python", "-m", "app.{{ $component | replace "-" "_" }}"]
+          {{- end }}
+          securityContext:
+            {{- include "cats.actionSecurity" $ctx | nindent 12 }}
+          env:
+            {{- include "cats.actionEnv" $ctx | nindent 12 }}
+          volumeMounts:
+            {{- include "cats.actionMounts" $ctx | nindent 12 }}
+          readinessProbe:
+            exec:
+              {{- if eq $component "scan-worker" }}
+              command: ["/bin/sh", "-ec", "python -m app.scan_worker --readiness && exec python -m app.rendering --probe"]
+              {{- else if eq $component "patch-worker" }}
+              command:
+                - /bin/sh
+                - -ec
+                - >-
+                  python -m app.rendering --probe &&
+                  exec python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/openapi.json', timeout=3)"
+              {{- else }}
+              command: ["/opt/cats-venv/bin/python", "-m", "app.rendering", "--probe"]
+              {{- end }}
+            periodSeconds: 30
+            timeoutSeconds: 20
+          {{- if eq $component "scan-worker" }}
+          livenessProbe:
+            exec:
+              command: ["/opt/cats-venv/bin/python", "-m", "app.scan_worker", "--healthcheck"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+          {{- end }}
+          {{- with $resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "cats.claim" $ }}
+        - name: scratch
+          {{- if eq $component "scan-worker" }}
+          emptyDir: {medium: Memory, sizeLimit: 512Mi}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if eq $component "scan-worker" }}
+        - name: scan-jobs
+          # Packing and unpacking can temporarily double each active workspace.
+          emptyDir:
+            sizeLimit: {{ mul 2 $.Values.actionWorkers.scanConcurrency $.Values.actionWorkers.scanDiskGiB }}Gi
+        {{- with $.Values.actionWorkers.registryAuthSecret }}
+        - name: registry-auth
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0400
+            items:
+              - {key: .dockerconfigjson, path: config.json}
+        {{- end }}
+        {{- end }}
+        {{- if eq $component "patch-worker" }}
+        - name: docker-socket
+          hostPath:
+            path: {{ $.Values.actionWorkers.patchDockerSocket | quote }}
+            type: Socket
+        {{- end }}
+{{- end }}
+{{- if .Values.actionWorkers.patchDockerSocket }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cats.fullname" . }}-patch-worker
+  labels:
+    {{- include "cats.labels" . | nindent 4 }}
+    app.kubernetes.io/component: patch-worker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/component: patch-worker
+  ports:
+    - {name: patch, port: 8010, targetPort: patch}
+{{- end }}
+{{- end }}

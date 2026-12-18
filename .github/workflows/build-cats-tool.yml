@@ -6,11 +6,18 @@ on:
   pull_request:
     paths:
       - "runtime-agent/**"
+      - "deploy/helm/cats/**"
+      - "deploy/discovery-seccomp.json"
+      - "portal/tests/test_helm_deployment.py"
       - "cats-image/**"
       - "cats-scanner/**"
       - "portal/app/runtime*.py"
       - "portal/tests/test_runtime*.py"
       - "portal/app/embedded_intelligence.py"
+      - "portal/app/native_vex.py"
+      - "portal/app/service_posture.py"
+      - "portal/tests/test_sbom_vex_identity.py"
+      - "portal/tests/test_native_vex_consumers.py"
       - "portal/tests/test_*intelligence*.py"
       - "scripts/build-embedded-intelligence.py"
       - "scripts/embedded_*.py"

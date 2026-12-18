@@ -1,0 +1,136 @@
+{{- $apps := list (dict "name" "portal" "module" "main" "port" 8000 "live" "/health" "ready" "/readyz") (dict "name" "oci" "module" "oci_proxy" "port" 5000 "live" "/healthz" "ready" "/healthz") }}
+{{- if and (eq .Values.mode "full") .Values.actionWorkers.enabled }}
+{{- $apps = append $apps (dict "name" "control" "module" "scan_control" "port" 8001 "live" "/health" "ready" "/health") }}
+{{- end }}
+{{- range $app := $apps }}
+{{- $name := printf "%s-%s" (include "cats.fullname" $) $app.name }}
+{{- $ctx := dict "root" $ "component" $app.name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $app.name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+    app.kubernetes.io/component: {{ $app.name }}
+  ports:
+    - {name: http, port: {{ $app.port }}, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $app.name }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/component: {{ $app.name }}
+  template:
+    metadata:
+      labels:
+        {{- include "cats.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $app.name }}
+    spec:
+      {{- include "cats.podSpec" $ | nindent 6 }}
+      initContainers:
+        {{- if eq $app.name "portal" }}
+        - name: prepare-storage
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["python", "-B", "-c"]
+          args:
+            - |
+              {{- $.Files.Get "files/prepare-storage.py" | nindent 14 }}
+            - {{ $.Values.mode | quote }}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL], add: [CHOWN, DAC_OVERRIDE, FOWNER]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts:
+            - {name: data, mountPath: /storage}
+        {{- if eq $.Values.mode "full" }}
+        - name: intelligence-schema
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["python", "-B", "-m", "app.intelligence_importer", "--schema-only"]
+          env:
+            {{- include "cats.intelligenceEnv" $ | nindent 12 }}
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+        {{- end }}
+        {{- else }}
+        {{- include "cats.waitForPortal" $ | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: {{ $app.name }}
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["uvicorn", "app.{{ $app.module }}:app", "--host", "0.0.0.0", "--port", {{ $app.port | quote }}]
+          {{- if and (ne $app.name "control") $.Values.ingress.trustedProxyIPs }}
+          args: ["--proxy-headers", "--forwarded-allow-ips", {{ join "," $.Values.ingress.trustedProxyIPs | quote }}]
+          {{- else }}
+          args: ["--no-proxy-headers"]
+          {{- end }}
+          env:
+            {{- include "cats.webEnv" $ctx | nindent 12 }}
+          ports:
+            - {name: http, containerPort: {{ $app.port }}}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              {{- if and (eq $.Values.mode "full") (ne $app.name "oci") }}
+              add: [CHOWN, DAC_OVERRIDE, FOWNER]
+              {{- end }}
+            seccompProfile: {type: RuntimeDefault}
+          startupProbe:
+            httpGet: {path: {{ $app.live }}, port: http}
+            periodSeconds: 5
+            failureThreshold: 120
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: {{ $app.ready }}, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            {{- if eq $app.name "portal" }}
+            httpGet: {path: {{ $app.live }}, port: http}
+            {{- else }}
+            tcpSocket: {port: http}
+            {{- end }}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            {{- include "cats.webMounts" $ctx | nindent 12 }}
+          {{- with index $.Values.workerResources $app.name }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "cats.claim" $ }}
+        - name: scratch
+          emptyDir: {}
+{{- end }}

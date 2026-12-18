@@ -4,7 +4,7 @@ from sqlalchemy import select
 from app import native_vex as nv
 from app.findings_sql import get_raw_finding_page
 from app.simplified_queries import group_page, member_page
-from app.models import Execution, FindingObservation, ExceptionRecord
+from app.models import Execution, FindingObservation, ExceptionRecord, Service, ServicePosture
 from test_native_vex import db, setup, enable
 from test_vex_repository import NOW
 
@@ -39,6 +39,22 @@ def test_mixed_groups_only_include_retained_packages_and_unique_members(db):
     assert members['total_items'] == len(members['items']) == 1
     assert members['items'][0]['image_count'] == 2
     assert members['items'][0]['fixed_version'] == '3.0, 4.0'
+
+
+def test_evaluation_invalidates_only_its_service_posture_in_the_same_transaction(db):
+    service, _, _, _ = setup(db)
+    other = Service(name='Unrelated', service_key='unrelated')
+    db.add(other)
+    enable(db)
+
+    def generations():
+        return dict(db.execute(select(ServicePosture.service_id, ServicePosture.data_generation)).all())
+
+    before = generations()
+    nv.evaluate_service(db, service.id, now=NOW)
+    assert generations() == {service.id: before[service.id] + 1, other.id: before[other.id]}
+    db.rollback()
+    assert generations() == before
 
 
 def test_posture_snapshot_cannot_bless_a_concurrent_generation(db, monkeypatch):

@@ -43,6 +43,22 @@ jobs:
           python -m pip install -r ../scripts/requirements-intelligence-build.txt
           python -m pytest -q tests/test_embedded_intelligence_build.py tests/test_intelligence_limits.py \
             tests/test_intelligence_terms.py tests/test_intelligence_release.py tests/test_embedded_vendors.py
+          python -m pytest -q tests/test_sbom_vex_identity.py tests/test_native_vex_consumers.py
+      - name: Verify and package the CATS deployment chart
+        run: |
+          helm lint --strict deploy/helm/cats
+          python -m pytest --noconftest -q portal/tests/test_helm_deployment.py
+          # Only main release builds publish an image under this commit tag.
+          args=()
+          if [[ "${{ inputs.publish }}" == "true" ]]; then
+            args+=(--app-version "$GITHUB_SHA")
+          fi
+          helm package deploy/helm/cats --destination "$RUNNER_TEMP" "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cats-deployment-chart
+          path: ${{ runner.temp }}/cats-*.tgz
+          if-no-files-found: error
       - name: Verify portal enrollment, runtime discovery and release approval
         working-directory: portal
         run: |

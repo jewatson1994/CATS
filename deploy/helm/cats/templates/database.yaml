@@ -1,0 +1,92 @@
+{{- $databases := list (dict "component" "db" "settings" .Values.database "passwordKey" "PGPASSWORD") }}
+{{- if eq .Values.mode "full" }}
+  {{- $databases = append $databases (dict "component" "intel-db" "settings" .Values.intelligenceDatabase "passwordKey" "INTELLIGENCE_DB_PASSWORD") }}
+{{- end }}
+{{- range $database := $databases }}
+{{- $settings := $database.settings }}
+{{- if $settings.enabled }}
+{{- $name := printf "%s-%s" (include "cats.fullname" $) $database.component }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $database.component }}
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+    app.kubernetes.io/component: {{ $database.component }}
+  ports:
+    - name: postgres
+      port: {{ $settings.port }}
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cats.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $database.component }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/component: {{ $database.component }}
+  template:
+    metadata:
+      labels:
+        {{- include "cats.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $database.component }}
+    spec:
+      {{- include "cats.podSpec" $ | nindent 6 }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: {{ $settings.image | quote }}
+          {{- with $settings.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args: ["postgres", "-p", {{ $settings.port | quote }}]
+          ports:
+            - name: postgres
+              containerPort: {{ $settings.port }}
+          env:
+            - name: POSTGRES_DB
+              value: {{ $settings.name | quote }}
+            - name: POSTGRES_USER
+              value: {{ $settings.username | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | quote }}
+                  key: {{ $database.passwordKey }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", {{ $settings.port | quote }}, "-U", {{ $settings.username | quote }}, "-d", {{ $settings.name | quote }}]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $settings.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $settings.size | quote }}
+{{- end }}
+{{- end }}
