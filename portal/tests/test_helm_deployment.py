@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 import pytest
+from sqlalchemy.engine import make_url
 import yaml
 
 
@@ -50,6 +51,91 @@ def test_databases_have_independent_data_and_credentials(full):
         assert claim["metadata"]["name"] == container["volumeMounts"][0]["name"]
         assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
     assert full["PersistentVolumeClaim", "cats-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_database_names_round_trip_through_sqlalchemy(bundled):
+    settings = []
+    databases = [
+        ("database", "cats-db", "DATABASE_URL", "cats+data-1"),
+        ("intelligenceDatabase", "cats-intel-db", "INTELLIGENCE_DATABASE_URL", "intel+data.v2"),
+    ]
+    username = "user+reader@site name"
+    for key, service, _, name in databases:
+        settings.extend([f"{key}.name={name}", f"{key}.username={username}"])
+        if not bundled:
+            settings.extend([f"{key}.enabled=false", f"{key}.host={service}.example.test"])
+    manifests = render(*settings)
+    for _, service, variable, name in databases:
+        url = make_url(environment(pod(manifests, "cats-portal")["containers"][0])[variable]["value"])
+        assert url.host == (service if bundled else f"{service}.example.test")
+        assert url.database == name and url.username == username and url.password is None
+        if bundled:
+            postgres, = manifests["StatefulSet", service]["spec"]["template"]["spec"]["containers"]
+            assert environment(postgres)["POSTGRES_DB"]["value"] == url.database
+            assert environment(postgres)["POSTGRES_USER"]["value"] == url.username
+
+
+@pytest.mark.parametrize("settings, field", [
+    (["database.name=cats?query=1"], "database"),
+    (["intelligenceDatabase.enabled=false", "intelligenceDatabase.host=intel.example.test",
+      "intelligenceDatabase.name=bad@name"], "intelligenceDatabase"),
+    (["actionWorkers.scanDiskGiB=0"], "scanDiskGiB"),
+    (["actionWorkers.scanConcurrency=-1"], "scanConcurrency"),
+    (["actionWorkers.topicScanRegistryPrefixes[0]=registry.example/team"], "registryAuthSecret"),
+    (["actionWorkers.registryAuthSecret=private", "actionWorkers.topicScanRegistryPrefixes[0]=registry.example/*"],
+     "topicScanRegistryPrefixes"),
+    (["actionWorkers.registryAuthSecret=private", "actionWorkers.topicScanRegistryPrefixes[0]=registry.example/repo:tag"],
+     "topicScanRegistryPrefixes"),
+    (["actionWorkers.registryAuthSecret=private", "actionWorkers.topicScanRegistryPrefixes[0]=team/repo"],
+     "topicScanRegistryPrefixes"),
+])
+def test_invalid_chart_settings_fail_before_deployment(settings, field):
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        render(*settings)
+    assert field in error.value.stderr
+
+
+@pytest.mark.parametrize("settings, concurrency, disk_gib", [
+    ([], 2, 20),
+    (["actionWorkers.scanConcurrency=3", "actionWorkers.scanDiskGiB=12"], 3, 12),
+])
+def test_shared_scan_space_and_transfer_limits(full, settings, concurrency, disk_gib):
+    manifests = render(*settings) if settings else full
+    spec = pod(manifests, "cats-scan-worker")
+    assert environment(spec["containers"][0])["CATS_SCAN_CONCURRENCY"]["value"] == str(concurrency)
+    jobs, = [v for v in spec["volumes"] if v["name"] == "scan-jobs"]
+    assert jobs["emptyDir"]["sizeLimit"] == f"{2 * concurrency * disk_gib}Gi"
+    for name in ("cats-portal", "cats-control", "cats-scan-worker", "cats-polling-worker"):
+        container, = pod(manifests, name)["containers"]
+        assert environment(container)["CATS_SCAN_DISK_BYTES"]["value"] == str(disk_gib * 1024**3)
+
+
+def test_topic_registry_access_is_explicit_and_scoped_to_scanner(full):
+    key = "CATS_TOPIC_SCAN_REGISTRY_PREFIXES"
+    secret = "actionWorkers.registryAuthSecret=private"
+    for manifests in (full, render(secret)):
+        assert key not in environment(pod(manifests, "cats-scan-worker")["containers"][0])
+
+    prefixes = ["registry.example/team-a", "registry.internal:5000/platform/payments"]
+    manifests = render(secret, *[f"actionWorkers.topicScanRegistryPrefixes[{i}]={p}" for i, p in enumerate(prefixes)])
+    spec = pod(manifests, "cats-scan-worker")
+    volume, = [v for v in spec["volumes"] if v["name"] == "registry-auth"]
+    assert volume["secret"] == {"secretName": "private", "defaultMode": 0o400,
+                                "items": [{"key": ".dockerconfigjson", "path": "config.json"}]}
+    preflight, = [c for c in spec["initContainers"] if c["name"] == "registry-preflight"]
+    assert "--check-registry-auth" in preflight["command"]
+    for container in [preflight, *spec["containers"]]:
+        env = environment(container)
+        assert env[key]["value"] == ",".join(prefixes)
+        mount, = [m for m in container["volumeMounts"] if m["name"] == "registry-auth"]
+        assert mount["readOnly"] and mount["mountPath"] == env["DOCKER_CONFIG"]["value"]
+    for (kind, name), obj in manifests.items():
+        if kind in {"Deployment", "Job", "StatefulSet"} and name != "cats-scan-worker":
+            other = obj["spec"]["template"]["spec"]
+            assert all(v.get("secret", {}).get("secretName") != "private" for v in other.get("volumes", []))
+            for container in other.get("initContainers", []) + other["containers"]:
+                assert key not in {entry["name"] for entry in container.get("env", [])}
 
 
 def test_scanner_uses_private_control_and_discovery_reads_portal_uploads(full):

@@ -95,7 +95,7 @@
     "actionWorkers": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "scanConcurrency", "scanDiskGiB"],
       "properties": {
         "enabled": { "type": "boolean" },
         "seccompProfile": {
@@ -104,8 +104,28 @@
         },
         "appArmorProfile": { "type": "string" },
         "nodeSelector": { "$ref": "#/definitions/stringMap" },
+        "scanConcurrency": { "type": "integer", "minimum": 1 },
+        "scanDiskGiB": { "type": "integer", "minimum": 1 },
         "registryAuthSecret": { "$ref": "#/definitions/optionalDnsName" },
+        "topicScanRegistryPrefixes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\\[[0-9A-Fa-f:]+\\])(:[0-9]{1,5})?(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)+/?$",
+            "anyOf": [{ "pattern": "^[^/]*[.:]" }, { "pattern": "^localhost/" }]
+          }
+        },
         "patchDockerSocket": { "type": "string", "pattern": "^$|^/.+$" }
+      },
+      "if": {
+        "required": ["topicScanRegistryPrefixes"],
+        "properties": { "topicScanRegistryPrefixes": { "minItems": 1 } }
+      },
+      "then": {
+        "required": ["registryAuthSecret"],
+        "properties": { "registryAuthSecret": { "minLength": 1 } }
       }
     },
     "workerResources": {
@@ -169,7 +189,11 @@
         "image": { "$ref": "#/definitions/nonemptyString" },
         "host": { "type": "string" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "name": { "$ref": "#/definitions/nonemptyString" },
+        "name": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[A-Za-z0-9_.+~-]+$"
+        },
         "username": { "$ref": "#/definitions/nonemptyString" },
         "size": { "$ref": "#/definitions/quantity" },
         "storageClass": { "$ref": "#/definitions/optionalDnsName" },

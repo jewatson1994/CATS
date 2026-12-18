@@ -28,6 +28,14 @@ capabilities:
 {{- end }}
 {{- end }}
 
+{{- define "cats.scanRegistryEnv" -}}
+- {name: DOCKER_CONFIG, value: /run/cats-scan-control/registry-auth}
+{{- with .Values.actionWorkers.topicScanRegistryPrefixes }}
+- name: CATS_TOPIC_SCAN_REGISTRY_PREFIXES
+  value: {{ join "," . | quote }}
+{{- end }}
+{{- end }}
+
 {{- define "cats.actionEnv" -}}
 - name: PYTHONDONTWRITEBYTECODE
   value: "1"
@@ -40,9 +48,10 @@ capabilities:
 - {name: TMPDIR, value: /var/lib/cats-scan/tmp}
 - {name: CATS_SCAN_SCANNER_UID, value: "10002"}
 - {name: CATS_SCAN_SCANNER_GID, value: "10002"}
-- {name: CATS_SCAN_DISK_BYTES, value: "21474836480"}
+- {name: CATS_SCAN_CONCURRENCY, value: {{ .root.Values.actionWorkers.scanConcurrency | quote }}}
+{{ include "cats.scanDiskEnv" .root }}
+{{ include "cats.scanRegistryEnv" .root }}
 - {name: CATS_IMAGE_SOURCE, value: daemonless}
-- {name: DOCKER_CONFIG, value: /run/cats-scan-control/registry-auth}
 - {name: HELM_ALLOW_NETWORK, value: "false"}
 {{- end }}
 {{- if or (eq .component "discovery-worker") (eq .component "remediation-worker") }}

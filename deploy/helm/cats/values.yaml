@@ -67,8 +67,13 @@ actionWorkers:
   # On AppArmor nodes, set to the loaded profile name, cats-worker-actions.
   appArmorProfile: ""
   nodeSelector: {}
+  # Each concurrent scan needs room for its workspace and an archive.
+  scanConcurrency: 2
+  scanDiskGiB: 20
   # Optional registry credentials for scan acquisition.
   registryAuthSecret: ""
+  # Topic scans stay anonymous unless explicitly scoped to registry/repository paths.
+  topicScanRegistryPrefixes: []
   # An explicit host socket enables the patch broker on dedicated Docker nodes.
   patchDockerSocket: ""
 

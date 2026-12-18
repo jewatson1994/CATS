@@ -38,6 +38,7 @@
 - {name: CATS_DISCOVERY_GITLAB_SOURCES, value: {{ toJson $root.Values.discoveryGitlabSources | quote }}}
 - {name: CATS_DISCOVERY_UPLOAD_ROOT, value: /data/discovery-uploads}
 - {name: CATS_PUBLIC_JOB_ROOT, value: /tmp/cats-public-jobs}
+{{ include "cats.scanDiskEnv" $root }}
 - {name: CATS_SCAN_QUEUE_CAPACITY, value: "100"}
 - {name: CATS_PUBLIC_MAX_IMAGES, value: "50"}
 - {name: INTELLIGENCE_DB_POOL_SIZE, value: "2"}

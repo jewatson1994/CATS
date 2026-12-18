@@ -26,6 +26,7 @@
 - {name: CATS_DISCOVERY_RENDER_CACHE_DIR, value: /data/discovery-render-cache}
 - {name: CATS_EXPORT_JOB_ROOT, value: /data/export-jobs}
 - {name: CATS_PUBLIC_JOB_ROOT, value: /tmp/cats-public-jobs}
+{{ include "cats.scanDiskEnv" $root }}
 {{- if $root.Values.actionWorkers.enabled }}
 {{ include "cats.secretEnv" (dict "root" $root "key" "CATS_SCAN_WORKER_TOKEN") }}
 {{- end }}

@@ -73,6 +73,18 @@ spec:
             {{- include "cats.actionSecurity" $ctx | nindent 12 }}
           volumeMounts:
             - {name: scratch, mountPath: /tmp}
+        {{- if and (eq $component "scan-worker") $.Values.actionWorkers.registryAuthSecret }}
+        - name: registry-preflight
+          image: {{ include "cats.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["/opt/cats-venv/bin/python", "-B", "-m", "app.scan_worker", "--check-registry-auth"]
+          securityContext:
+            {{- include "cats.actionSecurity" $ctx | nindent 12 }}
+          env:
+            {{- include "cats.scanRegistryEnv" $ | nindent 12 }}
+          volumeMounts:
+            - {name: registry-auth, mountPath: /run/cats-scan-control/registry-auth, readOnly: true}
+        {{- end }}
       containers:
         - name: {{ $component }}
           image: {{ include "cats.image" $ | quote }}
@@ -130,7 +142,9 @@ spec:
           {{- end }}
         {{- if eq $component "scan-worker" }}
         - name: scan-jobs
-          emptyDir: {sizeLimit: 20Gi}
+          # Packing and unpacking can temporarily double each active workspace.
+          emptyDir:
+            sizeLimit: {{ mul 2 $.Values.actionWorkers.scanConcurrency $.Values.actionWorkers.scanDiskGiB }}Gi
         {{- with $.Values.actionWorkers.registryAuthSecret }}
         - name: registry-auth
           secret:

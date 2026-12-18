@@ -45,7 +45,14 @@ imagePullSecrets:
 {{- else -}}
 {{- $host = required (printf "Set %s.host when the bundled database is disabled" .key) $host -}}
 {{- end -}}
-{{ printf "postgresql+psycopg://%s@%s:%d/%s" (urlquery .settings.username | replace "+" "%20") $host (int .settings.port) (urlquery .settings.name | replace "+" "%20") }}
+{{- /* SQLAlchemy decodes the username but treats the database path literally.
+       The schema limits the latter to characters safe in an unescaped path. */ -}}
+{{ printf "postgresql+psycopg://%s@%s:%d/%s" (urlquery .settings.username | replace "+" "%20") $host (int .settings.port) .settings.name }}
+{{- end -}}
+
+{{- define "cats.scanDiskEnv" -}}
+- name: CATS_SCAN_DISK_BYTES
+  value: {{ mul .Values.actionWorkers.scanDiskGiB 1073741824 | quote }}
 {{- end -}}
 
 {{- define "cats.secretEnv" -}}

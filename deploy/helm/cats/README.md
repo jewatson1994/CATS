@@ -6,7 +6,7 @@ Install this chart once per CATS instance. The default `full` mode runs the port
 
 - Use Kubernetes 1.31 or newer with Linux amd64 nodes and Helm 3.17 or newer. The chart pulls `ghcr.io/jewatson1994/cats-tool` at the commit tag in `Chart.yaml`. To use a locally built or mirrored full image, set `image.reference` to its tag or digest. For private images, set `imagePullSecrets` to a list of Secret name objects. [Build the full image from source](../../../README.md#build-from-source)
 - Provision a POSIX filesystem that supports ownership changes and concurrent writes across pods. Defaults are a 100 GiB ReadWriteMany claim for CATS, 20 GiB ReadWriteOnce for PostgreSQL and, in full mode, 64 GiB ReadWriteOnce for intelligence PostgreSQL. Select appropriate storage classes or supply a dedicated bound application claim with `persistence.existingClaim`. A single-node installation can use `persistence.accessModes: [ReadWriteOnce]` with all pods pinned to that node via `nodeSelector`.
-- For full mode with action workers, prepare eligible nodes as described below. Use a CNI that enforces NetworkPolicy to restrict access to scan control and the optional patch broker. Reserve node disk space for the release image and temporary scans. The scan worker's scratch limit is 20 GiB.
+- For full mode with action workers, prepare eligible nodes as described below. Use a CNI that enforces NetworkPolicy to restrict access to scan control and the optional patch broker.
 - Size nodes for the worker limits or set explicit CPU and memory requests in `workerResources`. Kubernetes uses a container's limit as its request when that request is omitted. For example, the polling worker defaults to 1 CPU and 4 GiB.
 
 ### Full-mode worker nodes
@@ -27,7 +27,27 @@ sudo install -m 0644 deploy/cats-worker-actions.apparmor /etc/apparmor.d/cats-wo
 sudo apparmor_parser --replace /etc/apparmor.d/cats-worker-actions
 ```
 
-A replica needs no worker profiles. A full deployment with `actionWorkers.enabled: false` runs the portal and background services with discovery, scanning, remediation and patch processing unavailable. Docker-backed patching is opt-in. Set `actionWorkers.patchDockerSocket` to the host Docker socket path only on dedicated Docker nodes and constrain the action workers to those nodes. Access to this socket grants the patch broker control over that daemon. For private registry scans, `actionWorkers.registryAuthSecret` accepts a `kubernetes.io/dockerconfigjson` Secret in the release namespace.
+A replica needs no worker profiles. A full deployment with `actionWorkers.enabled: false` runs the portal and background services with discovery, scanning, remediation and patch processing unavailable. Docker-backed patching is opt-in. Set `actionWorkers.patchDockerSocket` to the host Docker socket path only on dedicated Docker nodes and constrain the action workers to those nodes. Access to this socket grants the patch broker control over that daemon.
+
+### Scan storage
+
+By default each worker runs up to two scans at once (`actionWorkers.scanConcurrency`). Each scan has a 20 GiB workspace and transfer budget (`actionWorkers.scanDiskGiB`). The portal, polling worker, control service and scan worker use the same per-scan limit. The worker's shared `emptyDir` allows **80 GiB** by default, enough for a workspace and a temporary archive for each active scan. The limit scales as twice the concurrency times the per-scan budget.
+
+Plan for this space on the worker node in addition to the release image and logs. Kubernetes reserves no disk space from an `emptyDir` limit alone. Use `workerResources.scan-worker.requests.ephemeral-storage` to reserve local disk for scheduling. Leave room on the application claim for inputs, result transfers and retained evidence.
+
+### Private registry scans
+
+Set `actionWorkers.registryAuthSecret` to the name of a `kubernetes.io/dockerconfigjson` Secret in the release namespace. Use credentials limited to pulling the repositories you intend to scan. The scan worker checks the mounted configuration at startup. Topic image scans remain anonymous until you also set explicit registry and repository prefixes.
+
+```yaml
+actionWorkers:
+  registryAuthSecret: scan-registry-pulls
+  topicScanRegistryPrefixes:
+    - registry.example.com/team-a
+    - registry.internal:5000/platform/payments
+```
+
+The chart passes these prefixes to the scan worker as `CATS_TOPIC_SCAN_REGISTRY_PREFIXES`. Each covers that repository and its descendants. Omit schemes, tags, digests and wildcards. If any image from a registry falls outside the allowed prefixes, the worker pulls all images from that registry anonymously for that topic scan. [Topic scan credential rules](../../../docs/discovery-workflow.md)
 
 ## Create credentials
 
@@ -98,7 +118,9 @@ For a replica, create its credentials in its own namespace, set its own hostname
 
 ## Storage and upgrades
 
-To use managed PostgreSQL, provision the operational database and a separate intelligence database for full mode. For each external database, set `enabled: false`, `host`, `port`, `name` and `username` under `database` or `intelligenceDatabase`, and set the corresponding password in the release Secret. The database users need to create and migrate their respective tables. Database credentials travel separately from the connection URL.
+To use managed PostgreSQL, provision the operational database and a separate intelligence database for full mode. For each external database, set `enabled: false`, `host`, `port`, `name` and `username` under `database` or `intelligenceDatabase`, and set the corresponding password in the release Secret. The database users need to create and migrate their respective tables. Passwords travel separately from the connection URL.
+
+For both bundled and external PostgreSQL, use 1–63 ASCII letters, digits or characters from `_.+~-` for `database.name` and `intelligenceDatabase.name`. Enter names literally, including any `+`. SQLAlchemy reads the database path literally, so the chart rejects names that require URL escaping. Enter usernames literally as well. The chart encodes them separately.
 
 Keep the release name, namespace, claim and Secret stable. The portal prepares the filesystem on first start and preserves refreshed scanner data on subsequent starts. A Helm upgrade reruns the intelligence import in full mode. Run the same install command with the desired image and values. The chart-created application PVC and StatefulSet data claims survive a normal Helm uninstall. To adopt an existing application claim, set `persistence.existingClaim`. Back up and restore the databases, application filesystem and encryption key together.
 
