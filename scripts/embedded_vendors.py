@@ -15,6 +15,9 @@ LICENSE_URL = 'https://creativecommons.org/licenses/by/4.0/legalcode.txt'
 LICENSE_SHA256 = '9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411'
 LICENSE_NOTICE = 'CSAF 2.0 data is provided by SUSE under the Creative Commons License 4.0 with Attribution (CC-BY-4.0).'
 PATH_PATTERN = re.compile(r'20\d{2}/cve-\d{4}-\d{4,}\.json\Z')
+# SUSE has listed short, invalid CVE serials in both publisher indexes.
+# Count them for review. Never repair, request or import them.
+SHORT_SERIAL = re.compile(r'20[0-9]{2}/cve-[0-9]{4}-[0-9]{1,3}\.json\Z')
 TIME_PATTERN = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z')
 MAX_INPUT_BYTES = 32 * 1024 * 1024
 MAX_ACQUIRED_BYTES = 2 * 1024 * 1024 * 1024
@@ -39,13 +42,27 @@ def bounded_text(path):
     return path.read_text(encoding='utf-8')
 
 
+def validated_index(text):
+    rows = text.splitlines()
+    if len(rows) > 200000:
+        raise ValueError('Invalid or oversized SUSE VEX index')
+    paths = set()
+    skipped = 0
+    for path in rows:
+        if PATH_PATTERN.fullmatch(path):
+            paths.add(path)
+        elif SHORT_SERIAL.fullmatch(path):
+            skipped += 1
+        else:
+            raise ValueError('Invalid or oversized SUSE VEX index')
+    return paths, skipped
+
+
 def select_paths(index_text, changes_text, directories, max_documents):
     """Cross-check both official indexes against live directories, deterministically."""
     if type(max_documents) is not int or not 1 <= max_documents <= 10000:
         raise ValueError('SUSE document limit must be between 1 and 10000')
-    paths = set(index_text.splitlines())
-    if len(paths) > 200000 or any(not PATH_PATTERN.fullmatch(path) for path in paths):
-        raise ValueError('Invalid or oversized SUSE VEX index')
+    paths, skipped = validated_index(index_text)
     existing = set()
     for year, text in directories.items():
         if not re.fullmatch(r'20\d{2}', year):
@@ -53,17 +70,24 @@ def select_paths(index_text, changes_text, directories, max_documents):
         existing.update(year + '/' + name for name in re.findall(r'href="(cve-\d{4}-\d{4,}\.json)"', text))
     updates = {}
     changes_count = 0
+    skipped_changes = 0
     for row in csv.reader(changes_text.splitlines()):
         changes_count += 1
-        if changes_count > 400000 or len(row) != 2 or not PATH_PATTERN.fullmatch(row[0]) or not TIME_PATTERN.fullmatch(row[1]):
+        if changes_count > 400000 or len(row) != 2 or not TIME_PATTERN.fullmatch(row[1]):
             raise ValueError('Invalid or oversized SUSE change index')
         path, modified = row
+        if SHORT_SERIAL.fullmatch(path):
+            skipped_changes += 1
+            continue
+        if not PATH_PATTERN.fullmatch(path):
+            raise ValueError('Invalid or oversized SUSE change index')
         if path in paths and path in existing:
             updates[path] = max(modified, updates.get(path, ''))
     selected = sorted(updates, key=lambda path: (updates[path], path), reverse=True)[:max_documents]
     if not selected:
         raise ValueError('SUSE selection contains no available indexed documents')
     return selected, dict(index_documents=len(paths), directory_documents=len(existing), change_index_entries=changes_count,
+                          excluded_short_cve_serials=skipped, excluded_short_cve_change_rows=skipped_changes,
                           eligible_documents=len(updates), selected_documents=len(selected),
                           index_missing_from_directories=len(paths - existing),
                           not_selected_document_limit=max(0, len(updates) - len(selected)))
@@ -84,9 +108,7 @@ def prepare_vendor_sources(acquire, *, max_documents=2048, max_canonical_bytes=1
         raise ValueError('SUSE CC-BY-4.0 license changed; review required')
     index_text = bounded_text(index)
     # Validate paths before they may influence URLs or local acquisition names.
-    paths = index_text.splitlines()
-    if len(paths) > 200000 or any(not PATH_PATTERN.fullmatch(path) for path in paths):
-        raise ValueError('Invalid or oversized SUSE VEX index')
+    paths, _ = validated_index(index_text)
     years = sorted({path.split('/')[0] for path in paths})
     if len(years) > 30:
         raise ValueError('Too many SUSE VEX directories')

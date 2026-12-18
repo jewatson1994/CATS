@@ -38,7 +38,7 @@ jobs:
         run: |
           python -m pip install -r ../scripts/requirements-intelligence-build.txt
           python -m pytest -q tests/test_embedded_intelligence_build.py tests/test_intelligence_limits.py \
-            tests/test_intelligence_terms.py tests/test_intelligence_release.py
+            tests/test_intelligence_terms.py tests/test_intelligence_release.py tests/test_embedded_vendors.py
       - name: Verify portal enrollment, runtime discovery and release approval
         working-directory: portal
         run: |
