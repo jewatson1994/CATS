@@ -6,8 +6,12 @@ Replay checks every cached input against acquisition-lock.json; no network occur
 Whole Ubuntu CVE and USN documents are selected by canonical byte size, never truncated.
 """
 import argparse, base64, collections, gzip, hashlib, json, os, re, shutil, ssl, tarfile, sys, tempfile
+import socket
+import time
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
 from cryptography.hazmat.primitives import serialization
@@ -22,6 +26,11 @@ LICENSE_SHA256 = {
 }
 
 MAX_UBUNTU_MEMBERS = 200000
+# Count directories and unreviewed advisories too. The 2026-10 audit found 782,730 members.
+MAX_GHSA_MEMBERS = 1_500_000
+MAX_INPUT_BYTES = 512 * 1024 * 1024
+MAX_REDHAT_ARCHIVE_BYTES = 1024 * 1024 * 1024
+MAX_ATTEMPTS = 3
 
 
 def strict_object(pairs):
@@ -73,41 +82,105 @@ class ScopedRedirect(HTTPRedirectHandler):
             raise ValueError('Redirect leaves HTTPS publisher scope')
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
+def _retry_delay(error, attempt):
+    delay = 2 ** attempt
+    if isinstance(error, HTTPError):
+        error.close()
+        if error.code not in (408, 429, 500, 502, 503, 504):
+            return None
+        retry_after = (error.headers or {}).get('Retry-After')
+        if retry_after:
+            # Stop rather than retry earlier than requested or wait indefinitely.
+            if not retry_after.isdecimal() or len(retry_after) > 2 or int(retry_after) > 60:
+                return None
+            delay = max(delay, int(retry_after))
+        return delay
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)):
+        return delay
+    if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
+        return delay
+    return None
+
+
+def _download(target, url, limit):
+    source = urlsplit(url)
+    if source.scheme != 'https':
+        raise ValueError('HTTPS required')
+    opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), ScopedRedirect())
+    partial = target.with_suffix(target.suffix + '.part')
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            request = Request(url, headers={'User-Agent': 'CATS-intelligence-release-builder/1'})
+            with opener.open(request, timeout=120) as response:
+                final = urlsplit(response.url)
+                if final.scheme != 'https' or final.hostname != source.hostname:
+                    raise ValueError('Unexpected redirect')
+                if response.status != 200 or response.headers.get('Content-Range') is not None:
+                    raise ValueError('Expected a complete HTTP response')
+                expected = response.headers.get('Content-Length')
+                if expected is not None:
+                    expected = int(expected)
+                    if not 0 <= expected <= limit:
+                        raise ValueError('Input exceeds acquisition byte bound')
+                received = 0
+                with partial.open('wb') as stream:
+                    while block := response.read(1024 * 1024):
+                        received += len(block)
+                        if received > limit or (expected is not None and received > expected):
+                            raise ValueError('Input exceeds acquisition byte bound')
+                        stream.write(block)
+                # read(size) can silently return EOF for a truncated HTTP response.
+                if expected is not None and received < expected:
+                    raise IncompleteRead(b'', expected - received)
+                modified = response.headers.get('Last-Modified')
+            partial.replace(target)
+            return dict(url=url, sha256=sha(target), bytes=received, acquired_at=now(),
+                        tls_verified=True, last_modified=modified)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            delay = _retry_delay(error, attempt)
+            if delay is None or attempt + 1 == MAX_ATTEMPTS:
+                raise
+            print(f'Retrying {target.name} after {type(error).__name__} in {delay}s', flush=True)
+            time.sleep(delay)
+        finally:
+            partial.unlink(missing_ok=True)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--cache',type=Path,required=True);p.add_argument('--private-key',type=Path,required=True)
+    p.add_argument('--cache',type=Path,required=True)
+    mode=p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--private-key',type=Path)
+    mode.add_argument('--prepare-only',action='store_true',help='Stage a fresh, unsigned candidate outside the checkout for isolated CI signing')
     p.add_argument('--output',type=Path,default=Path(__file__).resolve().parents[1]/'portal/app/embedded_intelligence_data')
     p.add_argument('--refresh',action='store_true');p.add_argument('--generate-key',action='store_true')
     p.add_argument('--sequence',type=int,required=True);p.add_argument('--version',required=True)
     p.add_argument('--ubuntu-max-bytes',type=int,default=524288)
     a=p.parse_args()
+    repo=Path(__file__).resolve().parents[1]
+    if a.prepare_only and (not a.refresh or a.generate_key or a.output.exists()
+                           or a.output.resolve().is_relative_to(repo) or a.cache.resolve().is_relative_to(repo)):
+        p.error('--prepare-only requires --refresh, an unused external output and external cache, without --generate-key')
     if not 1024 <= a.ubuntu_max_bytes <= 4*1024*1024:raise ValueError('Ubuntu cap must be between 1 KiB and 4 MiB')
     a.cache.mkdir(parents=True,exist_ok=True);a.output.mkdir(parents=True,exist_ok=True)
     final_output=a.output; a.output=Path(tempfile.mkdtemp(prefix='.intelligence-stage-',dir=final_output.parent))
-    repo=Path(__file__).resolve().parents[1]
     sys.path.insert(0,str(repo/'portal'))
     sys.path.insert(0,str(repo/'scripts'))
     from app.vex_intelligence import _parse
+    from app.embedded_intelligence import MAX_UNCOMPRESSED, MAX_LINE
     from embedded_tar import bounded_tar_open
-    if a.private_key.resolve().is_relative_to(repo):raise ValueError('Private signing key must remain outside repository')
+    if a.private_key and a.private_key.resolve().is_relative_to(repo):raise ValueError('Private signing key must remain outside repository')
     lockpath=a.cache/'acquisition-lock.json'
     lock={'schema':'cats-acquisition-lock/v1','inputs':{}} if a.refresh else strict_json(lockpath.read_bytes())
     if lock.get('schema')!='cats-acquisition-lock/v1' or not isinstance(lock.get('inputs'),dict):raise ValueError('Invalid acquisition lock schema')
     def acquire(name,url):
         target=a.cache/name
+        limit = MAX_REDHAT_ARCHIVE_BYTES if name == 'redhat-vex.tar.zst' else MAX_INPUT_BYTES
         if a.refresh:
-            if urlsplit(url).scheme!='https':raise ValueError('HTTPS required')
-            opener=build_opener(HTTPSHandler(context=ssl.create_default_context()),ScopedRedirect())
-            with opener.open(Request(url,headers={'User-Agent':'CATS-intelligence-release-builder/1'}),timeout=120) as response:
-                if urlsplit(response.url).scheme!='https' or urlsplit(response.url).hostname!=urlsplit(url).hostname:raise ValueError('Unexpected redirect')
-                with target.with_suffix(target.suffix+'.part').open('wb') as f:
-                    received=0
-                    while block:=response.read(1024*1024):
-                        received+=len(block)
-                        if received>512*1024*1024:raise ValueError('Input exceeds acquisition byte bound')
-                        f.write(block)
-                target.with_suffix(target.suffix+'.part').replace(target)
-                lock['inputs'][name]={'url':url,'sha256':sha(target),'bytes':target.stat().st_size,'acquired_at':now(),'tls_verified':True,'last_modified':response.headers.get('Last-Modified')}
+            lock['inputs'][name] = _download(target, url, limit)
+        if target.stat().st_size > limit:
+            raise ValueError('Input exceeds acquisition byte bound')
         info=lock['inputs'][name]
         if info.get('tls_verified') is not True or info['url']!=url or target.stat().st_size!=info['bytes'] or sha(target)!=info['sha256']:raise ValueError('Cached input integrity mismatch: '+name)
         return target,info
@@ -151,7 +224,7 @@ def main():
                 exclusions[record['source']+'_duplicate_records']+=1;return False
             seen.add(identity)
             total+=len(line);largest=max(largest,len(line))
-            if len(line)>8*1024*1024 or total>8*1024*1024*1024:raise ValueError('Release exceeds agreed size bounds')
+            if len(line)>MAX_LINE or total>MAX_UNCOMPRESSED:raise ValueError('Release exceeds agreed size bounds')
             out.write(line);counts[record['source']][record['kind']]+=1
             return True
         with bounded_tar_open(inputs['ubuntu-vex.tar.xz'][0],'r|xz') as archive:
@@ -202,7 +275,7 @@ def main():
         with bounded_tar_open(inputs['ghsa.tar.gz'][0],'r|gz') as archive:
             for member in archive:
                 ghsa_members+=1;ghsa_bytes+=member.size
-                if ghsa_members>500000 or ghsa_bytes>8*1024*1024*1024:raise ValueError('GHSA archive exceeds aggregate bounds')
+                if ghsa_members>MAX_GHSA_MEMBERS or ghsa_bytes>8*1024*1024*1024:raise ValueError('GHSA archive exceeds aggregate bounds')
                 if not member.isfile() or '/advisories/github-reviewed/' not in member.name or not member.name.endswith('.json'):continue
                 if member.size>8*1024*1024:raise ValueError('GHSA member exceeds safety bound')
                 data=strict_json(archive.extractfile(member).read())
@@ -226,18 +299,21 @@ def main():
         a.private_key.parent.mkdir(parents=True,exist_ok=True)
         a.private_key.write_bytes(Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
         os.chmod(a.private_key,0o600)
-    key=serialization.load_pem_private_key(a.private_key.read_bytes(),password=None)
-    if not isinstance(key,Ed25519PrivateKey):raise ValueError('Ed25519 key required')
     (a.output/'ATTRIBUTION.txt').write_text('Contains Canonical Ubuntu vulnerability data and Alpine SecDB under CC-BY-SA-4.0 (https://creativecommons.org/licenses/by-sa/4.0/), GitHub Advisory Database under CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/), and CISA KEV under CC0-1.0. Source URLs, hashes, acquisition dates, selection limits and excluded counts are in manifest.json and acquisition-lock.json. Original VEX object content is preserved; JSON serialization is canonicalized. Supplemental data is reorganized into CVE-keyed records. The included data and its adaptations remain under their respective source licenses. These publishers do not endorse CATS. Full license texts accompany this package.\n',encoding='utf-8')
     with (a.output/'ATTRIBUTION.txt').open('a',encoding='utf-8') as attribution:
         for _,state,_ in adapters:
             attribution.write(state.get('attribution','')+'\n')
         for source_meta in sources[4:]:
             attribution.write(source_meta['name']+' | '+source_meta['license']+' | '+source_meta['url']+'\n')
-    public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
-    if (final_output/'release-key.pem').exists() and (final_output/'release-key.pem').read_bytes()!=public:raise ValueError('Signing key differs from existing release pin; explicit release rotation required')
-    raw=canonical(manifest);(a.output/'manifest.json').write_bytes(raw);(a.output/'manifest.sig').write_bytes(base64.b64encode(key.sign(raw)))
-    (a.output/'release-key.pem').write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
+    raw=canonical(manifest)
+    (a.output/'manifest.json').write_bytes(raw)
+    if not a.prepare_only:
+        key=serialization.load_pem_private_key(a.private_key.read_bytes(),password=None)
+        if not isinstance(key,Ed25519PrivateKey):raise ValueError('Ed25519 key required')
+        public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo)
+        if (final_output/'release-key.pem').exists() and (final_output/'release-key.pem').read_bytes()!=public:raise ValueError('Signing key differs from existing release pin; explicit release rotation required')
+        (a.output/'manifest.sig').write_bytes(base64.b64encode(key.sign(raw)))
+        (a.output/'release-key.pem').write_bytes(public)
     (a.output/'acquisition-lock.json').write_bytes(canonical(lock))
     for item in a.output.iterdir():
         if item.name!='manifest.json':os.replace(item,final_output/item.name)

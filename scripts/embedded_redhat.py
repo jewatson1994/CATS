@@ -30,6 +30,8 @@ def _sha(path):
 
 
 def prepare_sources(acquire):
+    from intelligence_terms import matches_reviewed_terms
+
     index, index_meta = acquire('redhat-archive-latest.txt', BASE_URL + 'archive_latest.txt')
     filename = index.read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'csaf_vex_\d{4}-\d{2}-\d{2}\.tar\.zst', filename):
@@ -42,7 +44,7 @@ def prepare_sources(acquire):
     license_files, license_meta = {}, {}
     for name, url in (('LICENSE-redhat.html', LICENSE_URL), ('LICENSE-redhat-CC-BY-4.0.txt', CC_URL)):
         path, meta = acquire(name, url)
-        if _sha(path) != LICENSE_SHA256[name]:
+        if not matches_reviewed_terms(name, path, LICENSE_SHA256[name]):
             raise ValueError('Upstream license changed; review required: ' + name)
         license_files[name], license_meta[name] = path, meta
     source = dict(id='redhat-vex', name='Red Hat CSAF VEX', url=BASE_URL, acquired_at=archive_meta['acquired_at'],

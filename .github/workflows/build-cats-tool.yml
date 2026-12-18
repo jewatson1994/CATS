@@ -10,6 +10,12 @@ on:
       - "cats-scanner/**"
       - "portal/app/runtime*.py"
       - "portal/tests/test_runtime*.py"
+      - "portal/app/embedded_intelligence.py"
+      - "portal/tests/test_*intelligence*.py"
+      - "scripts/build-embedded-intelligence.py"
+      - "scripts/embedded_*.py"
+      - "scripts/intelligence_terms.py"
+      - "scripts/requirements-intelligence-build.txt"
       - ".github/workflows/**"
       - ".github/scripts/**"
   schedule:

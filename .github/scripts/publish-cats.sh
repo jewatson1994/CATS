@@ -20,7 +20,7 @@ publish_tested_image() {
     "docker://localhost:5000/cats-tool@$CATS_IMAGE_DIGEST" "docker://$IMAGE:$1"
 }
 
-# A nightly refresh can update latest with a new offline vulnerability database.
+# Every serialized main build refreshes intelligence, including same-commit rebuilds.
 # Keep the first successfully published commit image available for pinned installs.
 commit_digest=$(lookup "$IMAGE:$GITHUB_SHA")
 if [[ -z "$commit_digest" ]]; then
@@ -32,15 +32,8 @@ fi
 # A slow or retried older run must not roll back the default image.
 main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
 if [[ "$main_sha" == "$GITHUB_SHA" ]]; then
-  if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-    publish_tested_image latest
-  else
-    latest_digest=$(lookup "$IMAGE:latest")
-    # A retry of the same commit must preserve a newer scheduled refresh.
-    if [[ -z "$latest_digest" ]] || ! jq -e --arg sha "$GITHUB_SHA" '.annotations["org.opencontainers.image.revision"] == $sha' "$work/manifest" >/dev/null; then
-      skopeo copy --all --preserve-digests --retry-times 3 "docker://$IMAGE@$commit_digest" "docker://$IMAGE:latest"
-    fi
-  fi
+  publish_tested_image latest
+  [[ "$(lookup "$IMAGE:latest")" == "$CATS_IMAGE_DIGEST" ]]
 fi
 
 owner=${GITHUB_REPOSITORY_OWNER,,}
