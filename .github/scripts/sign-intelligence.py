@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -62,20 +63,33 @@ def check_candidate(manifest, lock_bytes, sequence, now):
     return vendors
 
 
-def sign(raw, secret, pin):
+def signing_key(secret, pin):
+    if not secret:
+        raise ValueError('Missing release key. Check the workflow_call secret and intelligence-release environment.')
     key = serialization.load_pem_private_key(secret, password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError('Expected Ed25519 signing key')
     public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     if public != pin:
         raise ValueError('Release signing key does not match reviewed public pin')
+    return key
+
+
+def sign(raw, secret, pin):
+    key = signing_key(secret, pin)
     signature = key.sign(raw)
     serialization.load_pem_public_key(pin).verify(signature, raw)
     return base64.b64encode(signature)
 
 
 def main():
-    secret = os.environ.pop('CATS_INTELLIGENCE_SIGNING_KEY').strip().encode()
+    secret = os.environ.pop('CATS_INTELLIGENCE_SIGNING_KEY', '').strip().encode()
+    if sys.argv[1:] == ['--check-key']:
+        signing_key(secret, PIN.read_bytes())
+        print('Release key matches the reviewed pin.')
+        return
+    if sys.argv[1:]:
+        raise ValueError('Unknown arguments')
     stage = Path(os.environ['RUNNER_TEMP']) / 'cats-current'
     raw = (stage / 'manifest.json').read_bytes()
     manifest = json.loads(raw)

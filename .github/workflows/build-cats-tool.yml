@@ -35,6 +35,8 @@ jobs:
     uses: ./.github/workflows/test-and-package-cats.yml
     with:
       publish: true
+    secrets:
+      CATS_INTELLIGENCE_SIGNING_KEY: ${{ secrets.CATS_INTELLIGENCE_SIGNING_KEY }}
     permissions:
       contents: read
       packages: write

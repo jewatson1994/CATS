@@ -53,6 +53,20 @@ def test_fresh_signed_release():
         release.sign(raw, secret, release.PIN.read_bytes())
 
 
+def test_preflight_rejects_missing_secret_and_accepts_matching_key(tmp_path, monkeypatch):
+    key = Ed25519PrivateKey.generate()
+    pin = tmp_path / 'release.pem'
+    pin.write_bytes(key.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo))
+    monkeypatch.setattr(release, 'PIN', pin)
+    monkeypatch.setattr(sys, 'argv', ['sign-intelligence.py', '--check-key'])
+    monkeypatch.setenv('CATS_INTELLIGENCE_SIGNING_KEY', '')
+    with pytest.raises(ValueError, match='Missing release key'):
+        release.main()
+    secret = key.private_bytes(s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncryption())
+    monkeypatch.setenv('CATS_INTELLIGENCE_SIGNING_KEY', secret.decode())
+    release.main()
+
+
 @pytest.mark.parametrize('fault', ['sequence', 'missing', 'empty', 'trust', 'replay', 'cached', 'tls', 'ubuntu', 'suse', 'redhat'])
 def test_fail_closed(fault):
     m, lock = candidate()

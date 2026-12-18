@@ -6,6 +6,10 @@ on:
       publish:
         type: boolean
         default: false
+    secrets:
+      CATS_INTELLIGENCE_SIGNING_KEY:
+        # Test-only calls have no key. Release calls must supply it.
+        required: false
 
 jobs:
   checks:
@@ -68,6 +72,10 @@ jobs:
           version: v3.17.3
       - name: Install release verification dependencies
         run: python -m pip install -r portal/requirements-dev.txt -r scripts/requirements-intelligence-build.txt
+      - name: Check signing identity before downloading publishers' data
+        env:
+          CATS_INTELLIGENCE_SIGNING_KEY: ${{ secrets.CATS_INTELLIGENCE_SIGNING_KEY }}
+        run: python -I .github/scripts/sign-intelligence.py --check-key
       - name: Acquire current VEX and all companion feeds from publishers
         timeout-minutes: 240
         run: |
