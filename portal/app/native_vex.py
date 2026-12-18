@@ -205,8 +205,8 @@ def evaluate_service(db, service_id, *, now=None, check=None):
         'mixed_findings': sum(0 < c[1] < c[0] for c in aggregate.values())}
     if intelligence_token is not None:
         evaluation.summary['intelligence_token'] = intelligence_token
-    from .service_posture import _bump
-    _bump(db.connection(), [service_id])
+    from .service_posture import invalidate_services
+    invalidate_services(db.connection(), [service_id])
     state.evaluation_id = evaluation.id
     db.flush()
     return evaluation
