@@ -15,7 +15,10 @@ from test_oci_compliance import finding, payload
 
 @pytest.mark.parametrize('recovery', ['automatic', 'manual'])
 def test_approved_poam_can_restore_live_pulls_until_its_due_date(project, recovery):
-    s = project
+    exercise_poam_recovery(project, recovery)
+
+
+def exercise_poam_recovery(s, recovery):
     path = f'/v2/{s.routes[s.published]}/'
     identity = s.approvals[s.published]
     with s.sessions() as db:

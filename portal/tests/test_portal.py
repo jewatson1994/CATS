@@ -953,9 +953,46 @@ def test_remediation_feature_defaults_off_and_blocks_backend_without_hiding_hist
         assert db.scalar(select(AuditEvent).where(AuditEvent.action == "remediation.feature_toggled"))
 
 
+def _mock_payments_chart_validation(monkeypatch, portal_main, values_files, candidate):
+    """Render the single-image fixture from the actual baseline and candidate files."""
+    import yaml
+    from app import candidate_worker
+
+    _mock_candidate_worker_verification(monkeypatch, portal_main)
+
+    def render(directory, expected_image):
+        image = yaml.safe_load((directory / "values.yaml").read_text(encoding="utf-8"))["image"]
+        assert image == expected_image
+        template = (directory / "templates/deployment.yaml").read_text(encoding="utf-8")
+        return template.replace("{{ .Values.image }}", image)
+
+    def lint(tool, args, cwd, **kwargs):
+        assert tool == "helm" and args[:2] == ["lint", str(cwd)]
+        assert cwd.name == "baseline"
+        return {"stdout": "Lint passed"}
+
+    def template(chart, *, source_root, values, **kwargs):
+        assert chart == source_root and chart.name == "baseline"
+        assert values == [source_root / name for name in values_files]
+        return {"stdout": render(chart, "registry.internal/payments:1")}
+
+    def fake_static(candidate_dir, _payload, _plan, validation):
+        (candidate_dir / ".cats-rendered.yaml").write_text(render(candidate_dir, candidate), encoding="utf-8")
+        validation["status"] = "PASS"
+        validation["checks"]["trivy_config_rescan"] = {"status": "PASS"}
+        validation["checks"]["vulnerability_rescan"] = {"status": "PASS"}
+        return validation
+
+    monkeypatch.setattr(candidate_worker, "isolated_runner", lint)
+    monkeypatch.setattr(candidate_worker, "helm_template", template)
+    monkeypatch.setattr(portal_main, "_validate_materialized_candidate", fake_static)
+    # Optional chart packaging uses the local Helm executable, independently of worker rendering.
+    original_which = portal_main.shutil.which
+    monkeypatch.setattr(portal_main.shutil, "which", lambda name: None if name == "helm" else original_which(name))
+
+
 def test_remediation_submits_exact_candidate_images_to_remote_validator(monkeypatch):
     from app import main as portal_main
-    _mock_candidate_worker_verification(monkeypatch, portal_main)
     from app.models import PortalSetting
     from app import validator_client
 
@@ -981,35 +1018,11 @@ def test_remediation_submits_exact_candidate_images_to_remote_validator(monkeypa
         db.commit()
 
     candidate = "registry.internal/remediated/payments@sha256:" + "a" * 64
-    from subprocess import CompletedProcess
-    original_which, original_run = portal_main.shutil.which, portal_main.subprocess.run
-    helm_lookups = []
-    def fake_which(binary):
-        if binary != "helm":
-            return original_which(binary)
-        helm_lookups.append(binary)
-        # Each execution renders its baseline before optional chart packaging.
-        return "fixture-baseline-helm" if len(helm_lookups) % 2 else None
-    def fake_baseline_run(command, **kwargs):
-        if command[0] != "fixture-baseline-helm":
-            return original_run(command, **kwargs)
-        assert command[1] in {"lint", "template"}
-        assert any(Path(argument).name == "baseline" for argument in command)
-        baseline = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\nspec:\n  template:\n    spec:\n      containers:\n      - name: payments\n        image: registry.internal/payments:1\n"
-        return CompletedProcess(command, 0, baseline if command[1] == "template" else "Lint passed", "")
-    monkeypatch.setattr(portal_main.shutil, "which", fake_which)
-    monkeypatch.setattr(portal_main.subprocess, "run", fake_baseline_run)
+    _mock_payments_chart_validation(monkeypatch, portal_main, data["helm_values_files"], candidate)
     def fake_patch(_db, _record, _service, plan):
         for image in plan["images"]:
             image.update(candidate=candidate, patch_status="PATCHED", classification="AUTO-REMEDIABLE",
                          remediation_evidence={"sbom": "complete", "trivy": "complete", "dockle": "complete"})
-    def fake_static(candidate_dir, _payload, _plan, validation):
-        (candidate_dir / ".cats-rendered.yaml").write_text(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\nspec:\n  template:\n    spec:\n      containers:\n      - name: payments\n        image: " + candidate + "\n", encoding="utf-8")
-        validation["status"] = "PASS"
-        validation["checks"]["trivy_config_rescan"] = {"status": "PASS"}
-        validation["checks"]["vulnerability_rescan"] = {"status": "PASS"}
-        return validation
     submitted = []
     def fake_validate(_config, package, *, artifact_path, **kwargs):
         from app.deployment_bundle import file_digest, validate_bundle
@@ -1024,7 +1037,6 @@ def test_remediation_submits_exact_candidate_images_to_remote_validator(monkeypa
                 "artifact_digest": package["artifact"]["digest"], "cleanup_status": "COMPLETE",
                 "helm_result": {"install": "PASS", "execution_mode": "HELM", "release_status": "DEPLOYED", "helm_release_verified": True}}
     monkeypatch.setattr(portal_main, "_run_remediation_image_patches", fake_patch)
-    monkeypatch.setattr(portal_main, "_validate_materialized_candidate", fake_static)
     monkeypatch.setattr(validator_client, "validate", fake_validate)
     monkeypatch.setattr(portal_main.validator_management, "select_configuration",
                         lambda _db, _manual, _kind: {"endpoint": "https://validator.internal"})
@@ -1052,7 +1064,6 @@ def test_remediation_submits_exact_candidate_images_to_remote_validator(monkeypa
 
 def test_remediation_bundle_contains_manifest_archive_and_fresh_scan_evidence(monkeypatch):
     from app import main as portal_main
-    _mock_candidate_worker_verification(monkeypatch, portal_main)
     client = new_client()
     client.post("/admin/configuration/remediation", data={"csrf_token": csrf(client), "enabled": "true"})
     data = payload("remediation-bundle", datetime.now(timezone.utc), [])
@@ -1068,23 +1079,7 @@ def test_remediation_bundle_contains_manifest_archive_and_fresh_scan_evidence(mo
     assert client.post("/api/v1/pipeline-results", json=data, headers=pipeline_headers).status_code == 201
     patch_key = "a" * 32
     candidate = "registry.internal/remediated/payments:1"
-    from subprocess import CompletedProcess
-    original_which, original_run = portal_main.shutil.which, portal_main.subprocess.run
-    helm_lookups = []
-    def fake_which(binary):
-        if binary != "helm":
-            return original_which(binary)
-        helm_lookups.append(binary)
-        return "fixture-baseline-helm" if len(helm_lookups) % 2 else None
-    def fake_baseline_run(command, **kwargs):
-        if command[0] != "fixture-baseline-helm":
-            return original_run(command, **kwargs)
-        assert command[1] in {"lint", "template"}
-        assert any(Path(argument).name == "baseline" for argument in command)
-        baseline = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\nspec:\n  template:\n    spec:\n      containers:\n      - name: payments\n        image: registry.internal/payments:1\n"
-        return CompletedProcess(command, 0, baseline if command[1] == "template" else "Lint passed", "")
-    monkeypatch.setattr(portal_main.shutil, "which", fake_which)
-    monkeypatch.setattr(portal_main.subprocess, "run", fake_baseline_run)
+    _mock_payments_chart_validation(monkeypatch, portal_main, data["helm_values_files"], candidate)
     output = portal_main.PATCH_JOB_ROOT / patch_key / "output"
     output.mkdir(parents=True, exist_ok=True)
     from test_deployment_bundle import docker_archive
@@ -1096,15 +1091,7 @@ def test_remediation_bundle_contains_manifest_archive_and_fresh_scan_evidence(mo
             image.update(candidate=candidate, digest="b" * 64, patch_job_id=patch_key,
                          patch_status="PATCHED", classification="AUTO-REMEDIABLE",
                          remediation_evidence={"sbom": "complete", "trivy": "complete", "dockle": "complete"})
-    def fake_static(candidate_dir, _payload, _plan, validation):
-        (candidate_dir / ".cats-rendered.yaml").write_text(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\nspec:\n  template:\n    spec:\n      containers:\n      - name: payments\n        image: " + candidate + "\n", encoding="utf-8")
-        validation["status"] = "PASS"
-        validation["checks"]["trivy_config_rescan"] = {"status": "PASS"}
-        validation["checks"]["vulnerability_rescan"] = {"status": "PASS"}
-        return validation
     monkeypatch.setattr(portal_main, "_run_remediation_image_patches", fake_patch)
-    monkeypatch.setattr(portal_main, "_validate_materialized_candidate", fake_static)
     from remediation_job_helpers import inline_record_worker
     inline_record_worker(monkeypatch)
     response = confirmed_remediation(client)
@@ -2774,14 +2761,16 @@ def test_browser_errors_are_pages_and_api_errors_remain_json(caplog):
         assert page_envelope(browser)["page"] == "boozled"
         assert page_data(browser)["detail"] is None  # Static safe copy belongs to the native error component.
         assert page_data(browser)["home_url"] == "http://testserver/"
-        assert "private failure detail" not in browser.text
-        assert "private failure detail" in caplog.text
-        for internal in ("RuntimeError", "Traceback", "DATABASE_URL", "PIPELINE_API_TOKEN", "sqlite://", "C:\\Users\\"):
-            assert internal not in browser.text
         api = client.get("/api/__test_api_crash", headers={"accept": "application/json"})
         assert api.status_code == 500
-        assert api.json() == {"detail": "Something went wrong while processing your request."}
-        assert "private failure detail" not in api.text
+        assert api.json()["detail"] == "The operation failed while processing your request."
+        for response, diagnostic in ((browser, page_data(browser)["diagnostic"]), (api, api.json()["diagnostic"])):
+            assert "technical" not in diagnostic
+            assert diagnostic["correlation_id"] == response.headers["x-correlation-id"]
+            assert f"error_id={diagnostic['error_id']} correlation_id={diagnostic['correlation_id']}" in caplog.text
+            for internal in ("private failure detail", "RuntimeError", "Traceback", "DATABASE_URL", "PIPELINE_API_TOKEN", "sqlite://", "C:\\Users\\"):
+                assert internal not in response.text
+        assert "private failure detail" not in caplog.text
         missing = client.get("/not-a-page", headers={"accept": "text/html"})
         assert missing.status_code == 404 and page_envelope(missing)["page"] == "request_error"
         assert page_data(missing)["detail"] == "The requested page or item was not found."
