@@ -193,6 +193,90 @@ def test_successful_scan_reconciles_to_new_review_once(db, monkeypatch):
     lifecycle.reconcile(db); db.expire_all(); lifecycle.reconcile(db)
     assert calls==['ingest','renew']
     assert event.state=='pending_review' and event.renewal_id==12
+
+
+@pytest.fixture
+def continuous_job(db, monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from app import main
+    from app.models import ServiceVersion
+    row = db.scalar(select(CyberApproval))
+    service = db.get(Service, row.service_id)
+    current, newer = (ServiceVersion(service_id=service.id, version=v) for v in ('1.0', '2.0'))
+    db.add_all([current, newer])
+    db.flush()
+    service.current_version_id = current.id
+    db.get(Execution, row.source_execution_id).service_version_id = current.id
+    row.snapshot = {**row.snapshot, 'continuous_approval': {}, 'service_id': service.id,
+                    'service_key': service.service_key, 'source_version_id': current.id, 'version': current.version}
+    row.snapshot_digest = digest(row.snapshot)
+    db.commit()
+    lifecycle.enqueue_due(db)
+    job = db.scalar(select(DurableJob))
+    actor = auth(permissions=('service.view', 'service.edit', 'scan.ingest', 'service.export', 'approval.request'))
+    actor.user.id = 1
+    monkeypatch.setattr(lifecycle, '_actor', lambda *args: (actor, service))
+    monkeypatch.setattr(main, 'SessionLocal', lambda: nullcontext(db))
+    monkeypatch.setattr(main, 'PUBLIC_JOBS', {})
+    monkeypatch.setattr(main, 'PUBLIC_JOB_ROOT', tmp_path)
+    monkeypatch.setattr(main, '_stage_scan_inputs', lambda *args: ([], '123'))
+    return SimpleNamespace(service=service, newer=newer.id, actor=actor, event=db.get(lifecycle.OCIReassessmentEvent, job.id),
+                           ctx=SimpleNamespace(job=job, check=lambda: None))
+
+
+def test_continuous_rescan_checks_current_version_before_dispatch(db, continuous_job):
+    from app import main
+    target = continuous_job
+    target.service.current_version_id = target.newer
+    db.commit()
+    with pytest.raises(lifecycle.JobError, match=lifecycle.CONTINUOUS_REVIEW):
+        lifecycle.handle(target.ctx, target.ctx.job.payload)
+    assert not main.PUBLIC_JOBS
+    assert target.event.state == 'review_required'
+
+
+@pytest.mark.parametrize('link', ['normal', 'early', 'legacy'])
+def test_continuous_rescan_cannot_restore_historical_version(db, continuous_job, link):
+    from app import main
+    target = continuous_job
+    scan_id = lifecycle.handle(target.ctx, target.ctx.job.payload)['scan_id']
+    job = main.PUBLIC_JOBS[scan_id]
+    assert job['reassessment_event_id'] == target.event.id
+    if link == 'early':
+        target.event.scan_id = None  # Scanner finishes before dispatch saves the receipt.
+    elif link == 'legacy':
+        job.pop('reassessment_event_id')
+    target.service.current_version_id = target.newer
+    db.commit()
+    with pytest.raises(HTTPException, match=lifecycle.CONTINUOUS_REVIEW) as rejected:
+        main.ingest_public_scan(scan_id, 'one', None, db=db, auth=target.actor)
+    assert rejected.value.status_code == 409
+    assert target.service.current_version_id == target.newer
+    assert db.scalar(select(func.count()).select_from(Execution)) == 1
+
+
+def test_continuous_rescan_only_ingests_to_approved_target(db, continuous_job, tmp_path):
+    import json
+    from app import main
+    target = continuous_job
+    original_version = target.service.current_version_id
+    scan_id = lifecycle.handle(target.ctx, target.ctx.job.payload)['scan_id']
+    for key, overrides in [('other', {}), ('one', {'service_version': '2.0'}), ('one', {'scan_scope': 'auto'})]:
+        with pytest.raises(HTTPException, match=lifecycle.CONTINUOUS_REVIEW):
+            main.ingest_public_scan(scan_id, key, None, db=db, auth=target.actor, **overrides)
+    result = {'schema_version': '1.0', 'execution_id': 'reassessment', 'scanned_at': now().isoformat(),
+              'complete': True, 'fixable_only': True, 'scan_scope': 'service',
+              'service': {'id': 'one', 'name': 'One', 'version': '1.0'}, 'findings': [],
+              'sbom_components': [{'name': 'package', 'version': '1', 'image': 'registry.example/image'}],
+              'service_overview': {'images': [{'image': 'registry.example/image', 'digest': 'sha256:'+'a'*64}]}}
+    output = tmp_path / scan_id / 'output'
+    output.mkdir(parents=True)
+    (output / 'portal-result.json').write_text(json.dumps(result))
+    receipt = main.ingest_public_scan(scan_id, 'one', None, db=db, auth=target.actor)
+    assert db.get(Execution, receipt['execution_id']).service_version_id == original_version
+    assert target.service.current_version_id == original_version
+
+
 def test_handler_submits_existing_scanner_once_and_resumes_receipt(db, monkeypatch):
     from contextlib import nullcontext
     from app import main

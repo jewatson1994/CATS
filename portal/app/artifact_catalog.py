@@ -198,7 +198,6 @@ def _original_artifact_eligibility(db, artifact, service_id):
     from .cyber_approvals import CyberApproval, digest
     from .execution_summaries import payload_digest
     from .models import Execution
-    from .release_validity import require_current
 
     if service_id is None:
         return None
@@ -220,7 +219,8 @@ def _original_artifact_eligibility(db, artifact, service_id):
                 or digest(snapshot) != approval.snapshot_digest):
             return denied
         try:
-            require_current(approval)
+            from .continuous_approvals import require_authority
+            require_authority(db, approval)
         except ValueError:
             return denied
         execution = db.get(Execution, approval.source_execution_id)

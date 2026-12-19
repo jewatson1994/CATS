@@ -1,0 +1,35 @@
+.approval-mode, .policy-editor {display:grid;min-inline-size:0;gap:1rem;padding:0;margin:0;border:0}
+.approval-mode {grid-template-columns:repeat(auto-fit,minmax(min(18rem,100%),1fr));gap:.75rem}
+.approval-mode legend, .policy-editor legend {padding:0;margin-bottom:.5rem;font-weight:600}
+.approval-form .approval-mode label {display:flex;gap:.65rem;align-items:start;border:1px solid var(--border);border-radius:.55rem;padding:1rem;cursor:pointer}
+.approval-mode label:has(input:checked) {border-color:var(--accent);background:color-mix(in srgb,var(--accent) 6%,transparent)}
+.approval-mode input, .policy-editor input[type="checkbox"] {flex:0 0 1rem;min-width:0;padding:0;margin:.1rem 0}
+.approval-mode small, .policy-results small {display:block;margin-top:.3rem;color:var(--text-muted);font-weight:400;line-height:1.5}
+.policy-editor .approval-support-section {margin-bottom:.5rem}
+.policy-editor p, .continuous-panel p {line-height:1.5;margin:.4rem 0;font-size:.9rem}
+.policy-fields {display:flex;gap:.75rem;align-items:end;flex-wrap:wrap}
+.policy-fields>label {min-width:0;flex:1 1 12rem;font-size:.8rem}
+.policy-fields select, .policy-fields input:not([type="checkbox"]) {min-width:0;width:100%}
+.policy-fields>strong {align-self:center;flex:1 1 10rem;overflow-wrap:anywhere}
+.policy-fields>.approval-checkbox {align-self:center}
+.policy-rule {padding:1rem 0;border-top:1px solid var(--border);font-size:.875rem}
+.policy-rule:last-child {padding-bottom:0}
+.policy-rule .policy-fields>label {flex:0 1 8.25rem}
+.policy-relief {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;margin-top:.75rem;font-size:.8rem}
+.policy-relief span {color:var(--text-muted)}
+.policy-callout, .policy-preview {border-left:3px solid var(--warning);background:var(--surface-subtle);padding:.75rem 1rem}
+.policy-preview {border-color:var(--accent)}
+.continuous-panel, .policy-preview, .policy-editor>* {min-width:0}
+.policy-preview h3 {margin:0}
+.policy-results, .policy-history {list-style:none;padding:0;margin:1rem 0}
+.policy-results>li, .policy-history>li {font-size:.9rem;overflow-wrap:anywhere;border-block-start:1px solid var(--border);padding:.85rem 0}
+.policy-results>li {display:grid;gap:.5rem 1rem;grid-template-columns:6rem minmax(0,1fr) auto;align-items:start;justify-items:start}
+.policy-results p {margin:.25rem 0}
+.policy-results small+strong {display:block;color:var(--warning);margin-top:.35rem}
+.policy-history summary {margin-top:.5rem}
+.continuous-panel>.release-actions, .continuous-panel>.approval-form {margin-top:1rem}
+@media (max-width:720px) {
+  .policy-rule .policy-fields>strong {flex-basis:100%}
+  .policy-rule .policy-fields>label {flex-grow:1}
+  .policy-results>li {grid-template-columns:minmax(0,1fr)}
+}

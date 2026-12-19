@@ -124,6 +124,9 @@ def _service_data(data, context, can, formatters):
                                    if isinstance(now, datetime) and isinstance(started, datetime) and row.get("active") else None)
             row["due"] = _formatted(_field(view, due_key, {}).get(finding_id), formatters.get("cats_date"))
             row["last_seen"] = _formatted(_field(finding, "last_seen"), formatters.get("cats_date"))
+            poam = _field(view, "approved_poams" if key == "findings" else "approved_policy_poams", {}).get(finding_id)
+            if poam:
+                row["approved_poam"] = {"id": poam.id, "expires_at": _formatted(poam.due_date, formatters.get("cats_datetime"))}
             exception = active_exception(finding, now) if callable(active_exception) else None
             row["exception"] = ({"id": _scalar(_field(exception, "id")),
                                  "expires_at": _formatted(_field(exception, "expires_at"), formatters.get("cats_date"))}

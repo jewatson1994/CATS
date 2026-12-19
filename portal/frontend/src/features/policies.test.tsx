@@ -16,6 +16,19 @@ it('keeps locked rule payloads, supports editable additions/removal and raw mode
  fireEvent.click(screen.getByLabelText('Raw'));expect(screen.getByText('Add severity rule')).toBeVisible();expect(screen.getByText('Add EPSS rule')).not.toBeVisible();
  expect(form).toHaveAttribute('action','/admin/compliance?group_id=2');expect(new FormData(form).get('csrf_token')).toBe('csrf');
 });
+it('keeps global and group POA&M changes separate and allows inheritance',()=>{
+ const {rerender}=render(<PolicyPage data={{...data,may_manage_global_policy:true,global_poam_policy:'true'}} kind="general"/>);
+ const global=screen.getByLabelText('Global POA&M policy') as HTMLSelectElement;
+ expect(global).toHaveValue('true');
+ expect(global.form).toHaveAttribute('action','/admin/poam-policy');
+ const group=screen.getByLabelText('Group POA&M policy') as HTMLSelectElement;
+ expect(group).toHaveValue('inherit');
+ expect(group.form).toHaveAttribute('action','/admin/poam-policy?group_id=2');
+ fireEvent.change(group,{target:{value:'false'}});
+ expect(Object.fromEntries(new FormData(group.form!))).toMatchObject({csrf_token:'csrf',group_id:'2',approved_poams_compliant:'false'});
+ rerender(<PolicyPage data={data} kind="general"/>);
+ expect(screen.queryByLabelText('Global POA&M policy')).toBeNull();
+});
 it('shows scoped parent/template/audit controls according to permissions',()=>{
  const {rerender,container}=render(<PolicyPage data={{...data,may_audit:true,selected_group:{id:2,parent_id:3},groups:[...data.groups,{id:3,name:'Parent'}],export_templates:[{kind:'poam',name:'POAM',mode:'inherit',source:'Parent',enabled_count:3}],events:[{created_at:'Yesterday',actor:'system',action:'updated',target_type:'portal',detail:{changed:['warning_days']}}]}} kind="general"/>);
  expect(screen.getByTestId('group-oci-policy')).toHaveTextContent('2');

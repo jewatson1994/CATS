@@ -132,7 +132,7 @@ async def correlate_pull(request, call_next):
 
 
 @app.exception_handler(Denied)
-async def denied(request, exc):
+def denied(request, exc):
     repository = request.path_params.get('repository')
     try:
         service_id, _ = parse_service_repository(repository)
@@ -140,6 +140,15 @@ async def denied(request, exc):
         service_id = None
     try:
         with SessionLocal() as db:
+            # The failed transfer rolled back its session, including any manual hold.
+            # Re-evaluate under the control lock in this independent audit transaction.
+            decision = exc.decision or {}
+            if decision.get('reason') == 'continuous_approval_blocked' and decision.get('approval_id'):
+                from .continuous_approvals import permitted
+                from .cyber_approvals import CyberApproval
+                row = db.get(CyberApproval, decision['approval_id'])
+                if row:
+                    permitted(db, row)
             record_audit(db, None, 'oci.denied', 'oci_repository', getattr(request.state, 'repository_id', None),
                          principal_id=getattr(request.state, 'principal_id', None), reason=exc.reason,
                          authentication=getattr(request.state, 'authentication', 'machine' if 'authorization' in request.headers else 'anonymous'),

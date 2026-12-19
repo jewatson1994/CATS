@@ -190,11 +190,14 @@ def _version(service, execution):
 
 
 def _poam_rows(db, service):
+    from .main import configuration_for_service
+    from . import poam_compliance
     from .native_vex import excluded_finding_ids
     from .risk_profiles import utcnow
     from .poam_query import poam_export_entries
     now = utcnow()
     excluded = excluded_finding_ids(db, service.id, now)
+    approved, approved_policy = poam_compliance.for_service(db, service.id, configuration_for_service(db, service), now)
     rows = []
     entries = poam_export_entries(db, [service.id], now=now)
     finding_ids = {entry.finding_id for entry in entries if entry.finding_id}
@@ -211,11 +214,13 @@ def _poam_rows(db, service):
                 exceptions[key] = entry
     for entry in entries:
         finding, policy = entry.finding, entry.policy_finding
+        relief = approved.get(entry.finding_id) or approved_policy.get(entry.policy_finding_id)
         observation = observations.get(finding.id) if finding else None
         exception = entry if entry.source_type != 'poam' else exceptions.get((entry.finding_id, entry.policy_finding_id))
         rows.append({
             "service": service.name, "service_id": service.service_key,
-            "effective_disposition": "Resolved" if finding and not finding.active else "VEX Excluded" if finding and finding.id in excluded else "Existing Policy",
+            "effective_disposition": "Resolved" if finding and not finding.active else "VEX Excluded" if finding and finding.id in excluded else
+                                     "Cyber-approved POA&M" if entry.source_type == "poam" and relief and relief.id == entry.id else "Existing Policy",
             "vex_review": "Review existing POA&M; current evidence is VEX excluded" if finding and finding.id in excluded else "",
             "finding_id": finding.cve if finding else policy.finding if policy else "",
             "finding_type": "Vulnerability" if finding else "Configuration" if policy else entry.item_type,

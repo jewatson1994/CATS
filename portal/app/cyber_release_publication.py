@@ -663,7 +663,8 @@ def publish(db, approval, destination, checkpoint):
                     "Import requires ORAS 1.2+ and prior oras/cosign registry login and trusted CA configuration:\n"
                     "  python verify-import.py --fingerprint sha256:<trusted-key-fingerprint> --destination registry.example/team/release\n"
                     "Every OCI manifest and layer, signature, signed evidence and release manifest is included.\n"
-                    "Verification/import rejects expired approvals; registry transfers never extend their validity.\n"
+                    "Continuous releases require a current signed continuous-authorization.json. Download again when expired.\n"
+                    "Verification/import rejects expired approvals. Registry transfers never extend their validity.\n"
                     "Use a trusted UTC clock. Generic cosign verify checks authenticity, not approval expiry.\n"
                     "release-manifest.json maps every source image/chart to its approved digest reference; imports print the new mapping.\n"
                     "Apply environment-specific chart/image overrides before deployment; retained charts are never rewritten after approval.\n"
@@ -671,7 +672,7 @@ def publish(db, approval, destination, checkpoint):
                     "Publication alone does not restrict repository access or enforce approved-only deployment.\n",
                     encoding="utf-8")
                 stage = "Verifying offline bundle"
-                verify_local(root, publisher_identity.get("publisher_root", config["signing_fingerprint"]))
+                verify_local(root, publisher_identity.get("publisher_root", config["signing_fingerprint"]), True)
                 stage = "Packaging offline bundle"
                 archive = root / "offline-bundle.zip"
                 with ZipFile(archive, "w", ZIP_DEFLATED, allowZip64=True) as bundle:
@@ -793,11 +794,11 @@ def publish_revocation(db, approval, destination, metadata, checkpoint):
         raise PublicationError(receipt) from exc
 
 
-def verify_local(root, fingerprint):
+def verify_local(root, fingerprint, initial_publication=False):
     """Execute exactly the offline verifier delivered to the recipient."""
     namespace = {"__name__": "cats_offline_verifier", "__file__": str(Path(root) / "verify-import.py")}
     exec(compile(OFFLINE_SCRIPT, namespace["__file__"], "exec"), namespace)
-    namespace["verify"](Path(root), fingerprint)
+    namespace["verify"](Path(root), fingerprint, initial_publication=initial_publication)
 
 
 OFFLINE_SCRIPT = r'''#!/usr/bin/env python3
@@ -1041,7 +1042,7 @@ def verify_attestations(root, artifact, index, public):
         raise ValueError('Incomplete attestation inventory')
 
 
-def approval_window(manifest, now=None):
+def approval_window(manifest, now=None, lease=None):
     try:
         approval = manifest['approval']
         start = datetime.fromisoformat(approval['approved_at'])
@@ -1067,7 +1068,20 @@ def approval_window(manifest, now=None):
     now = now or datetime.now(timezone.utc)
     if now < start:
         raise ValueError('Cyber approval is not yet valid. Check the system clock.')
-    if now >= end:
+    if lease is not None:
+        try:
+            issued = datetime.fromisoformat(lease['issued_at'])
+            expires = datetime.fromisoformat(lease['expires_at'])
+            if ('continuous_approval' not in manifest['snapshot']
+                    or lease['format'] != 'cats-continuous-authorization-v1'
+                    or any(lease[k] != manifest[k] for k in ('release_key', 'approval_id', 'snapshot_digest'))
+                    or type(lease['version']) is not int or lease['version'] < 1
+                    or not re.fullmatch(r'sha256:[a-f0-9]{64}', lease['policy_digest'])
+                    or not start <= issued <= now < expires <= issued + timedelta(days=1)):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError, OverflowError):
+            raise ValueError('Invalid or expired continuous authorization. Download a fresh bundle.') from None
+    elif now >= end:
         raise ValueError('Cyber approval has expired. Request Cyber approval again.')
     return {'io.cats.approval.type': 'cyber-approved-v1',
             'io.cats.approval.release': manifest['release_key'],
@@ -1075,7 +1089,20 @@ def approval_window(manifest, now=None):
             'io.cats.approval.expires-at': approval['expires_at']}
 
 
-def verify(root, fingerprint):
+def checked_window(root, manifest, *, initial_publication=False):
+    if 'continuous_approval' not in manifest['snapshot']:
+        return approval_window(manifest)
+    path = root / 'continuous-authorization.json'
+    # The publisher checks the original signed decision before the first lease is issued.
+    if not path.exists() and initial_publication:
+        return approval_window(manifest)
+    run(['cosign', 'verify-blob', '--key', str(root / 'release-public-key.pem'),
+         '--signature', str(root / 'continuous-authorization.sig'), '--insecure-ignore-tlog=true',
+         '--offline', str(path)])
+    return approval_window(manifest, lease=json.loads(path.read_bytes(), object_pairs_hook=unique_object))
+
+
+def verify(root, fingerprint, *, initial_publication=False):
     public = root / "release-public-key.pem"
     pem = public.read_text()
     for name, signature in (("release-manifest.json", "release-manifest.sig"),
@@ -1084,7 +1111,7 @@ def verify(root, fingerprint):
              "--insecure-ignore-tlog=true", "--offline", str(root / name)])
     manifest = json.loads((root / "release-manifest.json").read_bytes(), object_pairs_hook=unique_object)
     verify_publisher(manifest, pem, fingerprint)
-    expected_annotations = approval_window(manifest)
+    expected_annotations = checked_window(root, manifest, initial_publication=initial_publication)
     for name in ("evidence", "candidate"):
         if name in manifest:
             file = "evidence.zip" if name == "evidence" else "candidate.zip"
@@ -1135,7 +1162,7 @@ def verify(root, fingerprint):
                     continue
         if not verified:
             raise ValueError("No verified offline signature for artifact")
-    approval_window(manifest)
+    checked_window(root, manifest, initial_publication=initial_publication)
     return transport
 
 
@@ -1164,7 +1191,7 @@ def main():
         entries = json.loads((root / "oci" / "index.json").read_bytes())["manifests"]
         index = {item["annotations"]["org.opencontainers.image.ref.name"]: item for item in entries}
         for artifact in inventory["artifacts"]:
-            approval_window(json.loads((root / 'release-manifest.json').read_bytes()))
+            checked_window(root, json.loads((root / 'release-manifest.json').read_bytes()))
             suffix = artifact["repository_suffix"]
             if not re.fullmatch(r"(?:image-[0-9]+|chart-[0-9]+|release)", suffix):
                 raise ValueError("Invalid destination suffix")
@@ -1184,13 +1211,13 @@ def main():
                     raise ValueError('Invalid attestation destination tag')
                 copy_attachment(root, target, attestation, index, 'attestation')
             reference = target + "@" + artifact["digest"]
-            expected = approval_window(json.loads((root / 'release-manifest.json').read_bytes()))
+            expected = checked_window(root, json.loads((root / 'release-manifest.json').read_bytes()))
             annotation_args = [arg for key, value in sorted(expected.items()) for arg in ('-a', key + '=' + value)]
             run(["cosign", "verify", "--key", str(root / "release-public-key.pem"), "--insecure-ignore-tlog=true", "--offline", *annotation_args, reference])
             print(json.dumps({"sources": artifact.get("source_references", []), "name": artifact.get("name"),
                               "version": artifact.get("version"), "published_reference": artifact["reference"],
                               "imported_reference": reference}, sort_keys=True))
-        approval_window(json.loads((root / 'release-manifest.json').read_bytes()))
+        checked_window(root, json.loads((root / 'release-manifest.json').read_bytes()))
 
 
 if __name__ == "__main__":

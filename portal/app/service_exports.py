@@ -66,30 +66,36 @@ def _service_mitigations_book(service_key: str, db: Session):
 
 
 def _service_findings_book(service_key: str, db: Session):
+    from .main import configuration_for_service
+    from . import poam_compliance
     service = db.scalar(select(Service).where(Service.service_key == service_key))
     if service is None:
         raise HTTPException(404)
     latest_id = current_execution_id(db, service)
     now = utcnow()
+    configurations = {service.id: configuration_for_service(db, service)}
     def export_rows():
         observations = db.execute(select(Finding.cve, Finding.severity, Finding.active,
             FindingObservation.image, FindingObservation.package, FindingObservation.installed_version,
             FindingObservation.fixed_version, Finding.first_seen, Finding.last_seen,
-            observation_excluded(FindingObservation.id, now).label("vex_excluded"))
+            observation_excluded(FindingObservation.id, now).label("vex_excluded"),
+            poam_compliance.covered(Finding, configurations, now).label("approved_poam"))
             .join(FindingObservation, FindingObservation.finding_id == Finding.id)
             .where(Finding.service_id == service.id, FindingObservation.execution_id == latest_id)
             .order_by(Finding.id, FindingObservation.id).execution_options(yield_per=500))
         for item in observations:
             yield ["Vulnerability", *item[:7], item.first_seen.isoformat(), item.last_seen.isoformat(),
-                   "Resolved" if not item.active else "VEX Excluded" if item.vex_excluded else "Existing Policy"]
+                   "Resolved" if not item.active else "VEX Excluded" if item.vex_excluded else
+                   "Cyber-approved POA&M" if item.approved_poam else "Existing Policy"]
         policies = db.execute(select(PolicyFinding.finding, PolicyFinding.severity, PolicyFinding.active,
-            PolicyFinding.target, PolicyFinding.first_seen, PolicyFinding.last_seen)
+            PolicyFinding.target, PolicyFinding.first_seen, PolicyFinding.last_seen,
+            poam_compliance.covered(PolicyFinding, configurations, now).label("approved_poam"))
             .where(PolicyFinding.service_id == service.id).order_by(PolicyFinding.id)
             .execution_options(yield_per=500))
         for item in policies:
             yield ["Configuration", item.finding, item.severity, item.active, item.target or "",
                    "", "", "", item.first_seen.isoformat(), item.last_seen.isoformat(),
-                   "Existing Policy" if item.active else "Resolved"]
+                   "Resolved" if not item.active else "Cyber-approved POA&M" if item.approved_poam else "Existing Policy"]
     rows = export_rows()
     return _focused_export_book(
         ["Type", "Finding", "Severity", "Active", "Image or Target", "Package", "Installed Version",

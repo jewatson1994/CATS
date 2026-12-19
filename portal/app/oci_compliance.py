@@ -6,11 +6,12 @@ filters. A clean dashboard or a missing finding alone is never image coverage.
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from sqlalchemy import Text, cast, select
+from sqlalchemy import Text, cast, or_, select
 
 from .cyber_approval_evidence import DIGEST, _identity, _registry_path, _repository_identity
 from .execution_summaries import payload_digest
-from .models import Execution, Service
+from .models import Execution, Finding, FindingObservation, PortalSetting, Service
+from . import poam_compliance
 from .release_validity import utc
 
 SEVERITIES = {'Negligible': 0, 'Informational': 0, 'Low': 1, 'Medium': 2, 'High': 3, 'Critical': 4}
@@ -60,7 +61,7 @@ def payload_covers_image(payload, repository, digest):
         return False
 
 
-def evaluate_payload(payload, repository, digest, policy, now, *, scanned_at=None):
+def evaluate_payload(payload, repository, digest, policy, now, *, scanned_at=None, approved_findings=()):
     """Return a denial reason, or None for covered findings within policy.
 
     Callers verify the retained payload's integrity and service ownership first.
@@ -121,6 +122,8 @@ def evaluate_payload(payload, repository, digest, policy, now, *, scanned_at=Non
             if severity not in SEVERITIES:
                 return 'compliance_evidence_invalid'
             if SEVERITIES[severity] >= minimum:
+                if (finding.get('cve'), reference) in approved_findings:
+                    continue
                 return 'compliance_blocked_severity'
         return None
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -214,6 +217,32 @@ def _distribution_candidates(db, service, repository, digest, selected_id=None):
         yield utc(execution.scanned_at if execution is not None else admission.created_at), execution, error
 
 
+def _poam_setting(db, service):
+    """Read the current owning-group override or global default on every pull."""
+    from .main import scoped_setting_key
+    group = service.groups[0].id if len(service.groups) == 1 else None
+    key = poam_compliance.SETTING
+    scope = scoped_setting_key(key, group)
+    # Scalar columns bypass any older setting held in the session identity map.
+    settings = dict(db.execute(select(PortalSetting.key, PortalSetting.value).where(or_(
+        (PortalSetting.key == key) & PortalSetting.group_id.is_(None),
+        (PortalSetting.key == scope) & (PortalSetting.group_id == group)))).all())
+    return settings.get(scope, settings.get(key, 'false'))
+
+
+def _approved_findings(db, service, execution, digest, now):
+    """Bind local relief to observations from this exact scan and episode."""
+    if execution.service_version_id != service.current_version_id:
+        return set()
+    query = (select(Finding.cve, FindingObservation.image)
+             .join(FindingObservation, FindingObservation.finding_id == Finding.id)
+             .where(Finding.service_id == service.id, Finding.episode_started <= execution.scanned_at,
+                    FindingObservation.execution_id == execution.id,
+                    or_(FindingObservation.image_digest == digest, FindingObservation.image_digest.is_(None)),
+                    poam_compliance.covered(Finding, {service.id: {poam_compliance.SETTING: 'true'}}, now)))
+    return set(db.execute(query).tuples())
+
+
 def authorize_compliance(db, mapping, digest, policy, now=None):
     from .oci_authorization import AuthorizationDecision
     from .imported_services import uses_imported_evidence
@@ -236,7 +265,7 @@ def authorize_compliance(db, mapping, digest, policy, now=None):
     service = db.get(Service, mapping.service_id, populate_existing=True)
     if service is None:
         return decision('service_unavailable')
-    db.expire(service, ['archive_events'])
+    db.expire(service, ['archive_events', 'groups'])
     if service_lifecycle(service) != 'active':
         return decision('service_inactive')
     repository = urlsplit(mapping.upstream.endpoint).netloc + '/' + mapping.upstream_repository
@@ -267,7 +296,13 @@ def authorize_compliance(db, mapping, digest, policy, now=None):
             return decision('compliance_evidence_invalid')
         if not execution.complete:
             return decision('compliance_scan_incomplete')
-        error = evaluate_payload(execution.raw_payload, source, pin, policy, now, scanned_at=execution.scanned_at)
+        treatment = _poam_setting(db, service)
+        approved = ()
+        if treatment == 'true':
+            policy = {**policy, poam_compliance.SETTING: True}
+            approved = _approved_findings(db, service, execution, pin, now)
+        error = evaluate_payload(execution.raw_payload, source, pin, policy, now,
+                                 scanned_at=execution.scanned_at, approved_findings=approved)
         if error:
             return decision(error)
         if policy.get('require_service_compliant'):
@@ -276,7 +311,9 @@ def authorize_compliance(db, mapping, digest, policy, now=None):
                 db.refresh(finding)
                 for exception in finding.exceptions:
                     db.refresh(exception)
-            view = service_view(service, now, configuration_for_service(db, service))
+            configuration = configuration_for_service(db, service)
+            configuration[poam_compliance.SETTING] = treatment
+            view = service_view(service, now, configuration)
             if view['incomplete'] or not view['compliant']:
                 return decision('service_noncompliant')
         return decision()

@@ -554,10 +554,12 @@ def predicates(configurations, now):
     from .imported_services import imported_service_predicate
     from .main import _raw_overdue_expression
     from .native_vex import finding_excluded
+    from .poam_compliance import covered
     imported = imported_service_predicate(FC.service_id)
     applicable = or_(FC.excepted.is_(True), ~finding_excluded(FC.finding_id, now))
     local_values = (and_(FC.eligible, applicable), FC.excepted.is_(True),
-                    and_(FC.noncompliant_rule, applicable, _raw_overdue_expression(FC, configurations, now)))
+                    and_(FC.noncompliant_rule, applicable, _raw_overdue_expression(FC, configurations, now),
+                         ~covered(FC, configurations, now)))
     return tuple(case((imported, captured), else_=local)
                  for captured, local in zip(imported_values, local_values))
 

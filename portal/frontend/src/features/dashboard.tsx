@@ -28,6 +28,7 @@ function Dashboard({data, error, retry}: {data: any; error?: string; retry: () =
   return <>
     <PageHeader eyebrow="Production service cyber hygiene" title={labels.title} description={labels.description}
       actions={<><span className="stamp">As of {data.now_display}</span><LifecycleTabs data={data}/>
+        {!replica && lifecycle === 'active' && <a className="secondary-button" href="/approved-releases?approval=alerts">Approval alerts</a>}
         {!replica && lifecycle === 'active' && data.may_view_unclaimed && <a className="secondary-button" href="/unclaimed-services">Unclaimed Services</a>}
         {canStage && <button type="button" className="secondary-button" onClick={() => dialog.current?.showModal()}>Stage Service</button>}</>}/>
     {error && <div className="page-refresh-notice" role="alert"><p>Unable to refresh the dashboard. {error}</p>

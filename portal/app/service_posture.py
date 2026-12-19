@@ -46,9 +46,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .sql_sets import member_of
+from . import poam_compliance
 from .models import (DependencyWatchlistMatch, DeploymentValidationRun, ExceptionRecord, Execution,
                      ExecutionSummary, Finding, FindingObservation, PoamEntry, PolicyExceptionRecord,
-                     PolicyFinding, PortalSetting, Service, ServiceArchiveEvent, ServiceGroup, ServicePosture)
+                     PolicyFinding, PortalSetting, Service, ServiceArchiveEvent, ServiceGroup, ServicePosture,
+                     ServiceVersion, WorkflowRequest)
 
 logger = logging.getLogger("cats.posture")
 ALGORITHM_VERSION = 2
@@ -58,10 +60,11 @@ _CONFIG_EXCLUDED = frozenset({"authorization_revision", EPOCH_KEY})
 _FLAG = "cats_posture_bulk_change"
 _PENDING = "cats_posture_bulk_services"
 _SERVICE_TABLES = (Finding, PolicyFinding, Execution, PoamEntry, ServiceArchiveEvent, DeploymentValidationRun,
-                   DependencyWatchlistMatch, ServiceGroup)
+                   DependencyWatchlistMatch, ServiceGroup, ServiceVersion, WorkflowRequest)
 _BULK_TABLES = frozenset(model.__table__.name for model in (
     Finding, FindingObservation, ExceptionRecord, PolicyFinding, PolicyExceptionRecord, Execution, ExecutionSummary,
-    PoamEntry, ServiceArchiveEvent, DeploymentValidationRun, DependencyWatchlistMatch, ServiceGroup, Service))
+    PoamEntry, ServiceArchiveEvent, DeploymentValidationRun, DependencyWatchlistMatch, ServiceGroup, Service,
+    ServiceVersion, WorkflowRequest))
 _SERVICES_ROW_COUNTS = ("active", "noncompliant", "policy_noncompliant", "excepted", "policy_excepted", "overdue")
 
 
@@ -170,7 +173,8 @@ def _mark_changed_services(session, _context):
 def _bulk_keys(table_name):
     keys = {"service_id": None}
     owners = {Finding.__table__.name: Finding, PolicyFinding.__table__.name: PolicyFinding,
-              Execution.__table__.name: Execution}
+              Execution.__table__.name: Execution, ServiceVersion.__table__.name: ServiceVersion,
+              WorkflowRequest.__table__.name: WorkflowRequest}
     if table_name == Service.__table__.name:
         keys = {"id": None}
     elif table_name in owners:
@@ -341,7 +345,9 @@ def valid_until(db, ids, configurations, now) -> dict[int, datetime | None]:
     POA&M due dates and the next whole-day boundary of the oldest finding.
     """
     finding_offsets, policy_offsets, warnings = set(), set(), set()
+    poam_enabled = False
     for cfg in configurations:
+        poam_enabled |= cfg.get(poam_compliance.SETTING) == "true"
         overdue = _days(cfg.get("overdue_days"), 90)
         warning = _days(cfg.get("warning_days"), 14)
         warnings.add(warning)
@@ -393,10 +399,15 @@ def valid_until(db, ids, configurations, now) -> dict[int, datetime | None]:
         exceptions(PolicyExceptionRecord, PolicyFinding, PolicyExceptionRecord.policy_finding_id)
         # Overdue means due_date < now (strict), so an entry due exactly now
         # becomes overdue immediately after: the boundary is due_date + 1 µs.
-        for row in db.execute(select(PoamEntry.service_id, func.min(PoamEntry.due_date)).where(
+        for row in db.execute(select(PoamEntry.service_id, func.min(PoamEntry.due_date),
+                func.min(case((PoamEntry.due_date > now, PoamEntry.due_date))),
+                func.min(case((PoamEntry.approved_at > now, PoamEntry.approved_at)))).where(
                 member_of(PoamEntry.service_id, ids, numeric=True), PoamEntry.status == "active", PoamEntry.due_date >= now).group_by(PoamEntry.service_id)):
             if row[1] is not None:
                 boundaries[row[0]].append(_aware(row[1]) + timedelta(microseconds=1))
+            # Unlike overdue status, relief ends at the exact due instant.
+            if poam_enabled:
+                boundaries[row[0]].extend(_aware(value) for value in row[2:] if value is not None)
     return {sid: min((value for value in values if value > now), default=None) for sid, values in boundaries.items()}
 
 
@@ -519,6 +530,8 @@ def rebuild(bind, kind, service_ids, now=None) -> int:
             stored = {sid: _cyber_row(row) for sid, row in compute_rows(db, services, configurations, base, now).items()}
         for sid, value in stored.items():
             value['_native_vex_generation'] = vex_generations.get(sid)
+            if configurations[sid].get(poam_compliance.SETTING) == "true":
+                value['_poam_compliance'] = True
         boundaries = valid_until(db, present, configurations.values(), now)
         fields = ("built_generation", "algorithm", "epoch", "token", "config_digest", "row", "valid_until", "calculated_at")
         statement = update(ServicePosture.__table__).where(ServicePosture.__table__.c.service_id == bindparam("target")).values(
@@ -677,7 +690,8 @@ def _load_available(db, kind, service_ids, configurations, now):
     for sid in deferred:
         # An enabled exclusion or changed policy/intelligence cannot be served
         # from stale counts. Preserve the legacy stale-cache behavior otherwise.
-        if native_enabled or (sid in rows and rows[sid].token != current_token):
+        if (native_enabled or configurations[sid].get(poam_compliance.SETTING) == "true"
+                or (sid in rows and (rows[sid].token != current_token or (rows[sid].row or {}).get('_poam_compliance')))):
             rows.pop(sid, None)
     preparing = [sid for sid in service_ids if sid not in rows or rows[sid].row is None]
     meta = {"services": len(service_ids), "stale": len(stale), "missing": len(missing),

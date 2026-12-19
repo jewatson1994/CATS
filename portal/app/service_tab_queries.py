@@ -138,6 +138,9 @@ def prepare_summary_header(db, proxy, current, latest, now, configuration, servi
         for scan in executions]
     from .native_vex import excluded_finding_ids
     proxy._native_vex_excluded_ids = excluded_finding_ids(db, proxy.id, now) if proxy.findings else set()
+    if proxy.findings or proxy.policy_findings:
+        from .poam_compliance import for_service
+        proxy._approved_poams = for_service(db, proxy.id, configuration, now)
     view = service_view_callback(proxy, now, configuration)
     proxy.executions = executions
     if current is not None:

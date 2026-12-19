@@ -16,6 +16,7 @@ it('loads the Services dashboard asynchronously after rendering its heading', as
   expect(screen.getByRole('status')).toHaveTextContent('Loading dashboard data');
   await screen.findByRole('heading', {name:'Service Snapshot'});
   expect(screen.getByText('4')).toBeInTheDocument();
+  expect(screen.getByRole('link', {name:'Approval alerts'})).toHaveAttribute('href','/approved-releases?approval=alerts');
 });
 
 it('polls a pending dashboard with backoff and only one request in flight, stopping once ready', async () => {

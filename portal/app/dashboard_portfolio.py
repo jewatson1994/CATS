@@ -158,7 +158,8 @@ def compute_rows(db, services, configs, configuration, now):
     columns += [func.sum(case((~severity_lower.in_(levels), 1), else_=0)).label("unknown"),
         func.sum(case((kev, 1), else_=0)).label("kev"),
         func.sum(case((and_(FindingObservation.fixed_version.is_not(None), FindingObservation.fixed_version != ""), 1), else_=0)).label("patchable"),
-        func.sum(case((or_(*noncompliant_parts), 1), else_=0)).label("noncompliant"),
+        func.sum(case((and_(or_(*noncompliant_parts), ~m.poam_compliance.covered(Finding, configs, now)), 1),
+                      else_=0)).label("noncompliant"),
         func.sum(case((or_(*warning_parts), 1), else_=0)).label("warning")]
     counts_query = select(Finding.service_id, *columns).outerjoin(observation_ids, observation_ids.c.finding_id == Finding.id).outerjoin(FindingObservation, FindingObservation.id == observation_ids.c.id)
     if evidence_values is not None:

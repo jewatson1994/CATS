@@ -25,8 +25,13 @@ POSTGRES_ONLY = re.compile(r"(json_array_elements|jsonb_typeof|json_typeof|#>|::
 PG = PGDialect_psycopg()
 
 
-def postgres_sql(element):
-    compiled = element.compile(dialect=PG, compile_kwargs={"render_postcompile": True})
+def postgres_sql(element, values=None):
+    # Expand bound values on the compiled statement. Select.params() attempts
+    # to clone ORM loader criteria, which do not support that operation.
+    if values and getattr(element, "is_select", False):
+        compiled = element.compile(dialect=PG).construct_expanded_state(values).statement
+    else:
+        compiled = element.compile(dialect=PG, compile_kwargs={"render_postcompile": True})
     counter = iter(range(1, 100000))
     return re.sub(r"%\(([^)]+)\)s", lambda _: f"${next(counter)}", str(compiled))
 
@@ -80,13 +85,15 @@ def _exercise(client, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["raw", "risk_based"])
-def test_optimized_read_paths_compile_and_parse_for_postgresql(monkeypatch, mode):
+@pytest.mark.parametrize("approved_poams", ["false", "true"])
+def test_optimized_read_paths_compile_and_parse_for_postgresql(monkeypatch, mode, approved_poams):
     from app.execution_summaries import SUMMARY_VERSION
     client = new_client()
     _seed(client, complete=False)
     assert client.post("/api/v1/pipeline-results", json=helm_payload("cross-db"), headers=pipeline_headers).status_code == 201
     with SessionLocal() as db:
         for key, value in {"compliance_mode": mode, "kev_enabled": "true", "epss_enabled": "true",
+                           "approved_poams_compliant": approved_poams,
                            "incomplete_noncompliant": "true", "minimum_severity": "Low",
                            "epss_rules": '[{"severity":"High","threshold":0.5},{"severity":"Any","threshold":0}]'}.items():
             db.add(PortalSetting(key=key, value=value))
@@ -106,9 +113,7 @@ def test_optimized_read_paths_compile_and_parse_for_postgresql(monkeypatch, mode
         if isinstance(element, TextClause) or not hasattr(element, "compile"):
             continue
         try:
-            if values and getattr(element, "is_select", False):
-                element = element.params(**values)
-            sql = postgres_sql(element)
+            sql = postgres_sql(element, values)
         except Exception as exc:  # compile failure is a finding
             failures.append(f"compile: {type(exc).__name__}: {exc}"[:300])
             continue
