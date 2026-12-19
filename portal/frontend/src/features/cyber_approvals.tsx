@@ -4,13 +4,14 @@ import {useEffect, useState, type FormEvent} from 'react';
 import {ReleaseRevision} from './release_revision';
 import {DistributionDetails, FrozenDistribution} from './service-distributions';
 import {can, requestJson, type PageData} from '../api';
-import {EmptyState, humanize, PageHeader, StageProgress, StatusBadge, type Stage} from '../components/ui';
+import {EmptyState, humanize, MetricCard, MetricGrid, PageHeader, StageProgress, StatusBadge, type Stage} from '../components/ui';
 import {DataGrid, type GridColumn} from '../components/DataGrid';
 import {ServiceTabs} from '../components/ServiceHeader';
 import {AdminTabs, Heading} from './admin_shared';
 import './cyber_approvals.css';
 import {ApprovalFindings} from './approval_findings';
 import {ReleaseImagePullInstructions} from '../components/ImagePullInstructions';
+import {canScheduleRescan, ContinuousBadge, ContinuousPanel, PolicyEditor, type Policy} from './continuous_approval';
 
 type Row = Record<string, any>;
 const variantLabel = (variant: string) => variant === 'cats_remediated' ? 'CATS Remediated' : 'Current Service';
@@ -73,9 +74,16 @@ function PublicationDiagnostic({publication}: {publication: Row}) {
 function ResourceState({error, pending}: {error: string; pending: boolean}) {
   return error ? <p className="error" role="alert">{error}</p> : pending ? <p role="status">Loading…</p> : null;
 }
-const currentApproval = (row: Row) => ['valid', 'expiring_soon'].includes(row.validity_status);
+const currentApproval = (row: Row) => ['valid', 'expiring_soon'].includes(row.validity_status) && !row.continuous?.blocked;
 function Badges({row, showExpiry = true}: {row: Row; showExpiry?: boolean}) {
-  return <div className="approval-badges">{row.revoked && <StatusBadge value="revoked" label="Revoked" tone="danger"/>}<span>Cyber decision: <StatusBadge value={row.status || 'pending'}/></span><span>Publication: <StatusBadge value={row.publish_status || 'not_started'}/></span>{row.status === 'approved' && <span>Authorization: <StatusBadge value={row.revoked ? 'revoked' : row.validity_status || 'reapproval_required'} label={row.revoked ? 'Revoked' : humanize(row.validity_status || 'reapproval_required')}/></span>}{showExpiry && row.expires_at && <span>Expires: {dateLabel(row.expires_at)}</span>}</div>;
+  return <div className="approval-badges">
+    {row.revoked && <StatusBadge value="revoked" label="Revoked" tone="danger"/>}
+    <span>Cyber decision: <StatusBadge value={row.status || 'pending'}/></span>
+    <span>Publication: <StatusBadge value={row.publish_status || 'not_started'}/></span>
+    {row.status === 'approved' && <span>{row.continuous ? 'Signed validity' : 'Authorization'}: <StatusBadge value={row.revoked ? 'revoked' : row.validity_status || 'reapproval_required'}/></span>}
+    {row.continuous && <span>Continuous: <ContinuousBadge value={row.continuous}/></span>}
+    {showExpiry && row.expires_at && <span>Expires: {dateLabel(row.expires_at)}</span>}
+  </div>;
 }
 function EvidenceSection({title, value}: {title: string; value: any}) {
   const [open, setOpen] = useState(false);
@@ -258,21 +266,59 @@ export function RequestApproval({data, serviceKey, amendmentProposalId, distribu
 function Decision({data, row, refresh}: {data: PageData; row: Row; refresh: () => void}) {
   const [decision, setDecision] = useState('approved'), [rationale, setRationale] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [destination, setDestination] = useState('');
+  const [mode, setMode] = useState('time');
+  const [policy, setPolicy] = useState<Policy | null>(null);
+  const [editorReady, setEditorReady] = useState(false);
+  const continuous = decision === 'approved' && mode === 'continuous';
   const selectedDestination = destination || String(list(row.destinations)[0]?.id || '');
   if (!row.can_decide || row.status !== 'pending') return null;
+  const disabled = busy || rationale.trim().length < 3 || (continuous && (!policy || !editorReady));
   async function submit(event: FormEvent) {
-    event.preventDefault(); if (!rationale.trim()) return; setBusy(true); setError('');
-    try {await mutate(data, `/api/cyber-approvals/${row.id}/decision`, {decision, rationale: rationale.trim(), ...(selectedDestination ? {destination_id:Number(selectedDestination)} : {})}); refresh();}
-    catch (error) {setError(message(error));} finally {setBusy(false);}
+    event.preventDefault();
+    if (disabled) return;
+    setBusy(true); setError('');
+    try {
+      await mutate(data, `/api/cyber-approvals/${row.id}/decision`, {
+        decision, rationale: rationale.trim(), ...(selectedDestination && {destination_id: Number(selectedDestination)}),
+        ...(continuous && {continuous: policy}),
+      });
+      refresh();
+    } catch (error) {setError(message(error));} finally {setBusy(false);}
   }
-  return <section className="panel padded"><h2>Cyber decision</h2><p>Review the retained snapshot above. An approval authorizes publication of the signed release and its body of evidence to the listed destinations. Review any tag-only image identity limitations before approving.</p><form className="approval-form" onSubmit={submit}><label>Decision<select value={decision} onChange={event => setDecision(event.target.value)}><option value="approved">Approve</option><option value="denied">{row.runtime_candidate_id ? 'Reject' : 'Deny'}</option>{row.runtime_candidate_id && <option value="returned">Return for changes</option>}</select></label>{!row.destination?.id && !!row.destinations && <label>Approved release destination<select value={selectedDestination} onChange={event => setDestination(event.target.value)}><option value="">Configure a destination before approving</option>{list(row.destinations).map(item => <option key={item.id} value={item.id}>{item.name} · {destinationAddress(item)}</option>)}</select></label>}<label>Decision rationale<textarea required minLength={3} maxLength={10000} value={rationale} onChange={event => setRationale(event.target.value)}/></label><ResourceState error={error} pending={false}/><button disabled={busy || rationale.trim().length < 3}>{busy ? 'Saving decision…' : decision === 'approved' ? 'Approve snapshot' : decision === 'returned' ? 'Return for changes' : row.runtime_candidate_id ? 'Reject snapshot' : 'Deny snapshot'}</button></form></section>;
+  return <section className="panel padded">
+    <h2>Cyber decision</h2>
+    <p>Review the retained snapshot above. An approval authorizes publication of the signed release and its body of evidence to the listed destinations. Review any tag-only image identity limitations before approving.</p>
+    <form className="approval-form" onSubmit={submit}>
+      <label>Decision<select value={decision} onChange={event => setDecision(event.target.value)}>
+        <option value="approved">Approve</option><option value="denied">{row.runtime_candidate_id ? 'Reject' : 'Deny'}</option>
+        {row.runtime_candidate_id && <option value="returned">Return for changes</option>}
+      </select></label>
+      {!row.destination?.id && !!row.destinations && <label>Approved release destination<select value={selectedDestination} onChange={event => setDestination(event.target.value)}>
+        <option value="">Configure a destination before approving</option>
+        {list(row.destinations).map(item => <option key={item.id} value={item.id}>{item.name} · {destinationAddress(item)}</option>)}
+      </select></label>}
+      {decision === 'approved' && <fieldset className="approval-mode">
+        <legend>Approval type</legend>
+        <label><input type="radio" name="approval-mode" checked={!continuous} onChange={() => setMode('time')}/>
+          <span><strong>Time-based</strong><small>Approve until the configured expiration date.</small></span>
+        </label>
+        <label><input type="radio" name="approval-mode" checked={continuous} onChange={() => setMode('continuous')}/>
+          <span><strong>Continuous</strong><small>Keep approval subject to ongoing policy checks. Signed authorizations still expire and require renewal.</small></span>
+        </label>
+      </fieldset>}
+      {continuous && <PolicyEditor data={data} row={row} policy={policy} setPolicy={setPolicy} setReady={setEditorReady}/>}
+      <label>Decision rationale<textarea required minLength={3} maxLength={10000} value={rationale} onChange={event => setRationale(event.target.value)}/></label>
+      <ResourceState error={error} pending={false}/>
+      <button disabled={disabled}>{busy ? 'Saving decision…' : decision === 'approved' ? 'Approve snapshot' : decision === 'returned' ? 'Return for changes' : row.runtime_candidate_id ? 'Reject snapshot' : 'Deny snapshot'}</button>
+    </form>
+  </section>;
 }
 
 export function Reassessment({data, row}: {data: PageData; row: Row}) {
   const url = `/api/cyber-approvals/${row.id}/reassessment`, resource = useResource(url);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
-  const schedule = resource.value?.schedule, artifacts = row.snapshot?.artifacts || [];
-  const eligible = !row.revoked && artifacts.length > 0 && artifacts.every((item: Row) => item.kind === 'image' && !item.archive_path && item.format !== 'docker-archive' && /@sha256:[0-9a-f]{64}$/.test(item.reference || ''));
+  const schedule = resource.value?.schedule;
+  const eligible = canScheduleRescan(row);
   const permitted = ['service.view', 'service.edit', 'service.export', 'approval.request', 'scan.ingest'].every(permission => can(data, permission, row.service_id));
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const form = new FormData(event.currentTarget);
@@ -352,7 +398,7 @@ export function ApprovalDetail({data, id}: {data: PageData; id: string}) {
         {row.additional_destination && <RegistryAddress label="Additional service destination" destination={row.additional_destination}/>}
       </section>}
       <Decision data={data} row={row} refresh={resource.refresh}/>
-      {row.status === 'approved' && !row.runtime_candidate_id && (snapshot.distribution ? <section className="panel padded">
+      {row.status === 'approved' && !row.continuous && !row.runtime_candidate_id && (snapshot.distribution ? <section className="panel padded">
         <h2>Reassess this distribution</h2>
         <p>Open <a href={`/services/${encodeURIComponent(row.service_key)}?artifacts=true#service-distributions`}>Service distributions</a>, scan <strong>{snapshot.distribution.name}</strong>, and submit its new evidence for Cyber review.</p>
       </section> : <Reassessment data={data} row={row}/>)}
@@ -380,6 +426,7 @@ function ApprovalList({data, serviceKey, distributionId}: {data: PageData; servi
     {key: 'requested', header: 'Requested', type: 'date', value: row => row.requested_at, render: row => row.requested_at || '—'},
     {key: 'decision', header: 'Cyber decision', hideable: false, value: row => row.status, description: 'Human Cyber reviewer decision on the frozen snapshot',
       render: row => <StatusBadge value={row.status} size="sm"/>},
+    {key: 'mode', header: 'Approval type', value: approvalType, render: approvalType},
     {key: 'publication', header: 'Publication', value: row => row.publish_status || 'not_started', description: 'Delivery of approved artifacts (separate from the decision)',
       render: row => <StatusBadge value={row.publish_status || 'not_started'} size="sm"/>},
   ];
@@ -402,31 +449,80 @@ export function Releases({data}: {data: PageData}) {
   const id = new URLSearchParams(window.location.search).get('id') || data.release_id;
   return id ? <ReleaseDetail key={id} data={data} id={String(id)}/> : <ReleaseList/>;
 }
+const approvalType = (row: Row) => row.status && row.status !== 'approved' ? '—'
+  : row.continuous ? `Continuous · ${humanize(row.continuous.scope)}` : 'Time-based';
+const releaseFilters: Record<string, {label: string; matches: (row: Row) => boolean}> = {
+  all: {label: 'All releases', matches: () => true},
+  continuous: {label: 'Continuous', matches: row => !!row.continuous},
+  time: {label: 'Time-based', matches: row => !row.continuous},
+  alerts: {label: 'Approval alerts', matches: row => !row.revoked && (row.validity_status !== 'valid'
+    || !!row.continuous && (row.continuous.status !== 'active' || !!row.continuous.last_error))},
+  expiring: {label: 'Expiring soon', matches: row => !row.revoked && row.validity_status === 'expiring_soon'},
+  expired: {label: 'Expired', matches: row => !row.revoked && row.validity_status === 'expired'},
+  warning: {label: 'Warning', matches: row => row.continuous?.status === 'warning'},
+  grace: {label: 'In grace period', matches: row => row.continuous?.status === 'grace'},
+  review: {label: 'Review required', matches: row => row.continuous?.status === 'review_required'},
+  suspended: {label: 'Suspended', matches: row => row.continuous?.status === 'suspended'},
+  revoked: {label: 'Revoked', matches: row => row.revoked},
+};
+function releaseAlert(row: Row) {
+  const policy = row.continuous;
+  if (!policy || row.revoked) return '—';
+  if (policy.last_error) return policy.last_error;
+  if (policy.hold) return 'Suspended by Cyber';
+  const failed = list(policy.conditions).filter(item => item.state !== 'pass');
+  const first = failed[0];
+  if (!first) return '—';
+  const deadline = failed.map(item => item.grace_until).filter(Boolean).sort()[0];
+  return [first.detail || humanize(first.key), failed.length > 1 && `+${failed.length - 1} more`,
+    deadline && `Grace ends ${dateLabel(deadline)}`].filter(Boolean).join(' · ');
+}
 function ReleaseList() {
-  const serviceKey = new URLSearchParams(window.location.search).get('service') || '';
+  const params = new URLSearchParams(window.location.search);
+  const serviceKey = params.get('service') || '';
+  const initial = params.get('approval') || 'all';
+  const [filter, setFilter] = useState(Object.hasOwn(releaseFilters, initial) ? initial : 'all');
   const [query, setQuery] = useState(''), [variant, setVariant] = useState('');
   const resource = useResource(`/api/approved-releases${serviceKey ? `?service=${encodeURIComponent(serviceKey)}` : ''}`), all = list(resource.value);
-  const rows = all.filter(row => (!variant || row.variant === variant) && `${row.service_name} ${row.service_key} ${row.version} ${row.distribution_name || ''} ${row.approved_by || ''}`.toLowerCase().includes(query.toLowerCase()));
+  const rows = all.filter(row => releaseFilters[filter].matches(row) && (!variant || row.variant === variant)
+    && `${row.service_name} ${row.service_key} ${row.version} ${row.distribution_name || ''} ${row.approved_by || ''}`.toLowerCase().includes(query.toLowerCase()));
   const columns: GridColumn<Row>[] = [
     {key: 'service', header: 'Service', identifier: true, hideable: false, value: row => row.service_name || row.service_key,
       render: row => <a href={releaseHref('/approved-releases', serviceKey, row.id)}>{row.service_name || row.service_key}{row.distribution_name && <> · {row.distribution_name}</>}</a>},
     {key: 'version', header: 'Version', value: row => row.version || row.label, render: row => row.version || row.label || '—'},
     {key: 'variant', header: 'Variant', value: row => row.label || variantLabel(row.variant), render: row => row.label || variantLabel(row.variant)},
-    {key: 'authorization', header: 'Authorization', hideable: false, value: row => row.revoked ? 'revoked' : row.validity_status, description: 'Whether the approval currently authorizes deployment',
-      render: row => row.revoked ? <StatusBadge value="revoked" label="Revoked" tone="danger" size="sm"/> : <StatusBadge value={row.validity_status || 'reapproval_required'} label={humanize(row.validity_status || 'reapproval_required')} size="sm"/>},
+    {key: 'mode', header: 'Approval type', value: approvalType, render: approvalType},
+    {key: 'authorization', header: 'Authorization', hideable: false, value: row => row.revoked ? 'revoked' : row.continuous?.status || row.validity_status, description: 'Whether the approval currently authorizes deployment',
+      render: row => row.revoked ? <StatusBadge value="revoked" tone="danger" size="sm"/> : row.continuous
+        ? <ContinuousBadge value={row.continuous}/> : <StatusBadge value={row.validity_status || 'reapproval_required'} size="sm"/>},
+    {key: 'alert', header: 'Condition alerts', value: releaseAlert, render: releaseAlert, wrap: true, width: 250},
     {key: 'publication', header: 'Publication', hideable: false, value: row => row.publish_status || 'not_started', render: row => <StatusBadge value={row.publish_status || 'not_started'} size="sm"/>},
     {key: 'approved_by', header: 'Approved by', hideable: false, value: row => row.approved_by || '', render: row => row.approved_by || 'Not recorded'},
     {key: 'expires', header: 'Expires', type: 'date', value: row => row.expires_at, render: row => row.expires_at ? new Date(row.expires_at).toLocaleString() : '—'},
     {key: 'scan', header: 'Scan date', type: 'date', value: row => row.scan_date, render: row => dateLabel(row.scan_date)},
+    {key: 'checked', header: 'Last checked', type: 'date', value: row => row.continuous?.checked_at, render: row => row.continuous?.checked_at ? dateLabel(row.continuous.checked_at) : '—'},
+    {key: 'rescan', header: 'Next rescan', type: 'date', value: row => row.continuous?.next_scan, render: row => row.continuous?.next_scan ? dateLabel(row.continuous.next_scan) : '—'},
     {key: 'destination', header: 'Destination', value: row => row.destination?.name, render: row => row.destination?.name || 'Recorded in release'},
   ];
-  const filtered = Boolean(query || variant);
+  const filtered = Boolean(query || variant || filter !== 'all');
   return <>{serviceKey ? <ServiceReleasesHeader serviceKey={serviceKey} selected="releases"/> :
     <PageHeader eyebrow="Trusted delivery" title="Approved Releases" description="Cyber-approved snapshots, their publication progress, and immutable deployment artifacts."
       actions={<><a className="secondary-button" href="/imported-releases">Imported approved releases</a><a className="secondary-button" href="/cyber-approvals">Approvals</a></>}/>}
+    {resource.value && <MetricGrid label="Approval overview" className="metric-grid-compact">
+      {['all', 'continuous', 'alerts', 'expiring'].map(key => {
+        const {label, matches} = releaseFilters[key];
+        const count = all.filter(matches).length;
+        return <MetricCard key={key} label={label} value={count} selected={filter === key}
+          tone={count && (key === 'alerts' || key === 'expiring') ? 'warning' : undefined}
+          onClick={() => setFilter(filter === key ? 'all' : key)}/>;
+      })}
+    </MetricGrid>}
     <section className="panel"><DataGrid<Row> id="approved-releases" label="Approved releases" title="Approved releases"
       description={resource.value ? `${rows.length} of ${all.length} releases` : undefined}
       toolbar={<div className="approval-filters inline-filters" role="search" aria-label="Find releases"><label className="inline-field">Find a release<input value={query} onChange={event => setQuery(event.target.value)} placeholder="Service, version, distribution or approver"/></label>
+        <label className="inline-field">Approval filter<select value={filter} onChange={event => setFilter(event.target.value)}>
+          {Object.entries(releaseFilters).map(([key, value]) => <option key={key} value={key}>{value.label}</option>)}
+        </select></label>
         <label className="inline-field">Variant<select value={variant} onChange={event => setVariant(event.target.value)}><option value="">All variants</option><option value="current_service">Current Service</option><option value="cats_remediated">CATS Remediated</option></select></label></div>}
       trailingActions={<button type="button" className="secondary-button" onClick={resource.refresh}>Refresh</button>}
       above={resource.error ? <ResourceState error={resource.error} pending={false}/> : null}
@@ -456,7 +552,7 @@ export function ReleaseDetail({data, id}: {data: PageData; id: string}) {
 }
 function ReleaseDetailView({data, id}: {data: PageData; id: string}) {
   const resource = useResource(`/api/approved-releases/${encodeURIComponent(id)}`), row = resource.value;
-  const [busy, setBusy] = useState<'retry' | 'revoke' | 'additional-release' | 'additional-revocation' | null>(null), [error, setError] = useState('');
+  const [busy, setBusy] = useState<'retry' | 'revoke' | 'additional-release' | 'additional-revocation' | 'continuous' | null>(null), [error, setError] = useState('');
   const [confirming, setConfirming] = useState(false), [rationale, setRationale] = useState(''), [notice, setNotice] = useState('');
   async function retry() {
     if (busy) return;
@@ -508,7 +604,7 @@ function ReleaseDetailView({data, id}: {data: PageData; id: string}) {
       <dl className="release-facts" aria-label="Release approval details">
         <div><dt>Approved by</dt><dd>{row.approved_by || 'Not recorded'}</dd></div>
         <div><dt>Approved on</dt><dd>{dateLabel(row.decided_at)}</dd></div>
-        <div><dt>Expires</dt><dd>{dateLabel(row.expires_at)}</dd></div>
+        <div><dt>{row.continuous ? 'Signed authorization expires' : 'Expires'}</dt><dd>{dateLabel(row.expires_at)}</dd></div>
         <div><dt>Scan date</dt><dd>{dateLabel(row.scan_date)}</dd></div>
       </dl>
       {row.revoked && <div className="release-revoked" role="alert"><strong>This release has been revoked and is no longer authorized for deployment.</strong>
@@ -522,9 +618,12 @@ function ReleaseDetailView({data, id}: {data: PageData; id: string}) {
             <button type="button" className="secondary-button" disabled={!!busy} onClick={() => {setConfirming(false); setRationale(''); setError('');}}>Cancel</button></div>
         </form>
       </section>}
+      {row.continuous && <ContinuousPanel data={data} row={row} disabled={!!busy || confirming}
+        setBusy={pending => setBusy(pending ? 'continuous' : null)}
+        saved={notice => {setNotice(notice); resource.refresh();}}/>}
       <section className="panel padded release-publication" aria-label="Release publication">
         <div className="release-section-heading"><h2>Publication</h2><a href={releaseHref('/cyber-approvals', serviceKey, row.approval_id || row.id)}>Review Cyber decision and snapshot</a></div>
-        <p>{row.revoked ? 'Retained artifacts and evidence are shown for audit history.' : !currentApproval(row) ? 'This release needs a new Cyber approval before deployment. Retained downloads are available for audit history.' : row.publish_status === 'published' ? 'Published artifacts are ready to retrieve using their immutable references.' : 'This snapshot is Cyber approved. Artifact delivery is not complete until publication succeeds.'}</p>
+        <p>{row.revoked ? 'Retained artifacts and evidence are shown for audit history.' : row.continuous?.blocked ? 'Continuous approval blocks deployment. Review the conditions and approval history above.' : !currentApproval(row) ? 'This release needs a new Cyber approval before deployment. Retained downloads are available for audit history.' : row.publish_status === 'published' ? 'Published artifacts are ready to retrieve using their immutable references.' : 'This snapshot is Cyber approved. Artifact delivery is not complete until publication succeeds.'}</p>
         {row.destination?.name ? <RegistryAddress label="Cyber destination" destination={row.destination}/> : <p>Cyber destination not recorded.</p>}
         {publishing && !row.revoked && <p className="approval-muted">Revocation is available after publication completes or fails.</p>}
         {row.revoked && revocation.status && <p>Signed revocation: <StatusBadge value={revocation.status}/>{['queued', 'publishing'].includes(revocation.status) && ' Other CATS installations update after publication and synchronization.'}</p>}
@@ -543,7 +642,7 @@ function ReleaseDetailView({data, id}: {data: PageData; id: string}) {
             <p>{kind === 'revocation' ? 'Signed revocation' : 'Approved release and body of evidence'} <StatusBadge value={delivery.status}/></p>
             {delivery.reference && <ReleaseReference title={kind === 'revocation' ? 'Additional revocation reference' : 'Additional release reference'} value={delivery.reference}/>}
             {delivery.error && <p role="alert">{delivery.error}</p>}
-            {delivery.can_retry && <button type="button" className="secondary-button" disabled={!!busy || confirming}
+            {delivery.can_retry && (kind === 'revocation' || !row.continuous?.blocked) && <button type="button" className="secondary-button" disabled={!!busy || confirming}
               onClick={() => void retryAdditional(kind)}>Retry additional {kind} delivery</button>}
           </div>;
         })}
@@ -582,12 +681,12 @@ function ReleaseDetailView({data, id}: {data: PageData; id: string}) {
           <details className="approval-support-section"><summary>Pull and deployment instructions</summary>
             {row.publish_status === 'published' && !row.revoked && currentApproval(row) && publication.release?.reference && <pre className="approval-json">{`oras pull ${publication.release.reference}`}</pre>}
             <p>Verify signatures and approval expiry with the signing key fingerprint supplied independently by your Cyber approver. A signature alone does not establish current authorization.</p>
-            <pre className="approval-json">{row.pull_instructions || publication.pull_instructions || row.destination?.pull_instructions || 'Use the offline bundle README to verify the retained release and import it into your registry. Map the approved image digests into your environment-specific Helm values before deploying the retained charts.'}</pre>
-            {row.deploy_instructions && <pre className="approval-json">{row.deploy_instructions}</pre>}
+            {!row.continuous?.blocked && <pre className="approval-json">{row.pull_instructions || publication.pull_instructions || row.destination?.pull_instructions || 'Use the offline bundle README to verify the retained release and import it into your registry. Map the approved image digests into your environment-specific Helm values before deploying the retained charts.'}</pre>}
+            {!row.continuous?.blocked && row.deploy_instructions && <pre className="approval-json">{row.deploy_instructions}</pre>}
           </details>
         </section>
       </div>
-      <ReleaseRevision key={`${id}:${row.revoked_at || row.revoked || ''}`} compact hideMissing readOnly={!!row.revoked} showDistribution={!row.snapshot?.distribution} data={data} approvalId={String(row.approval_id || row.id)} serviceId={row.service_id}/>
+      <ReleaseRevision key={`${id}:${row.revoked_at || row.revoked || ''}`} compact hideMissing readOnly={!!row.revoked || !!row.continuous?.blocked} showDistribution={!row.snapshot?.distribution} data={data} approvalId={String(row.approval_id || row.id)} serviceId={row.service_id}/>
     </>}
   </div>;
 }

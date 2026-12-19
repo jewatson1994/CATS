@@ -31,7 +31,51 @@ New requests freeze KEV/EPSS lookups from the portal's installed intelligence ca
 
 The top-level **Approvals** queue lists pending, approved, and denied requests. Open a request to inspect its artifacts, findings, mitigations, exceptions, remediation provenance, coverage and verification notes, destination, and complete snapshot. Cyber can approve images with remaining vulnerabilities. Authorized reviewers must enter a rationale when approving or denying. Destination and signing identity are bound before approval; these publication settings must be available to approve. Denial does not require publication setup. Approval does not mean that registry publication has succeeded.
 
-For OCI pulls, each owning group chooses approved releases, compliance rules, or both. The default approval-only mode treats the current Cyber-approved release as authoritative even when findings or compliance change. When approval is required, the proxy enforces signed release expiry, revocation and active-release state; required compliance rules can independently deny a pull. Exact artifact identity, retained evidence integrity, service lifecycle and public/private consumer access apply in all modes. Revoking a release stops pulls under approval-required modes; suspend its repository mapping to stop distribution in every mode. See [Group pull policy](oci-proxy.md#group-pull-policy).
+For OCI pulls, each owning group chooses approved releases, compliance rules, or both. In either mode that requires approval, CATS checks signed validity, revocation, active-release state and any continuous conditions on that approval. Compliance rules can independently deny a pull when the group requires them. Exact artifact identity, retained evidence integrity, service lifecycle and public/private consumer access apply in all modes. To stop distribution in every mode, suspend the repository mapping. See [Group pull policy](oci-proxy.md#group-pull-policy).
+
+## Configure Cyber-approved POA&Ms
+
+Open **General Policy → Cyber-approved POA&Ms**. The global default is **Apply normal compliance rules**. Select **Count covered findings as compliant** to enable relief. Each group can inherit the global selection or set its own value. Save the relevant policy. Existing release decisions and the findings themselves stay on record.
+
+For a finding to qualify, an independent reviewer must have approved its active plan through the CATS POA&M workflow. The service, vulnerability or configuration finding, current occurrence and any version restriction must match. The approved due date must still be in the future. A pending extension cannot extend that deadline. Unapproved, expired, closed, revoked and undated plans give no relief.
+
+This setting affects local compliance results, including dashboards, service details, finding classification, reports, exports and OCI compliance checks. The finding remains open and visible. Imported assessments keep their publisher's decision. A continuous rule that counts critical findings can separately accept approved POA&Ms even if the group does not. The **compliance** condition requires both the rule and the effective general policy to accept them. In a group requiring both approval and compliance, both checks must pass.
+
+## Set up continuous approval
+
+Deploy the matching portal, OCI proxy and remediation worker together. Start the portal to initialize the control, evaluation history and template tables. Keep the worker running with access to the original signing key, release storage and current scan evidence. Use synchronized clocks. Existing approvals keep their original terms. To switch a time-based release, submit a new request.
+
+1. In **Approvals**, open a pending request and choose **Continuous**. The default for new requests remains time-based.
+2. Start with **Standard**, **Strict**, **Monitor** or a saved service template. Leave **This release only** selected to cover the reviewed inventory. Choose **Service and future candidates** for automatic consideration of later versions.
+3. Set each condition's threshold and action. For a denial, choose grace hours and automatic or manual recovery. Select which applicable rules may accept approved POA&Ms, exceptions or trusted VEX. Evidence integrity always blocks immediately.
+4. Use **Test policy** to see the effect on the snapshot. Resolve blocking conditions, enter a rationale and approve. Saving a template makes a copy for later use. Editing a template does not change approved releases.
+5. In **Approved Releases**, open the release to see results, deadlines, the next scan, signed validity and history. Cyber can re-evaluate, change the policy, request an eligible rescan, suspend, reinstate or revoke. Warnings, holds and worker errors also appear in portal notifications.
+
+For example, Cyber could set the following conditions on a release.
+
+| Condition | Action | Grace | Recovery |
+| --- | --- | --- | --- |
+| More than zero critical findings | Deny, accept approved POA&Ms | None | Automatic |
+| More than zero high findings | Warn | None | Warning clears when resolved |
+| Scan age reaches seven days | Deny | 24 hours | Manual |
+
+With these settings, a covered critical finding stops blocking the next eligible pull as soon as Cyber approves the matching POA&M. When the plan expires, the finding counts again. If the scan has also been stale for 24 hours, a fresh qualifying assessment and Cyber reinstatement are both required. Every blocking condition must clear. Warnings allow pulls. Repeated checks do not restart grace. Age-based grace starts when the evidence crosses its limit. Other grace periods start at the first observed violation. Explicit suspension requires Cyber action and revocation is final.
+
+### Future versions and rescans
+
+Each service can have one standing policy based on a complete current-service scan. A later eligible service version must have a new complete assessment after the decision, the same owning group, destination and signing identity, and authorized accounts. CATS considers an eligible pending request or creates one using the original requester's permissions. It does not override an earlier decision. Image-only, distribution, remediation, runtime, amendment, revision and additional-destination requests cannot act as standing baselines.
+
+New repositories, images, containers, registries, dependencies and privileges are compared with the original baseline once per candidate. A warning is recorded. A failed deny or Cyber review condition leaves the candidate pending for a human decision. A successful candidate gets its own signed approval with a copy of the ongoing conditions, including their grace and recovery settings. Later edits or revocation of the standing policy affect future admissions. Manage already issued releases individually.
+
+Continuous checks require intact retained evidence and an exact inventory of pinned images. Counts reflect the scan's coverage and filters. A newer complete service assessment can update vulnerability evidence only when its image inventory matches. Original deployment and chart evidence remain bound to the reviewed snapshot. The signature condition requires a verified CATS publication receipt under the same signing key for each image. Use **Test policy** before requiring this proof for a first publication.
+
+For eligible current service releases, **Schedule rescans** accepts an interval of 1–365 days. The scheduler needs registry images pinned by digest and permission to edit and export the service, ingest scans and request approval. Keep the interval shorter than the maximum scan age. Charts, archives, distributions and historical versions require separate assessment. A failed rescan never refreshes the scan date.
+
+### Signed validity and disconnection
+
+The worker normally checks due releases every minute. The CATS proxy also evaluates the applicable policy at pull time, including cached content. The policy can continue indefinitely. The original signed window lasts one day and subsequent signed authorizations last at most 24 hours, capped at any earlier known grace deadline. Renewal normally starts with 12 hours remaining. A worker or signing failure can therefore stop access when signed authority expires. Check the release history and signing identity before retrying.
+
+Download a fresh offline ZIP from **Approved Releases**. The included verifier checks a detached authorization tied to that release and snapshot in addition to the original signatures. A disconnected machine cannot receive a later suspension, revocation or new evidence until it reconnects or the authorization expires. Import does not stop running workloads. External admission tools reading only the original annotations and replicas do not receive these renewals. Use the CATS proxy where live enforcement is required.
 
 ## Retrieve a release
 
@@ -94,7 +138,9 @@ Page envelopes use `cyber_approvals`, `approved_releases`, and `approved_release
 
 ## Approval expiry
 
-New Cyber approvals expire **90 days after the approval decision** by default. Administrators can change **Settings → Image signing (Cosign) → Cyber approval lifetime (days)** to any whole number from 1 to 3650 and save the signing configuration. This setting can be saved before keys are uploaded, survives key rotation/removal, and takes effect without restarting services. Existing signing keys are preserved when only the lifetime changes.
+The following fixed lifetime applies to **time-based** approvals. Continuous approvals use the [short signed windows described above](#signed-validity-and-disconnection).
+
+New time-based Cyber approvals expire **90 days after the approval decision** by default. Administrators can change **Settings → Image signing (Cosign) → Cyber approval lifetime (days)** to any whole number from 1 to 3650 and save the signing configuration. This setting can be saved before keys are uploaded, survives key rotation/removal, and takes effect without restarting services. Existing signing keys are preserved when only the lifetime changes.
 
 The saved setting takes precedence over `CATS_CYBER_APPROVAL_VALIDITY_DAYS`, which remains an optional deployment default until a lifetime is saved in Settings. If neither is configured, CATS uses 90 days. No Compose or `.env` edit, database migration, or additional service is required for the Settings control; deploy the updated portal image to expose it.
 

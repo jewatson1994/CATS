@@ -58,6 +58,7 @@ DECISION_BODY = _json_body({
     'properties': {
         'decision': {'type': 'string', 'enum': ['approved', 'denied', 'returned'],
                      'description': 'Return for changes is available for runtime submissions.'},
+        'continuous': {'type': 'object', 'description': 'Optional release or service policy. Omit for time-based approval.'},
         'rationale': {'type': 'string', 'minLength': 3, 'maxLength': 10000},
         'destination_id': {'type': 'integer', 'description': 'Select an eligible destination if the request has none.'},
     },
@@ -357,6 +358,21 @@ def dto(db, row, auth, detail=False):
             and row.publish_status not in ('queued', 'publishing') and reviewer,
         revoked=bool(row.revoked_at), revoked_at=row.revoked_at.isoformat() if row.revoked_at else None, release_id=row.id)
     result.update(release_validity.summary(row))
+    if detail and reviewer:
+        from .continuous_approvals import can_scan, service_eligible
+        result['can_cover_service'] = service_eligible(row) and not (
+            row.snapshot.get('continuous_approval', {}).get('parent_id'))
+        if row.status == 'pending':
+            result['can_rescan'] = can_scan(db, row, auth)
+    if 'continuous_approval' in row.snapshot:
+        from .continuous_approvals import describe
+        result['continuous'] = describe(db, row, auth, detail=detail)
+        if result['continuous']['blocked']:
+            result['can_retry'] = False
+        elif result['continuous'].get('lease_expires_at'):
+            result.update(validity_status='valid', expires_at=result['continuous']['lease_expires_at'])
+        elif result['validity_status'] == 'expiring_soon':
+            result['validity_status'] = 'valid'
     if runtime:
         result.update(label='Runtime candidate', runtime_candidate_id=runtime['candidate_id'])
     result['can_retry'] = ((result['can_retry'] and result['validity_status'] in ('valid', 'expiring_soon'))
@@ -387,7 +403,10 @@ def dto(db, row, auth, detail=False):
 @router.post('/api/cyber-approvals', openapi_extra=SUBMISSION_BODY)
 async def request_approval(request: Request, db: Session = Depends(get_db), auth: AuthContext = Depends(require_user)):
     _csrf(request, auth)
-    data = await request.json()
+    return submit_snapshot(db, auth, await request.json())
+
+
+def submit_snapshot(db, auth, data, *, expected_execution=None):
     service = _service(db, auth, str(data.get('service_key', '')))
     _permission(auth, 'approval.request', service.id)
     _permission(auth, 'service.export', service.id)
@@ -439,6 +458,8 @@ async def request_approval(request: Request, db: Session = Depends(get_db), auth
         result = _readiness(db, service, variant, data.get('remediation_id'), distribution_id)
     if not result['ready']:
         raise HTTPException(409, {'message': 'Resolve all missing evidence before requesting approval', 'blockers': result['blockers']})
+    if expected_execution is not None and result['execution'].id != expected_execution:
+        raise HTTPException(409, 'The current service assessment changed')
     if distribution_id is not None and result['execution'].id != data.get('expected_source_execution_id'):
         raise HTTPException(409, 'Distribution scan changed. Review its current evidence before submitting.')
     eligible = _eligible_destinations(db, service)
@@ -536,6 +557,9 @@ async def request_approval(request: Request, db: Session = Depends(get_db), auth
     if runtime_candidate is not None:
         _candidate_transition(db, runtime_candidate, 'submitted', row.id)
     record_audit(db, auth, 'cyber_approval.request', 'cyber_approval', row.id, snapshot_digest=row.snapshot_digest)
+    if expected_execution is not None:
+        # Keep the worker's standing-policy lock through the candidate decision.
+        return row
     db.commit()
     return dto(db, row, auth, True)
 
@@ -623,9 +647,16 @@ def _enqueue(db, row, actor, revocation=None):
 @router.post('/api/cyber-approvals/{identity}/decision', openapi_extra=DECISION_BODY)
 async def decide(identity: int, request: Request, db: Session = Depends(get_db), auth: AuthContext = Depends(require_user)):
     _csrf(request, auth)
+    return decide_snapshot(db, auth, identity, await request.json())
+
+
+def decide_snapshot(db, auth, identity, data, *, parent=None):
+    from . import continuous_approvals as continuous
     row = _record(db, auth, identity)
     _require_reviewer(auth, row)
-    data = await request.json()
+    control = None
+    if not isinstance(data, dict) or ('continuous' in data and data.get('decision') != 'approved'):
+        raise HTTPException(422, 'A continuous policy requires an approval decision')
     decision = data.get('decision')
     rationale = data['rationale'].strip() if isinstance(data.get('rationale'), str) else ''
     runtime = row.snapshot.get('runtime_evidence')
@@ -653,6 +684,12 @@ async def decide(identity: int, request: Request, db: Session = Depends(get_db),
         snapshot = dict(row.snapshot)
         try:
             snapshot['approval_validity'] = release_validity.for_service(db, db.get(Service, row.service_id), decided_at)
+            if 'continuous' in data:
+                spec = continuous.normalize(data['continuous'])
+                control = continuous.prepare(db, row, auth, spec, decided_at, parent)
+                snapshot['continuous_approval'] = {'policy': spec, 'parent_id': parent, 'version': 1}
+                snapshot['approval_validity'].update(release_validity.new_validity(
+                    decided_at, {release_validity.PORTAL_SETTING: 1}))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if not row.destination_id:
@@ -678,7 +715,8 @@ async def decide(identity: int, request: Request, db: Session = Depends(get_db),
     changed = db.execute(update(CyberApproval).where(CyberApproval.id == row.id, CyberApproval.status == 'pending').values(
         status=decision, decision_rationale=rationale, decided_by_id=auth.user.id, decided_at=decided_at, **bound)).rowcount
     if changed != 1:
-        db.rollback()
+        if not parent:
+            db.rollback()
         raise HTTPException(409, 'This request already has a decision')
     db.refresh(row)
     if runtime:
@@ -692,8 +730,13 @@ async def decide(identity: int, request: Request, db: Session = Depends(get_db),
             db.rollback()
             raise HTTPException(409, str(exc)) from None
     if decision == 'approved':
+        if control:
+            continuous.install(db, row, auth, control)
         _enqueue(db, row, auth.user.id)
     record_audit(db, auth, 'cyber_approval.' + decision, 'cyber_approval', row.id, snapshot_digest=row.snapshot_digest)
+    if parent:
+        db.flush()
+        return row
     db.commit()
     return dto(db, row, auth, True)
 
@@ -730,6 +773,8 @@ def retry(identity: int, request: Request, db: Session = Depends(get_db), auth: 
         db.commit()
         return dto(db, row, auth, True)
     try:
+        from .continuous_approvals import require_authority
+        require_authority(db, row)
         release_validity.require_current(row)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
@@ -784,6 +829,9 @@ async def revoke(identity: int, request: Request, db: Session = Depends(get_db),
         raise HTTPException(409, 'Only non-revoked releases without active publication can be revoked')
     db.refresh(row)
     if row.snapshot.get('portable_release') and row.destination_id:
+        if 'continuous_approval' in row.snapshot:
+            from .continuous_approvals import revoke_control
+            revoke_control(db, row, auth)
         from .replica_models import reserve_publication
         metadata = {**reserve_publication(db, db.get(Service, row.service_id), row.id,
                     kind='revocation', target_release_id=str(row.id)),
@@ -817,6 +865,9 @@ def download(identity: int, kind: str, db: Session = Depends(get_db), auth: Auth
         raise HTTPException(409, 'Retained download integrity check failed')
     if kind == 'submission':
         return FileResponse(path, filename='submitted-snapshot.json', media_type='application/json')
+    if kind == 'offline' and 'continuous_approval' in row.snapshot:
+        from .continuous_lease import download
+        return download(db, row, path)
     return FileResponse(path, filename='all.zip' if kind == 'evidence' else 'offline-bundle.zip', media_type='application/zip')
 
 
@@ -879,6 +930,8 @@ def publish_job(ctx, payload):
                 if row.snapshot_digest != digest(row.snapshot):
                     raise JobError('Approved snapshot integrity check failed')
                 try:
+                    from .continuous_approvals import require_authority
+                    require_authority(db, row)
                     release_validity.require_current(row)
                 except ValueError as exc:
                     raise JobError(str(exc)) from None
@@ -899,6 +952,7 @@ def publish_job(ctx, payload):
                     if row.job_id != ctx.job.id or row.status != 'approved' or row.revoked_at:
                         raise JobError('Publication authorization changed')
                     try:
+                        require_authority(db, row)
                         release_validity.require_current(row)
                     except ValueError as exc:
                         raise JobError(str(exc)) from None

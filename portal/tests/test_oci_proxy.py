@@ -79,7 +79,10 @@ def setup(registry, monkeypatch):
 
 @pytest.fixture
 def project(registry):
-    s = registry
+    return seed_project(registry)
+
+
+def seed_project(s, host='registry.example'):
     s.scanned = 'cyber-approved/api'
     s.published = 'cyber-approved/release-b/image-0'
     s.approvals = {}
@@ -94,7 +97,7 @@ def project(registry):
             service = Service(service_key=repository.split('/')[-1], name=repository)
             db.add(service)
             db.flush()
-            destination = f'registry.example/{repository}@{s.image}'
+            destination = f'{host}/{repository}@{s.image}'
             source = destination if repository == s.scanned else f'build.example/team/base@{s.image}'
             payload = {'service_overview': {'images': [{'image': source, 'digest': s.image}]}}
             execution = Execution(service_id=service.id, execution_key=service.service_key,

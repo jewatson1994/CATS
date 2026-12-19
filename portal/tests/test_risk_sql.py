@@ -8,10 +8,12 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, poam_compliance
 from app.database import Base
 from app.overview import normalize_overview
+from app.policy_data import observation_risk
 from app.risk_sql import evidence_score, evidence_truth
+from app.service_evidence import view_executions
 
 
 NOW = datetime(2026, 10, 4, tzinfo=timezone.utc)
@@ -33,6 +35,8 @@ def original_functions():
     names = {"service_view", "_raw_overdue_expression", "_risk_finding_expressions"}
     functions = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {**vars(models), "__package__": "app", "json": json,
+        "poam_compliance": poam_compliance, "view_executions": view_executions,
+        "observation_risk": observation_risk,
         "timedelta": timedelta, "aware": aware, "active_exception": active_exception,
         "archive_state": lambda service: False, "normalize_overview": normalize_overview,
         "kev_cves": lambda: CATALOG_KEV, "epss_scores": lambda: CATALOG_EPSS,

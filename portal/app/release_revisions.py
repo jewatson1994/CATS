@@ -16,7 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .database import Base
 from .cyber_approvals import CyberApproval, can_review_release, digest, root
-from . import release_signing, release_validity
+from . import release_signing
 
 PURPOSE = 'cats.approved-release-revision.v1'
 
@@ -192,7 +192,8 @@ def validate_current_revision(db, revision, now=None):
     if approval.snapshot.get('runtime_evidence') and (
             not approval.requested_by_id or approval.requested_by_id == approval.decided_by_id):
         raise ValueError('Runtime release requires an independent Cyber decision')
-    release_validity.require_current(approval, now)
+    from .continuous_approvals import require_authority
+    require_authority(db, approval, now)
     manifest = revision.manifest
     specification = approval.snapshot.get('release_revision')
     expected = dict(purpose=PURPOSE, schema_version=1, approval_id=approval.id,

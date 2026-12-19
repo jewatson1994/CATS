@@ -204,6 +204,8 @@ def maintenance():
         reconcile_jobs(db)
         from .oci_lifecycle import maintenance as lifecycle_maintenance
         lifecycle_maintenance(db)
+        from .continuous_worker import maintenance as continuous_maintenance
+        continuous_maintenance(db)
         from .proposal_scans import maintenance as proposal_maintenance
         proposal_maintenance(db)
         from .imported_services import imported_service_predicate

@@ -95,11 +95,7 @@ def test_private_pull_returns_machine_challenge_and_records_anonymous_denial(pro
     with pytest.raises(proxy.Denied) as denied:
         proxy.get_manifest(s.routes[s.scanned], s.image, incoming)
     assert s.fetches == []
-    # The error adapter performs synchronous DB work and returns immediately;
-    # drive it directly without a platform-dependent TestClient event loop.
-    with pytest.raises(StopIteration) as completed:
-        proxy.denied(incoming, denied.value).send(None)
-    response = completed.value.value
+    response = proxy.denied(incoming, denied.value)
     assert response.status_code == 401
     assert response.headers['WWW-Authenticate'] == 'Basic realm="CATS OCI"'
     assert json.loads(response.body)['errors'][0]['code'] == 'UNAUTHORIZED'

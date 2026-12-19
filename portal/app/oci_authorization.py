@@ -9,7 +9,7 @@ from .cyber_approvals import CyberApproval, digest as snapshot_digest
 from .cyber_approval_evidence import DIGEST, _identity, _registry_path
 from .execution_summaries import payload_digest
 from .models import Execution, Service
-from .release_validity import require_current, utc
+from .release_validity import utc
 from . import release_revisions
 
 
@@ -266,8 +266,8 @@ def _payload_evidence_matches(db, approval, execution, service, active, now, _se
 def _authorize_approved_release(db, mapping, digest, now=None):
     """Enforce the Cyber release on every pull, including cached content.
 
-    Live posture and subsequent scans inform the next Cyber review; they do not
-    revoke this decision. Signed expiry and explicit release restrictions do.
+    Time-based approvals retain their frozen decision. Continuous approvals
+    also enforce their live conditions against the approved artifact identities.
     Callers separately enforce public/private access and principal grants.
     """
     from .imported_services import uses_imported_evidence
@@ -351,8 +351,11 @@ def _authorize_approved_release(db, mapping, digest, now=None):
                 or not _payload_evidence_matches(db, approval, execution, service, active, now)):
             return deny('approval_evidence_changed', approval)
         try:
-            require_current(approval, now)
+            from .continuous_approvals import require_authority
+            require_authority(db, approval, now)
         except ValueError:
+            if 'continuous_approval' in snapshot:
+                return deny('continuous_approval_blocked', approval)
             return deny('approval_not_current', approval)
         return AuthorizationDecision(True, 'approved', approval.id, execution.id)
     return deny('digest_not_approved')

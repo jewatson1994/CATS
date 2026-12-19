@@ -58,7 +58,7 @@ from . import scan_protocol
 from .performance import PerformanceMiddleware, install_sqlalchemy_diagnostics
 from .authorization_revision import cache_scope, current_revision as current_authorization_revision, session_identity
 from .status_contracts import validation_revision
-from . import service_posture as posture
+from . import poam_compliance, service_posture as posture
 from .execution_summaries import install_execution_summary_hooks
 install_sqlalchemy_diagnostics(engine, SessionLocal.class_)
 # Background-pool statements issued while serving a request (inline posture
@@ -131,6 +131,7 @@ from .runtime_version import deployed_version
 from .remediation import build_plan, candidate_files, classify_policy_finding, plan_yaml, static_validation, versioned_charts, summarize_grype_reports, summarize_configuration_report, resolve_decisions, plan_digest
 from .remediation_summary import build_summary as build_remediation_summary, artifacts as remediation_summary_artifacts
 from . import cyber_approvals
+from . import continuous_approvals
 from . import risk_routes, discovery_routes, discovery_distributions
 from . import vex_models, risk_models, intelligence_models, native_vex_models, discovery_models
 from . import oci_models, oci_lifecycle, oci_admin
@@ -502,6 +503,7 @@ from .review_imports import router as review_import_router
 app.include_router(review_import_router)
 app.include_router(service_oci.router)
 app.include_router(cyber_approvals.router)
+app.include_router(continuous_approvals.router)
 app.include_router(risk_routes.router)
 app.include_router(discovery_routes.router)
 from .topic_intake_admin import router as topic_admin_router
@@ -1515,6 +1517,7 @@ def page_context(auth: AuthContext, **values):
                 access_notifications.append({"label": "Access requested", "service": name, "href": "/admin#access-requests"})
             from .runtime_application_routes import runtime_notifications
             actionable_notifications = (access_notifications + runtime_notifications(nav_db, auth)
+                + continuous_approvals.notifications(nav_db, auth)
                 + artifact_catalog_routes.replacement_notifications(nav_db, auth)
                 + actionable_notifications)
             pending_request_count = len(actionable_notifications)
@@ -1554,6 +1557,7 @@ CONFIG_DEFAULTS = {
     "overdue_days": "90",
     "hardening_overdue_days": "90",
     "hardening_noncompliant": "true",
+    poam_compliance.SETTING: "false",
     "warning_days": "14",
     "exception_max_days": "365",
     "skipped_images_incomplete": "true",
@@ -1937,8 +1941,13 @@ def workbook_response(workbook: Workbook, filename: str):
 
 def service_view(service: Service, now: datetime, configuration: dict[str, str] | None = None):
     configuration = configuration or CONFIG_DEFAULTS
+    from sqlalchemy.orm import object_session
     from .replica_findings import evidence_time
     now = evidence_time(configuration, now)
+    if hasattr(service, '_sa_instance_state'):
+        poams, policy_poams = poam_compliance.for_service(object_session(service), service.id, configuration, now)
+    else:
+        poams, policy_poams = getattr(service, '_approved_poams', ({}, {}))
     captured_findings = configuration.get('_replica_findings')
     overdue_days = max(1, int(configuration.get("overdue_days", "90")))
     warning_days = max(1, int(configuration.get("warning_days", "14")))
@@ -1953,7 +1962,7 @@ def service_view(service: Service, now: datetime, configuration: dict[str, str] 
     def due_days_for(finding):
         return raw_due_by_severity.get(finding.severity.lower(), overdue_days) if configuration.get("compliance_mode") == "raw" else overdue_days
     due_dates = {f.id: aware(f.episode_started) + timedelta(days=due_days_for(f)) for f in active_all}
-    overdue = [f for f in active_all if now >= due_dates[f.id] and not vulnerability_exceptions[f.id]]
+    overdue = [f for f in active_all if now >= due_dates[f.id] and not vulnerability_exceptions[f.id] and f.id not in poams]
     warning_items = []
     warning_cutoff = now + timedelta(days=warning_days)
     for finding in active_all:
@@ -1986,7 +1995,8 @@ def service_view(service: Service, now: datetime, configuration: dict[str, str] 
     policy_excepted = [finding for finding in policy_active_all if policy_exceptions[finding.id]]
     policy_noncompliant = [
         finding for finding in policy_active_all
-        if hardening_noncompliant and not policy_exceptions[finding.id] and now >= policy_due_dates[finding.id]
+        if hardening_noncompliant and not policy_exceptions[finding.id] and finding.id not in policy_poams
+        and now >= policy_due_dates[finding.id]
     ]
     policy_noncompliant_ids = {finding.id for finding in policy_noncompliant}
     policy_findings = [
@@ -2062,7 +2072,6 @@ def service_view(service: Service, now: datetime, configuration: dict[str, str] 
     if captured_findings is not None:
         risk_eligible = {fid for fid, row in captured_findings.items() if row['eligible']}
         risk_findings = {fid for fid, row in captured_findings.items() if row['noncompliant']}
-    from sqlalchemy.orm import object_session
     from .native_vex import excluded_finding_ids
     vex_excluded_ids = set(getattr(service, '_native_vex_excluded_ids', ()))
     if hasattr(service, '_sa_instance_state'):
@@ -2070,6 +2079,7 @@ def service_view(service: Service, now: datetime, configuration: dict[str, str] 
     vex_excluded_ids.difference_update(fid for fid, exception in vulnerability_exceptions.items() if exception)
     risk_eligible.difference_update(vex_excluded_ids)
     risk_findings.difference_update(vex_excluded_ids)
+    risk_findings.difference_update(poams)
     excepted = [f for f in active_all if f.id in risk_eligible and vulnerability_exceptions[f.id]]
     active = [
         finding for finding in active_all
@@ -2146,6 +2156,7 @@ def service_view(service: Service, now: datetime, configuration: dict[str, str] 
         "overdue_days": overdue_days, "hardening_overdue_days": hardening_overdue_days,
         "hardening_noncompliant": hardening_noncompliant,
         "poam_active": poam_active,
+        "approved_poams": poams, "approved_policy_poams": policy_poams,
         "warning_days": warning_days, "warning_items": warning_items,
     }
 
@@ -2222,6 +2233,7 @@ def service_overview_rows_detailed(
     # or historical observation payload is hydrated.
     finding_rows = db.execute(select(
         Finding.id, Finding.service_id, Finding.cve, Finding.severity, Finding.episode_started,
+        poam_compliance.covered(Finding, configurations, now).label("poam_covered"),
     ).where(Finding.service_id.in_(service_ids), Finding.active.is_(True))).all()
     finding_by_service: dict[int, list] = {}
     finding_ids = []
@@ -2255,6 +2267,7 @@ def service_overview_rows_detailed(
 
     policy_rows = db.execute(select(
         PolicyFinding.id, PolicyFinding.service_id, PolicyFinding.severity, PolicyFinding.episode_started,
+        poam_compliance.covered(PolicyFinding, configurations, now).label("poam_covered"),
     ).where(PolicyFinding.service_id.in_(service_ids), PolicyFinding.active.is_(True))).all()
     policy_by_service: dict[int, list] = {}
     policy_ids = []
@@ -2318,7 +2331,7 @@ def service_overview_rows_detailed(
             )) for row in active_findings
         }
         exception_ids = {row.id for row in active_findings if row.id in active_exception_ids}
-        overdue_ids = {row.id for row in active_findings if now >= due_dates[row.id] and row.id not in exception_ids}
+        overdue_ids = {row.id for row in active_findings if now >= due_dates[row.id] and row.id not in exception_ids and not row.poam_covered}
         compliance_mode = cfg.get("compliance_mode", "risk_based")
         risk_eligible = {row.id for row in active_findings} if compliance_mode == "raw" else set()
         risk_findings = set(overdue_ids) if compliance_mode == "raw" else set()
@@ -2362,6 +2375,7 @@ def service_overview_rows_detailed(
         vex_excluded_ids = excluded_finding_ids(db, service.id, now) - exception_ids
         risk_eligible.difference_update(vex_excluded_ids)
         risk_findings.difference_update(vex_excluded_ids)
+        risk_findings.difference_update(row.id for row in active_findings if row.poam_covered)
         excepted_count = len(risk_eligible & exception_ids)
         active_count = len(risk_eligible - risk_findings - exception_ids)
         policy_active = policy_by_service.get(service.id, [])
@@ -2370,7 +2384,7 @@ def service_overview_rows_detailed(
         policy_due = {row.id: aware(row.episode_started) + timedelta(days=hardening_overdue_days) for row in policy_active}
         policy_excepted_count = sum(row.id in active_policy_exception_ids for row in policy_active)
         policy_noncompliant_count = sum(
-            hardening_noncompliant and row.id not in active_policy_exception_ids and now >= policy_due[row.id]
+            hardening_noncompliant and row.id not in active_policy_exception_ids and not row.poam_covered and now >= policy_due[row.id]
             for row in policy_active
         )
         policy_visible_count = len(policy_active) - policy_excepted_count - policy_noncompliant_count
@@ -2507,7 +2521,7 @@ def _hardening_overdue_expression(configurations: dict[int, dict[str, str]], now
         if enabled:
             parts.append(and_(member_of(PolicyFinding.service_id, service_ids, numeric=True),
                               PolicyFinding.episode_started <= now - timedelta(days=days)))
-    return or_(*parts) if parts else false()
+    return and_(or_(*parts), ~poam_compliance.covered(PolicyFinding, configurations, now)) if parts else false()
 
 
 def _risk_finding_expressions(
@@ -2606,6 +2620,9 @@ def _risk_finding_expressions(
             noncompliant_parts.append(and_(service_scope, or_(*noncompliant)))
     eligible_result = or_(*eligible_parts) if eligible_parts else false()
     noncompliant_result = or_(*noncompliant_parts) if noncompliant_parts else false()
+    # The classification writer stores the rule alone, never a short-lived decision.
+    if override is None:
+        noncompliant_result = and_(noncompliant_result, ~poam_compliance.covered(Finding, configurations, now))
     if native_disposition:
         from .native_vex import finding_excluded
         # Existing exceptions retain their explicit lifecycle status.
@@ -4329,7 +4346,7 @@ def _stage_scan_inputs(directory, job_id, lines, chart_archives, image_archive, 
     return skipped_charts, checksum
 
 
-def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] | None = None, chart_urls: list[str] | None = None, image_archive: tuple[bytes, str] | None = None, ingest_service_id: str | None = None, job_kind: str = "scan", sbom_formats: list[str] | None = None, cyclonedx_spec_version: str = "1.5", trusted_ca_certificates: list[dict] | None = None, definition_context: dict | None = None, definition_sources: list[str] | None = None, definition_skipped: list[str] | None = None, definition_summary: dict | None = None, ingest_service_version: str = "", definition_component: dict | None = None, definition_components: list[dict] | None = None, owner_user_id: int | None = None, capability_token: str | None = None, ingest_scope: str = "auto", compose_uploads: list[tuple[Any, str]] | None = None, compose_files: list[str] | None = None, compose_profiles: list[str] | None = None, compose_preview: bool = False, proposal_context: dict | None = None, schedule_context: dict | None = None, compose_variables: dict[str, str] | None = None, helm_values: list[str] | None = None) -> str:
+def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] | None = None, chart_urls: list[str] | None = None, image_archive: tuple[bytes, str] | None = None, ingest_service_id: str | None = None, job_kind: str = "scan", sbom_formats: list[str] | None = None, cyclonedx_spec_version: str = "1.5", trusted_ca_certificates: list[dict] | None = None, definition_context: dict | None = None, definition_sources: list[str] | None = None, definition_skipped: list[str] | None = None, definition_summary: dict | None = None, ingest_service_version: str = "", definition_component: dict | None = None, definition_components: list[dict] | None = None, owner_user_id: int | None = None, capability_token: str | None = None, ingest_scope: str = "auto", compose_uploads: list[tuple[Any, str]] | None = None, compose_files: list[str] | None = None, compose_profiles: list[str] | None = None, compose_preview: bool = False, proposal_context: dict | None = None, schedule_context: dict | None = None, compose_variables: dict[str, str] | None = None, helm_values: list[str] | None = None, reassessment_event_id: str | None = None) -> str:
     from .compose_ingestion import ComposeInputError, validate_variables
     try:
         compose_variables = validate_variables({} if compose_variables is None else compose_variables)
@@ -4390,6 +4407,8 @@ def _start_public_scan(image_list: str, chart_archives: list[tuple[bytes, str]] 
     if helm_values:
         payload["helm_values_configured"] = True
     payload["proposal_context"] = proposal_context or {}
+    if reassessment_event_id:
+        payload["reassessment_event_id"] = reassessment_event_id
     if schedule_context:
         payload["schedule_context"] = schedule_context
     payload.update(security)
@@ -5083,12 +5102,13 @@ def ingest_public_scan(
     if auth.accessible_service_ids("scan.ingest") == set():
         raise HTTPException(status_code=403, detail="Scan ingest permission is required")
     _authorized_public_job(job_id, auth, request)
-    from .oci_lifecycle import guard_reassessment_ingest
-    guard_reassessment_ingest(db, job_id)
     with PUBLIC_JOB_LOCK:
         if job_id not in PUBLIC_JOBS:
             raise HTTPException(status_code=404, detail="Job not found or expired")
         job = PUBLIC_JOBS[job_id]
+    from .oci_lifecycle import guard_reassessment_ingest
+    guard_reassessment_ingest(db, job_id, job=job, service_key=service_id,
+                              service_version=service_version, scan_scope=scan_scope)
     if job.get("proposal_context"):
         raise HTTPException(409, "Proposed inventory scans cannot be ingested into active service evidence")
     topic_job = bool(job.get("topic_intake"))
@@ -11214,7 +11234,11 @@ def general_policy_page(request: Request, group_id: str = "", db: Session = Depe
     selected_group_id = requested_group_scope(group_id or (str(groups[0].id) if groups else None), db, auth) if groups else None
     configuration = get_configuration(db, selected_group_id)
     configuration[release_validity.PORTAL_SETTING] = release_validity.settings_for_group(db, selected_group_id).get(release_validity.PORTAL_SETTING, os.environ.get(release_validity.SETTING, "90"))
-    configuration["log_level"] = get_global_configuration(db).get("log_level", configuration.get("log_level", "INFO"))
+    global_configuration = get_global_configuration(db)
+    configuration["log_level"] = global_configuration.get("log_level", configuration.get("log_level", "INFO"))
+    group_poam_policy = db.scalar(select(PortalSetting.value).where(
+        PortalSetting.key == scoped_setting_key(poam_compliance.SETTING, selected_group_id),
+        PortalSetting.group_id == selected_group_id)) if selected_group_id else None
     try:
         retention_days = int(configuration.get("audit_retention_days", "365") or "365")
     except ValueError:
@@ -11234,10 +11258,43 @@ def general_policy_page(request: Request, group_id: str = "", db: Session = Depe
                            "mode": purpose_template_policy(db, kind, selected_group_id)[2],
                            "enabled_count": sum(c["enabled"] for c in purpose_template_policy(db, kind, selected_group_id)[0])}
                           for kind in PURPOSE_CATALOG],
-        configuration=configuration, cyber_warning_policy=parse_json(get_global_configuration(db).get("cyber_warning_policy"), {}),
+        configuration=configuration, cyber_warning_policy=parse_json(global_configuration.get("cyber_warning_policy"), {}),
+        may_manage_global_policy=auth.can_manage_group(None),
+        global_poam_policy=global_configuration[poam_compliance.SETTING],
+        group_poam_policy=group_poam_policy or "inherit",
         saved=request.query_params.get("saved") == "1",
         retained_count=retained_count, shown_count=len(events),
     ))
+
+
+@app.post("/admin/poam-policy")
+def save_poam_policy(
+    approved_poams_compliant: str = Form(), group_id: str = Form(default=""),
+    csrf_token: str = Form(), db: Session = Depends(get_db), auth: AuthContext = Depends(require_config_scope),
+):
+    check_csrf(auth, csrf_token)
+    scope = requested_group_scope(group_id, db, auth)
+    if scope is not None and not db.get(Group, scope):
+        raise HTTPException(404, detail="Group not found")
+    if approved_poams_compliant not in {"true", "false"} and not (scope and approved_poams_compliant == "inherit"):
+        raise HTTPException(422, detail="Invalid POA&M compliance policy")
+    key = scoped_setting_key(poam_compliance.SETTING, scope)
+    setting = db.scalar(select(PortalSetting).where(PortalSetting.key == key))
+    if approved_poams_compliant == "inherit":
+        if setting:
+            db.delete(setting)
+    else:
+        if not setting:
+            setting = PortalSetting(key=key, group_id=scope)
+            db.add(setting)
+        setting.value = approved_poams_compliant
+        setting.updated_by_id = auth.user.id
+        setting.updated_at = utcnow()
+    record_audit(db, auth, "poam_policy.updated", "group" if scope else "portal", str(scope or "global"),
+                 changed=[poam_compliance.SETTING], group_id=scope, mode=approved_poams_compliant)
+    db.commit()
+    suffix = f"&group_id={scope}" if scope else ""
+    return RedirectResponse(f"/admin/general-policy?saved=1{suffix}", status_code=303)
 
 
 @app.post("/admin/audit-policy")

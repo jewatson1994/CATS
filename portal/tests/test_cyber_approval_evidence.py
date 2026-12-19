@@ -310,6 +310,27 @@ def test_portable_capture_freezes_canonical_decisions_without_local_secrets():
         assert db.scalar(select(FindingClassification)) is None
 
 
+def test_continuous_preview_uses_real_frozen_service_and_chart(tmp_path, monkeypatch):
+    from app import continuous_approvals as controls, cyber_approvals
+    seeded()
+    monkeypatch.setattr('app.service_exports.write_all', fake_export)
+    with SessionLocal() as db:
+        service = db.scalar(select(Service))
+        ready = evidence.readiness(db, service)
+        assert ready['ready'], ready['blockers']
+        snapshot = evidence.freeze(db, service, SimpleNamespace(), ready, tmp_path)
+        row = cyber_approvals.CyberApproval(service_id=service.id, variant='current_service',
+            source_execution_id=ready['execution'].id, snapshot=snapshot, status='pending',
+            snapshot_digest=cyber_approvals.digest(snapshot))
+        assert controls.service_eligible(row)
+        spec = controls.normalize(dict(scope='service', rules={
+            'critical': dict(action='deny'), 'high': dict(action='warn'),
+            'scan_age': dict(action='deny', threshold=7), 'sbom': dict(action='deny')}))
+        checks = controls.check(db, row, spec, datetime.now(timezone.utc))
+        assert {c['key']: c['state'] for c in checks} == {
+            'integrity': 'pass', 'critical': 'pass', 'high': 'warn', 'sbom': 'pass', 'scan_age': 'pass'}
+
+
 def test_ready_uses_exact_scan_and_preserves_chart_values_and_inventory(tmp_path, monkeypatch):
     seeded()
     monkeypatch.setattr('app.service_exports.write_all', fake_export)

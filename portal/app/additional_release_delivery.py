@@ -241,6 +241,8 @@ def run(ctx, payload):
                     raise JobError('Additional delivery authorization changed')
                 if kind == 'release':
                     try:
+                        from .continuous_approvals import require_authority
+                        require_authority(db, row)
                         release_validity.require_current(row)
                     except ValueError as exc:
                         raise JobError(str(exc)) from None

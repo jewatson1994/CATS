@@ -37,6 +37,8 @@ def prepare_findings_view(db, service, now, configuration, service_view_callback
     })
     from .native_vex import excluded_finding_ids
     proxy._native_vex_excluded_ids = excluded_finding_ids(db, proxy.id, now)
+    from .poam_compliance import for_service
+    proxy._approved_poams = for_service(db, proxy.id, configuration, now)
     proxy.findings = _rows(db, Finding, Finding.service_id == service.id, order_by=Finding.id)
     proxy.policy_findings = _rows(db, PolicyFinding, PolicyFinding.service_id == service.id,
                                   order_by=PolicyFinding.id)

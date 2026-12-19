@@ -163,14 +163,14 @@ def test_overview_retained_summary_matches_legacy_evidence_and_frontend_counts()
     from app.frontend import page_data
     from app.overview import normalize_overview
     source = ast.parse((Path(__file__).parents[1] / "app/main.py").read_text(encoding="utf-8"))
-    function = next(node for node in source.body if isinstance(node, ast.FunctionDef)
-                    and node.name == "service_overview_rows_aggregated")
+    functions = [node for node in source.body if isinstance(node, ast.FunctionDef)
+                 and node.name in {"service_overview_rows_aggregated", "_archived_service_ids"}]
     namespace = {"__package__": "app", **vars(models),
                  **{key: getattr(sa, key) for key in ("select", "and_", "func", "case")},
                  "_risk_finding_expressions": lambda *args: (sa.true(), sa.false(), False),
                  "_hardening_overdue_expression": lambda *args: sa.false()}
     isolated = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-                                function], type_ignores=[])
+                                *functions], type_ignores=[])
     exec(compile(ast.fix_missing_locations(isolated), "isolated_overview", "exec"), namespace)
     engine, db, scan = setup_database()
     service = db.get(Service, scan.service_id)

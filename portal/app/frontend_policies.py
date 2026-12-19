@@ -19,7 +19,8 @@ def safe_detail(item):
 
 
 def policies_data(context, formatter=None):
-    data = fields(context, ('saved', 'selected_group_id', 'shown_count', 'retained_count'))
+    data = fields(context, ('saved', 'selected_group_id', 'shown_count', 'retained_count',
+                            'may_manage_global_policy', 'global_poam_policy', 'group_poam_policy'))
     data['configuration'] = fields(context.get('configuration', {}), CONFIG_FIELDS)
     data['groups'] = [fields(group, ('id', 'name')) for group in context.get('groups', [])]
     data['selected_group'] = fields(context['selected_group'], ('id', 'parent_id')) if context.get('selected_group') else None

@@ -123,6 +123,7 @@ def test_overview_route_matches_original_context_without_history_graph(monkeypat
         end = source.index("    if simplified:", start)
         function = "def original_overview():\n" + source[start:end]
         namespace = dict(vars(main), db=db, service=canonical_service, overview=True,
+            configuration=main.CONFIG_DEFAULTS,
             latest_execution=max(canonical_service.executions, key=lambda scan: (main.aware(scan.scanned_at), scan.id)),
             view=canonical_view, validation_records=runs, latest_validation=main.deployment_validation_view(runs[0]),
             request=request, auth=auth, now=now, finding_type="all", archive_pending=False)
