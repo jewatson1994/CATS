@@ -6,7 +6,7 @@ reviewable toolchain:
 
 - Syft 1.31.0 for SBOM generation (checksum-pinned static upstream binary)
 - Grype 0.98.0 for offline vulnerability scanning (checksum-pinned static upstream binary)
-- Trivy `0.69.3` for configuration and rendered Kubernetes manifest scanning
+- Trivy `0.69.3` for offline vulnerability, configuration and rendered Kubernetes manifest scanning
 - Dockle `0.4.15` for container-image hardening checks
 - Helm `4.2.3` for linting, dependency handling, and deterministic rendering
 - Docker CLI, `jq`, `yq`, Bash, curl, wget, git, Miller, zstd, and supporting tools
@@ -140,21 +140,28 @@ The runtime cache path is:
 /opt/catscan/trivy-cache
 ```
 
-It is exposed as `TRIVY_CACHE_DIR` and is writable for CI jobs. To bundle an
-approved vulnerability database for future Trivy vulnerability use, place the
-reviewed files here before rebuilding:
+The scanner reads this directory through `TRIVY_CACHE_DIR`. GitHub supplies
+a unique `TRIVY_DB_REFRESH` build argument for each release attempt. The
+pinned Trivy CLI downloads the schema 2 vulnerability database from
+`ghcr.io/aquasecurity/trivy-db:2`, with `mirror.gcr.io/aquasec/trivy-db:2`
+as a fallback. The build rejects a source whose `UpdatedAt` is over 48 hours
+old or more than 10 minutes ahead of the build clock. A native scan checks
+that the database returns findings with networking disabled.
 
-```text
-trivy-cache/
-  db/
-    trivy.db
-    metadata.json
+For a disconnected local build, omit `TRIVY_DB_REFRESH` and follow the
+[preloaded database instructions](trivy-cache/README.md). The image disables
+automatic database and check updates. The portal uses a private writable cache
+for each scan and publishes managed updates separately. Existing data volumes
+retain their contents across upgrades.
+
+To repeat the release freshness and offline checks with the scanner account,
+run the following command. Omit `--fresh` to test an older offline snapshot.
+
+```bash
+docker run --rm --network none --read-only --user 10002:10002 \
+  --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+  --entrypoint catscan-trivy-db catscan:local check --fresh
 ```
-
-Those DB files are not needed for the planned configuration/Helm scans. Avoid
-sharing one writable Trivy cache between concurrent scanner processes because
-the local cache uses file locking; copy it per job when parallel scans are
-required.
 
 ## Offline Helm and umbrella charts
 

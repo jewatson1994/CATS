@@ -28,13 +28,16 @@ on:
       - "portal/tests/test_native_vex_consumers.py"
       - "portal/tests/test_*intelligence*.py"
       - "scripts/build-embedded-intelligence.py"
+      - "scripts/stage-policy-feeds.py"
+      - "portal/tests/test_release_policy_feeds.py"
       - "scripts/embedded_*.py"
       - "scripts/intelligence_terms.py"
       - "scripts/requirements-intelligence-build.txt"
       - ".github/workflows/**"
       - ".github/scripts/**"
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "0 20 * * 0"
+      timezone: "America/New_York"
   workflow_dispatch:
 
 permissions:
@@ -42,11 +45,11 @@ permissions:
 
 jobs:
   verify:
-    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     uses: ./.github/workflows/test-and-package-cats.yml
 
   release:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/test-and-package-cats.yml
     with:
       publish: true

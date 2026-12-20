@@ -1,12 +1,13 @@
-# Optional Trivy cache
+# Disconnected Trivy builds
 
-This directory is copied to `/opt/catscan/trivy-cache` in the CATScan image.
-For offline vulnerability scanning, place the reviewed Trivy DB files at:
+For a disconnected local build, omit the `TRIVY_DB_REFRESH` argument and
+place the reviewed schema 2 database files under this directory.
 
 ```text
 db/trivy.db
 db/metadata.json
 ```
 
-Configuration scans do not require those files. CATScan uses the checks bundle
-embedded in the pinned Trivy binary when `catscan-trivy-config` is used.
+The build validates these two files and runs an offline scan. A nonempty
+`TRIVY_DB_REFRESH` forces a fresh download from official sources and ignores
+the local seed. Configuration scans use the checks embedded in Trivy.

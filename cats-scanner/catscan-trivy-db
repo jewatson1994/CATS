@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Seed the scanner image at build time and verify its native offline Trivy DB."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+REPOSITORIES = ("ghcr.io/aquasecurity/trivy-db:2", "mirror.gcr.io/aquasec/trivy-db:2")
+FILES = ("metadata.json", "trivy.db")
+
+
+def validate(db, fresh):
+    for name in FILES:
+        path = db / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"missing or invalid {path}")
+    metadata = json.loads((db / "metadata.json").read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("Version") != 2:
+        raise ValueError("expected Trivy DB schema 2")
+    updated = datetime.fromisoformat(str(metadata.get("UpdatedAt")).replace("Z", "+00:00"))
+    if updated.tzinfo is None:
+        raise ValueError("missing time zone on Trivy DB UpdatedAt")
+    age = datetime.now(timezone.utc) - updated
+    if age < -timedelta(minutes=10) or (fresh and age > timedelta(hours=48)):
+        raise ValueError(f"Trivy DB UpdatedAt outside the release window ({updated.isoformat()})")
+    print(f"Trivy DB schema 2, UpdatedAt={updated.isoformat()}", flush=True)
+
+
+def prepare(cache, supplied, refresh):
+    # Never merge a release with a mounted cache, a prior attempt or a local DB.
+    cache.mkdir(parents=True, mode=0o755)
+    db = cache / "db"
+    if not refresh and supplied.is_dir():
+        validate(supplied, fresh=False)
+        db.mkdir()
+        for name in FILES:
+            shutil.copyfile(supplied / name, db / name)
+    else:
+        for repository in REPOSITORIES:
+            with tempfile.TemporaryDirectory(dir=cache) as stage:
+                candidate = Path(stage) / "db"
+                try:
+                    subprocess.run([
+                        "trivy", "image", "--download-db-only", "--db-repository", repository,
+                        "--cache-dir", stage, "--no-progress", "--disable-telemetry",
+                        "--skip-version-check", "--timeout", "10m",
+                    ], check=True)
+                    validate(candidate, fresh=True)
+                except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                    print(f"Rejected Trivy DB from {repository}: {exc}", file=sys.stderr)
+                    continue
+                candidate.rename(db)
+                break
+        else:
+            raise ValueError("no fresh Trivy DB available from the official repositories")
+    db.chmod(0o755)
+    for name in FILES:
+        (db / name).chmod(0o644)
+
+
+def check(cache, fresh):
+    validate(cache / "db", fresh)
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / "requirements.txt").write_text("requests==2.0.0\n", encoding="ascii")
+        report = subprocess.check_output([
+            "trivy", "filesystem", "--cache-dir", str(cache), "--cache-backend", "memory",
+            "--skip-db-update", "--skip-java-db-update", "--skip-check-update", "--offline-scan",
+            "--skip-version-check", "--disable-telemetry", "--scanners", "vuln",
+            "--format", "json", directory,
+        ], cwd=directory)
+    if not any(item.get("PkgName") == "requests" and item.get("VulnerabilityID")
+               for result in json.loads(report).get("Results", [])
+               for item in result.get("Vulnerabilities", [])):
+        raise ValueError("Trivy offline probe returned no findings for its test dependency")
+    print("Trivy DB usable offline: PASS")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("prepare").add_argument("supplied", type=Path)
+    commands.add_parser("check").add_argument("--fresh", action="store_true")
+    args = parser.parse_args()
+    cache = Path(os.environ.get("TRIVY_CACHE_DIR", "/opt/catscan/trivy-cache")).absolute()
+    try:
+        if args.command == "prepare":
+            prepare(cache, args.supplied, os.environ.get("TRIVY_DB_REFRESH"))
+        else:
+            check(cache, args.fresh)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Trivy DB: FAIL ({exc})")

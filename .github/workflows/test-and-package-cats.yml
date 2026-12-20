@@ -37,14 +37,14 @@ jobs:
           python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py \
             scanning-main/tests/test_helm_render_settings.py scanning-main/tests/test_sbom_components.py \
             scanning-main/tests/test_cats_cli_contract.py scanning-main/tests/test-helm-graph.py
-          python -m pytest --noconftest -q portal/tests/test_runtime_collector.py
+          python -m pytest --noconftest -q portal/tests/test_runtime_collector.py cats-scanner/test_trivy_db.py
           python runtime-agent/tests/test_chart.py
       - name: Test offline intelligence builder and publication safeguards
         working-directory: portal
         run: |
           python -m pip install -r ../scripts/requirements-intelligence-build.txt
           python -m pytest -q tests/test_embedded_intelligence_build.py tests/test_intelligence_limits.py \
-            tests/test_intelligence_terms.py tests/test_intelligence_release.py tests/test_embedded_vendors.py
+            tests/test_intelligence_terms.py tests/test_intelligence_release.py tests/test_release_policy_feeds.py tests/test_embedded_vendors.py
           python -m pytest -q tests/test_sbom_vex_identity.py tests/test_native_vex_consumers.py
       - name: Verify and package the CATS deployment chart
         run: |
@@ -74,7 +74,7 @@ jobs:
   image:
     name: Build and verify release images
     needs: checks
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && inputs.publish
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.publish
     runs-on: ubuntu-latest
     environment: intelligence-release
     timeout-minutes: 300
@@ -106,10 +106,17 @@ jobs:
           python -u scripts/build-embedded-intelligence.py --refresh --prepare-only \
             --cache "$cache" --output "$RUNNER_TEMP/cats-current" \
             --sequence "$sequence" --version "$(date -u +%Y.%m.%d).$sequence"
+          python scripts/stage-policy-feeds.py --cache "$cache" \
+            --candidate "$RUNNER_TEMP/cats-current" --output cats-image/policy
       - name: Verify feed freshness and sign the new snapshot
         env:
           CATS_INTELLIGENCE_SIGNING_KEY: ${{ secrets.CATS_INTELLIGENCE_SIGNING_KEY }}
         run: python -I .github/scripts/sign-intelligence.py
+      - name: Verify policy files against signed publisher hashes
+        run: |
+          set -euo pipefail
+          python scripts/stage-policy-feeds.py --verify-only \
+            --candidate portal/app/embedded_intelligence_data --output cats-image/policy | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Set release image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/cats-tool" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
@@ -124,11 +131,23 @@ jobs:
       - name: Build the two platforms of the release image
         run: |
           docker build --pull \
-            --build-arg GRYPE_DB_REFRESH="$GITHUB_RUN_ID" -f cats-scanner/Dockerfile -t catscan-base:ci .
+            --build-arg GRYPE_DB_REFRESH="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --build-arg TRIVY_DB_REFRESH="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -f cats-scanner/Dockerfile -t catscan-base:ci .
           docker build --build-arg CATSCAN_BASE_IMAGE=catscan-base:ci --build-arg CATS_VERSION="$GITHUB_SHA" \
             -f cats-image/Dockerfile.all-in-one -t "$IMAGE:$GITHUB_SHA" .
           docker buildx build --platform linux/arm64 --load --provenance=false --build-arg CATS_VERSION="$GITHUB_SHA" \
             -f cats-image/Dockerfile.runtime-arm64 -t cats-ci:arm64 .
+      - name: Verify packaged policy and scan with Trivy offline
+        run: |
+          set -euo pipefail
+          options=(--rm --network none --user 10002:10002 --read-only --cap-drop ALL)
+          sha256sum cats-image/policy/{kev.json,epss.csv} \
+            portal/app/embedded_intelligence_data/{manifest.json,manifest.sig,acquisition-lock.json} \
+            | sed -e 's|  cats-image/|  /app/|' -e 's|  portal/|  /app/|' \
+            | docker run -i "${options[@]}" --entrypoint sha256sum "$IMAGE:$GITHUB_SHA" -c -
+          docker run "${options[@]}" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --entrypoint catscan-trivy-db "$IMAGE:$GITHUB_SHA" check --fresh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify tools, backup and replica services
         run: |
           docker run --rm --entrypoint catscan-version "$IMAGE:$GITHUB_SHA"

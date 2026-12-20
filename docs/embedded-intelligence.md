@@ -63,7 +63,9 @@ Freshness uses original document and score publication dates plus acquisition me
 
 ## Published images
 
-Every release build on main (push, schedule or manual dispatch) downloads new publisher data with `--refresh` into an empty temporary cache. The October 2026 snapshot in the source tree is a historical fixture. The release job replaces the entire directory before Docker reads it. A failed acquisition, missing or empty source, changed reviewed licensing section, failed signature or stale VEX publication stops the build. There is no fallback to the fixture. PR checks use synthetic data and have no signing step. ARM64 remains the runtime collector.
+Every release on main (Sunday at 8 p.m. America/New_York or manual dispatch) downloads new publisher data with `--refresh` into an empty temporary cache. The October 2026 snapshot in the source tree is a historical fixture. The release job replaces the entire directory before Docker reads it. A failed acquisition, missing or empty source, changed reviewed licensing section, failed signature or stale VEX publication stops the build. There is no fallback to the fixture. PR checks use synthetic data and have no signing step. ARM64 remains the runtime collector.
+
+Before deleting the download cache the release stages the exact CISA KEV JSON and FIRST EPSS gzip bytes under `cats-image/policy/`. It verifies both against the signed acquisition lock and compares the final image bytes with the verified files. Release checks reject KEV older than 14 days, EPSS older than 72 hours and a Trivy vulnerability database older than 48 hours. The scanner fetches schema 2 into an empty cache on every attempt. The final amd64 image must find a known issue in a test dependency with networking disabled. These publication checks leave site-specific runtime policies and installation warnings intact.
 
 The GitHub job summary lists record counts, acquisition times, three VEX publisher dates, sequence and signed manifest digest. The release checks all 13 sources and requires Ubuntu archive and SUSE change-index modification times and the Red Hat weekly archive date to be within 14 days. Source-specific runtime age checks still apply. SUSE recommendation records remain informational. A successful rebuild updates `latest` only while its commit is still main. The original commit tag stays fixed. Pin the exact tested index digest in offline deliveries, especially after same-commit rebuilds.
 
@@ -77,6 +79,8 @@ Keep the acquisition cache and private release signing key outside the checkout.
 
 ```text
 python scripts/build-embedded-intelligence.py --cache <external-cache> --private-key <external-private-key.pem> --sequence <increasing-integer> --version <release-id> --ubuntu-max-bytes 524288 --refresh
+python scripts/stage-policy-feeds.py --candidate portal/app/embedded_intelligence_data --cache <external-cache> --output cats-image/policy
+python scripts/stage-policy-feeds.py --candidate portal/app/embedded_intelligence_data --verify-only --output cats-image/policy
 python scripts/build-cats-release.py --scanner-base catscan-base:local --tag cats:<release-id> --cats-version <release-id>
 ```
 

@@ -140,7 +140,7 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
 }
 if ($LASTEXITCODE -ne 0) { throw 'Disposable Docker daemon did not become ready' }
 Invoke-DiagnosticsDocker run --rm --pull never --network bridge --mount "type=volume,source=$run-docker-socket,target=/var/run" --entrypoint docker $toolsImage --host unix:///var/run/docker.sock pull $sourceImage
-Invoke-DiagnosticsDocker run --rm --pull never --network bridge --mount "type=volume,source=$run-trivy-cache,target=/trivy-cache" --entrypoint trivy $toolsImage image --cache-dir /trivy-cache --download-db-only --no-progress
+Invoke-DiagnosticsDocker run --rm --pull never --network bridge --mount "type=volume,source=$run-trivy-cache,target=/trivy-cache" -e TRIVY_SKIP_DB_UPDATE=false --entrypoint trivy $toolsImage image --cache-dir /trivy-cache --download-db-only --no-progress
 
 Invoke-DiagnosticsDocker run --rm --pull never --network bridge --mount "type=bind,source=$repo,target=/workspace,readonly" --mount "type=bind,source=$evidence,target=/evidence" --mount "type=volume,source=$run-docker-socket,target=/var/run" --mount "type=volume,source=$run-buildkit-socket,target=/run/acceptance-buildkit" --mount "type=volume,source=$run-trivy-cache,target=/trivy-cache" --workdir /workspace/portal --entrypoint /opt/cats-venv/bin/python $toolsImage /workspace/tests/diagnostics/live_tools_success.py --image $sourceImage --patched-tag "$run-patched" --docker-host unix:///var/run/docker.sock --buildkit-addr unix:///run/acceptance-buildkit/buildkitd.sock --cache-dir /trivy-cache --output /evidence/success
 ```

@@ -43,13 +43,14 @@ docker image inspect cats:1.3
 docker load --input cats-1.3.tar
 ```
 
-The scanner build pulls the current Grype database from Anchore. Always rebuild
+The scanner build pulls the Grype and Trivy vulnerability databases. Always rebuild
 that scanner layer with a new cache-busting value before building the final
 image; rebuilding only `Dockerfile.all-in-one` can reuse a binary-only base and
 produce an image with an empty Grype cache:
 
 ```bash
 docker build --pull --no-cache \
+  --build-arg TRIVY_DB_REFRESH="$(date -u +%Y%m%d%H%M%S)" \
   --build-arg GRYPE_DB_REFRESH="$(date -u +%Y%m%d%H%M%S)" \
   -f cats-scanner/Dockerfile -t catscan-base:local .
 python scripts/build-cats-release.py --scanner-base catscan-base:local \
@@ -68,10 +69,12 @@ unversioned local build instead.
 
 ## Refresh policy data
 
-`scripts/refresh-policy-data.sh` downloads the current CISA KEV catalog and
-EPSS snapshot into `policy/`. The scanner base image refreshes the Grype
-database during its Docker build; the final all-in-one image carries that
-database for offline runtime scans and patch jobs.
+For a local standalone refresh run `bash cats-image/scripts/refresh-policy-data.sh`.
+For a signed release use the [verified feeds](../docs/embedded-intelligence.md#published-images)
+from the same acquisition as the signed package. The image carries the KEV
+catalog, compressed EPSS scores, Grype and the Trivy schema 2 database.
+Docker initializes empty data volumes from the image. Check existing volumes
+and use Security Data Sources to update them without discarding local data.
 
 In an isolated environment, replace the files in `policy/` from your approved
 transfer process, then rebuild and publish the image.
@@ -86,6 +89,9 @@ both the immutable commit tag and `latest` to:
 ghcr.io/<github-owner>/cats-tool
 ```
 
-The workflow runs for pushes to `main`, on its maintenance schedule, and by
-manual dispatch. Deployment remains separate so an image can be promoted by
-immutable digest according to the destination environment's release process.
+Automatic image builds run on Sundays at 8 p.m. America/New_York.
+Pushes to `main` and matching pull requests run checks only. An operator
+can use Run workflow on `main` for an immediate release. Every release
+refreshes the feeds and verifies the packaged hashes and a disconnected
+Trivy scan. On a repeat build of the same commit the commit tag stays fixed.
+Use the published index digest for the exact build you tested.

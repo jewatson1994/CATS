@@ -5,3 +5,4 @@ cats-scanner/catscan-* text eol=lf
 
 # Preserve exact reproducible intelligence package bytes on every platform.
 portal/app/embedded_intelligence_data/* -text whitespace=-blank-at-eof,cr-at-eol
+cats-image/policy/* -text whitespace=-blank-at-eof,cr-at-eol

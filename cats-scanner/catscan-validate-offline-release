@@ -42,7 +42,7 @@ PY
 echo "Offline release validation:"
 verify_provider_bundles
 
-for tool in helm kubectl kind syft grype copa; do
+for tool in helm kubectl kind syft grype copa trivy; do
   if command -v "$tool" >/dev/null 2>&1; then
     version="$($tool version 2>/dev/null | head -n 1 || true)"
     echo "$tool binary: PASS${version:+ ($version)}"
@@ -83,3 +83,5 @@ else
   echo "Grype DB usable offline: FAIL"
   exit 1
 fi
+
+catscan-trivy-db check

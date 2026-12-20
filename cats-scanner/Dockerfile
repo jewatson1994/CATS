@@ -220,8 +220,7 @@ RUN set -eux; \
     fi; \
     find /opt/catscan/grype-db -type d -exec chmod 0755 {} +; \
     find /opt/catscan/grype-db -type f -exec chmod 0644 {} +; \
-    chmod 0755 /usr/local/bin/catscan-validate-offline-release; \
-    /usr/local/bin/catscan-validate-offline-release
+    chmod 0755 /usr/local/bin/catscan-validate-offline-release
 
 ENV CATS_SCANNER_VERSION=${CATS_SCANNER_VERSION} \
     CATS_SCANNING_ROOT=/opt/cats/scanning \
@@ -234,19 +233,25 @@ ENV CATS_SCANNER_VERSION=${CATS_SCANNER_VERSION} \
     SYFT_CHECK_FOR_APP_UPDATE=false \
     GRYPE_DB_METADATA=/opt/catscan/grype-db/latest.json
 
-# Optional pre-populated runtime caches. Trivy configuration scans can operate
-# with checks embedded in the pinned binary even when this cache is empty.
-COPY cats-scanner/trivy-cache /opt/catscan/trivy-cache
+# A per-build refresh token forces a clean, current release DB. Bind the optional
+# disconnected input only for this step so it cannot leak into an image layer.
+ENV TRIVY_CACHE_DIR=/opt/catscan/trivy-cache
+COPY --chmod=0755 cats-scanner/catscan-trivy-db /usr/local/bin/catscan-trivy-db
+ARG TRIVY_DB_REFRESH
+RUN --mount=type=bind,source=cats-scanner/trivy-cache,target=/tmp/trivy-input \
+    catscan-trivy-db prepare /tmp/trivy-input/db
+RUN --network=none /usr/local/bin/catscan-validate-offline-release
+
 COPY cats-scanner/helm-cache /opt/catscan/helm
 RUN mkdir -p \
-      /opt/catscan/trivy-cache \
       /opt/catscan/helm/cache \
       /opt/catscan/helm/config \
       /opt/catscan/helm/data \
-    && chmod -R a+rwX /opt/catscan/trivy-cache /opt/catscan/helm
+    && chmod -R a+rwX /opt/catscan/helm
 
-ENV TRIVY_CACHE_DIR=/opt/catscan/trivy-cache \
-    TRIVY_SKIP_CHECK_UPDATE=true \
+ENV TRIVY_SKIP_CHECK_UPDATE=true \
+    TRIVY_SKIP_DB_UPDATE=true \
+    TRIVY_SKIP_JAVA_DB_UPDATE=true \
     HELM_CACHE_HOME=/opt/catscan/helm/cache \
     HELM_CONFIG_HOME=/opt/catscan/helm/config \
     HELM_DATA_HOME=/opt/catscan/helm/data
