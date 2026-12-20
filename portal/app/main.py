@@ -75,7 +75,7 @@ from .runtime_diagnostics import runtime_failure_details
 from .helm_downloads import DownloadedChart, copy_bounded, close_downloads, check_space
 from .auth import (
     PERMISSIONS, APPLICATION_PERMISSIONS, SESSION_COOKIE, AuthContext, hash_password, record_audit,
-    require_permission, require_user, optional_user, seed_auth, token_hash, utcnow as auth_utcnow,
+    require_permission, require_user, optional_user, seed_auth, INITIAL_SETUP_STEPS, token_hash, utcnow as auth_utcnow,
     verify_password, oidc_enabled, oidc_authorization_url, oidc_exchange_code,
     provision_oidc_user, verify_oidc_id_token,
 )
@@ -1800,6 +1800,25 @@ def require_global_config_scope(auth: AuthContext = Depends(require_user)) -> Au
     return auth
 
 
+def may_run_setup(auth: AuthContext) -> bool:
+    return (not is_replica() and not auth.user.must_change_password
+            and auth.can_manage_group(None) and auth.has("role.manage"))
+
+
+def require_initial_setup(auth: AuthContext = Depends(require_global_config_scope)) -> AuthContext:
+    if not may_run_setup(auth):
+        raise HTTPException(403, detail="Initial setup requires a global administrator with a permanent password")
+    return auth
+
+
+def _setup_destination(db: Session, auth: AuthContext, destination: str = "/") -> str:
+    if destination == "/" and may_run_setup(auth):
+        step = db.scalar(select(PortalSetting.value).where(PortalSetting.key == "initial_setup"))
+        if step in INITIAL_SETUP_STEPS:
+            return "/admin/initial-setup"
+    return destination
+
+
 def _json_setting(configuration: dict, key: str, fallback):
     value = parse_json(configuration.get(key), fallback)
     return value if isinstance(value, type(fallback)) else fallback
@@ -1874,9 +1893,16 @@ def _validate_endpoint(value: str) -> str:
     raw = value.strip().rstrip("/")
     if "://" not in raw:
         raw = f"https://{raw}"
-    parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(422, detail="Invalid registry host or port") from None
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or port == 0 or parsed.netloc.endswith(":")
+            or not raw.isprintable() or any(c.isspace() for c in raw) or "\\" in raw):
         raise HTTPException(422, detail="Registry endpoint must be an HTTP or HTTPS URL")
+    if parsed.username is not None or "?" in raw or "#" in raw:
+        raise HTTPException(422, detail="Keep credentials, query strings and fragments out of the registry endpoint")
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
 
 
@@ -3003,7 +3029,7 @@ def _oidc_callback(request: Request, db: Session):
     next_path = request.cookies.get("cats_oidc_next", "/")
     if not next_path.startswith("/") or next_path.startswith("//") or "\\" in next_path:
         next_path = "/"
-    response = RedirectResponse(next_path if has_access else "/account/access", status_code=303)
+    response = RedirectResponse(_setup_destination(db, auth_context, next_path) if has_access else "/account/access", status_code=303)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     # The IdP callback and this redirect form a cross-site navigation. Strict
@@ -3108,7 +3134,7 @@ def login(
     destination = "/account/password" if user.must_change_password else (next if next.startswith("/") and not next.startswith("//") else "/")
     if not access_requests.has_effective_access(auth_context):
         destination = "/account/access"
-    response = RedirectResponse(destination, status_code=303)
+    response = RedirectResponse(_setup_destination(db, auth_context, destination), status_code=303)
     response.set_cookie(
         SESSION_COOKIE, raw_token, httponly=True, samesite="strict",
         secure=os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true",
@@ -3182,7 +3208,7 @@ def change_password(
     db.execute(delete(UserSession).where(UserSession.user_id == auth.user.id, UserSession.id != auth.session.id))
     record_audit(db, auth, "user.password_changed", "user", auth.user.id)
     db.commit()
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse(_setup_destination(db, auth), status_code=303)
 
 
 def _image_identity(reference: str | None, digest: str | None = None) -> tuple[str, str | None]:
@@ -8118,6 +8144,7 @@ def _services_dashboard_context(request: Request, db: Session, auth: AuthContext
         poam_pending_count=sum(item["pending"] for item in visible_poam) if has_totals else None,
         poam_overdue_count=sum(item["overdue"] for item in visible_poam) if has_totals else None,
         stage_groups=stage_groups if lifecycle == "active" else [],
+        setup_pending=configuration.get("initial_setup") in INITIAL_SETUP_STEPS and may_run_setup(auth),
         posture_refreshing=posture_meta["refreshing"] or matrix["posture_refreshing"],
         posture_preparing=matrix["posture_preparing"], posture_assessed=len(visible_all),
     )
@@ -11535,10 +11562,12 @@ def edit_service(
 
 @app.post("/admin/groups")
 def create_group(
-    name: str = Form(), description: str = Form(default=""), csrf_token: str = Form(),
+    name: str = Form(), description: str = Form(default=""), csrf_token: str = Form(), from_setup: bool = Form(False),
     db: Session = Depends(get_db), auth: AuthContext = Depends(require_permission("role.manage")),
 ):
     check_csrf(auth, csrf_token)
+    if from_setup:
+        require_initial_setup(auth)
     name = name.strip()[:120]
     if not name or db.scalar(select(Group).where(Group.name == name)):
         raise HTTPException(409, detail="Group name is invalid or already exists")
@@ -11547,7 +11576,62 @@ def create_group(
     db.flush()
     record_audit(db, auth, "group.created", "group", group.id, name=name)
     db.commit()
+    if from_setup:
+        return RedirectResponse("/admin/initial-setup?step=groups", status_code=303)
     return RedirectResponse("/admin?saved=1", status_code=303)
+
+
+@app.get("/admin/initial-setup", response_class=HTMLResponse)
+def initial_setup(request: Request, step: str = "", db: Session = Depends(get_db),
+                  auth: AuthContext = Depends(require_initial_setup)):
+    if step and step not in INITIAL_SETUP_STEPS:
+        raise HTTPException(422, detail="Unknown setup step")
+    configuration = get_global_configuration(db)
+    current = configuration.get("initial_setup")
+    pending = current in INITIAL_SETUP_STEPS
+    registries = configured_registries(configuration)
+    for registry in registries:
+        # Legacy endpoints may contain credentials, including in the generated name.
+        try:
+            _validate_endpoint(registry["endpoint"])
+        except HTTPException:
+            registry.update(display_name="Check endpoint in Settings", endpoint="")
+    return templates.TemplateResponse(request, "initial_setup.html", page_context(
+        auth, step=step or (current if pending else INITIAL_SETUP_STEPS[0]), pending=pending,
+        certificates=_json_setting(configuration, "trusted_ca_certificates", []),
+        registries=registries, groups=db.scalars(select(Group).order_by(Group.name)).all(),
+        automatic=daily_security_data.enabled(db),
+        security_data_sources={row.key: row for row in db.scalars(select(SecurityDataSource))},
+        security_data_defaults=DEFAULT_SOURCES,
+    ))
+
+
+async def _setup_source_fields(request: Request) -> dict[str, str]:
+    # Empty fields deliberately restore defaults. Missing fields must never clear saved mirrors.
+    form = await request.form()
+    return {key: form[key] for key in DEFAULT_SOURCES if isinstance(form.get(key), str)}
+
+
+@app.post("/admin/initial-setup")
+def save_initial_setup(
+    csrf_token: str = Form(), step: str = Form(), save_sources: bool = Form(False),
+    automatic: bool = Form(False), sources: dict[str, str] = Depends(_setup_source_fields),
+    db: Session = Depends(get_db), auth: AuthContext = Depends(require_initial_setup),
+):
+    check_csrf(auth, csrf_token)
+    if step not in (*INITIAL_SETUP_STEPS, "complete"):
+        raise HTTPException(422, detail="Unknown setup step")
+    if save_sources:
+        daily_security_data.save_setup_sources(db, auth, sources, automatic, _set_config_value)
+    state = db.scalar(select(PortalSetting).where(PortalSetting.key == "initial_setup").with_for_update())
+    # Revisiting the guide or submitting an old tab must never re-enable the redirect.
+    if step == "complete" and (state is None or state.value != "complete"):
+        _set_config_value(db, auth, "initial_setup", step, None)
+        record_audit(db, auth, "setup.completed", "portal", "global")
+    elif state is not None and state.value in INITIAL_SETUP_STEPS:
+        _set_config_value(db, auth, "initial_setup", step, None)
+    db.commit()
+    return RedirectResponse("/" if step == "complete" else f"/admin/initial-setup?step={step}", status_code=303)
 
 
 @app.get("/admin/configuration", response_class=HTMLResponse)
@@ -11572,6 +11656,7 @@ def configuration_page(request: Request, edit_os_id: str = "", db: Session = Dep
         "ca_configured": bool(validator_raw.get("ca_certificate"))}
     return templates.TemplateResponse(request, "configuration.html", page_context(
         auth,
+        may_run_setup=may_run_setup(auth),
         configuration=configuration,
         saved=request.query_params.get("saved") == "1",
         timezones=timezones,
@@ -12220,25 +12305,10 @@ def manage_security_data_source(source_key: str, csrf_token: str = Form(), actio
     has_listing = grype_listing is not None and bool(grype_listing.filename)
     if has_listing and (source_key != "grype" or action != "upload"):
         raise HTTPException(422, detail="Use latest.json with a manual Grype database upload")
-    record = daily_security_data.lock_source(db, source_key)
     if action == "save":
-        value = source.strip()
-        if len(value) > 2000:
-            raise HTTPException(422, detail="Source reference is too long")
-        parsed = urllib.parse.urlparse(value)
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise HTTPException(422, detail="Source references cannot contain credentials, query strings, or fragments")
-        if source_key != "trivy" and value:
-            if parsed.scheme not in {"https", "http"} or not parsed.netloc:
-                raise HTTPException(422, detail="Source must be an HTTP(S) URL")
-        if source_key == "trivy" and value and (value.startswith("-") or any(character.isspace() for character in value)):
-            raise HTTPException(422, detail="Trivy source must be one OCI repository reference")
-        record.source = value
-        record.status = "READY" if record.last_success_at else "CONFIGURED" if value else "NEVER_UPDATED"
-        record.failure_reason = None
-        record_audit(db, auth, "security_data.source_changed", "security_data_source", source_key,
-                     source=value)
+        daily_security_data.save_source(db, auth, source_key, source)
     else:
+        record = daily_security_data.lock_source(db, source_key)
         if action == "upload" and (file is None or not file.filename):
             if source_key == "grype":
                 raise HTTPException(422, detail="Select the Grype database archive (.tar.zst) to upload")
@@ -12270,13 +12340,15 @@ def test_oidc_configuration(csrf_token: str = Form(), db: Session = Depends(get_
 
 @app.post("/admin/configuration/registries")
 def save_registry_configuration(
-    csrf_token: str = Form(), registry_id: str = Form(default=""), display_name: str = Form(default=""),
+    csrf_token: str = Form(), from_setup: bool = Form(False), registry_id: str = Form(default=""), display_name: str = Form(default=""),
     endpoint: str = Form(default=""), namespace: str = Form(default=""), auth_mode: str = Form(default="none"),
     use_for_remediation: bool = Form(default=False),
     username: str = Form(default=""), password: str = Form(default=""), action: str = Form(default="save"),
     db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope),
 ):
     check_csrf(auth, csrf_token)
+    if from_setup:
+        require_initial_setup(auth)
     configuration = get_global_configuration(db)
     registries = parse_json(configuration.get("oci_registries"), [])
     if not isinstance(registries, list): registries = []
@@ -12285,6 +12357,12 @@ def save_registry_configuration(
         registries = [item for item in registries if str(item.get("id")) != registry_id]
     else:
         endpoint = _validate_endpoint(endpoint)
+        if from_setup:
+            parsed = urllib.parse.urlsplit(endpoint)
+            if parsed.scheme != "https" or parsed.path:
+                raise HTTPException(422, detail="Enter an HTTPS registry host and put the project path in Namespace")
+            if auth_mode == "credentials" and not (username.strip() and password.strip()):
+                raise HTTPException(422, detail="Enter both a registry username and a password or token")
         if auth_mode not in {"none", "credentials"}:
             raise HTTPException(422, detail="Unsupported registry authentication mode")
         existing = next((item for item in registries if str(item.get("id")) == registry_id), None)
@@ -12304,12 +12382,19 @@ def save_registry_configuration(
     _set_config_value(db, auth, "oci_registries", json.dumps(registries), None)
     record_audit(db, auth, "configuration.oci_registry_updated", "portal", "global", registry_id=registry_id, registry_action=action)
     db.commit()
+    if from_setup:
+        return RedirectResponse("/admin/initial-setup?step=registries", status_code=303)
     return RedirectResponse("/admin/configuration?saved=1", status_code=303)
 
 
 @app.post("/admin/configuration/registry-test")
-def test_registry_configuration(registry_id: str = Form(), csrf_token: str = Form(), db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope)):
+def test_registry_configuration(
+    registry_id: str = Form(), csrf_token: str = Form(), from_setup: bool = Form(False),
+    db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope),
+):
     check_csrf(auth, csrf_token)
+    if from_setup:
+        require_initial_setup(auth)
     configuration = get_global_configuration(db)
     registries = parse_json(configuration.get("oci_registries"), [])
     item = next((entry for entry in registries if str(entry.get("id")) == registry_id), None)
@@ -12321,7 +12406,7 @@ def test_registry_configuration(registry_id: str = Form(), csrf_token: str = For
         if item.get("auth_mode") == "credentials" and item.get("username") and item.get("password"):
             import base64
             token = base64.b64encode(f"{item['username']}:{decrypt_secret(item['password'])}".encode()).decode()
-            request.add_header("Authorization", f"Basic {token}")
+            request.add_unredirected_header("Authorization", f"Basic {token}")
         ca_bundle = configured_ca_bundle(configuration)
         if ca_bundle:
             import ssl
@@ -12342,6 +12427,8 @@ def test_registry_configuration(registry_id: str = Form(), csrf_token: str = For
     _set_config_value(db, auth, "oci_registries", json.dumps(registries), None)
     record_audit(db, auth, "configuration.oci_registry_tested", "portal", "global", registry_id=registry_id, status=status_text)
     db.commit()
+    if from_setup:
+        return RedirectResponse("/admin/initial-setup?step=registries", status_code=303)
     return RedirectResponse("/admin/configuration?saved=1", status_code=303)
 
 
@@ -12431,10 +12518,12 @@ def download_signing_public_key(db: Session = Depends(get_db), auth: AuthContext
 
 @app.post("/admin/configuration/trusted-certificates")
 async def update_trusted_certificates(
-    csrf_token: str = Form(), certificate: UploadFile | None = File(default=None),
+    csrf_token: str = Form(), from_setup: bool = Form(False), certificate: UploadFile | None = File(default=None),
     remove_fingerprint: str = Form(default=""), db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope),
 ):
     check_csrf(auth, csrf_token)
+    if from_setup:
+        require_initial_setup(auth)
     configuration = get_global_configuration(db)
     certificates = parse_json(configuration.get("trusted_ca_certificates"), [])
     if certificate and certificate.filename:
@@ -12452,6 +12541,8 @@ async def update_trusted_certificates(
     _set_config_value(db, auth, "trusted_ca_certificates", json.dumps(certificates), None)
     record_audit(db, auth, "configuration.trusted_ca_updated", "portal", "global", changed=["trusted_ca_certificates"])
     db.commit()
+    if from_setup:
+        return RedirectResponse("/admin/initial-setup?step=certificates", status_code=303)
     return RedirectResponse("/admin/configuration?saved=1", status_code=303)
 
 

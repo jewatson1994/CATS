@@ -33,6 +33,7 @@ const loaders: Record<string, () => Promise<any>> = {
   './features/jobs': () => import('./features/jobs'),
   './features/compliance': () => import('./features/compliance'),
   './features/compliance_frameworks': () => import('./features/compliance_frameworks'),
+  './features/initial_setup': () => import('./features/initial_setup'),
   './features/configuration': () => import('./features/configuration'),
   './features/dependency_watchlist': () => import('./features/dependency_watchlist'),
   './features/evidence_policy': () => import('./features/evidence_policy'),
@@ -109,6 +110,7 @@ const Requests = lazyPage('./features/remediations', 'Requests');
 const ServiceArchitecture = lazyPage('./features/service-architecture', 'Page');
 const Admin = lazyPage('./features/admin', 'Page');
 const Staging = lazyPage('./features/staging', 'Page');
+const InitialSetup = lazyPage('./features/initial_setup', 'Page');
 const Configuration = lazyPage('./features/configuration', 'Page');
 const Validators = lazyPage('./features/validators', 'Page');
 const Audit = lazyPage('./features/audit', 'Page');
@@ -134,7 +136,7 @@ export function preloadPages() {
 
 const routes = new Set(['/patch-campaigns', '/artifact-catalog', '/admin/risk-policy', '/risk-intelligence', '/', '/home', '/login', '/account/password', '/account/appearance', '/scan', '/discovery', '/runtime', '/sbom', '/patch', '/cybersecurity',
   '/cyber-approvals', '/approved-releases', '/imported-releases', '/admin/approved-release-destinations',
-  '/jobs', '/poam', '/remediations', '/requests', '/admin', '/admin/staging', '/admin/audit', '/admin/configuration', '/admin/diagnostics',
+  '/jobs', '/poam', '/remediations', '/requests', '/admin', '/admin/staging', '/admin/audit', '/admin/initial-setup', '/admin/configuration', '/admin/diagnostics',
   '/admin/validators', '/admin/general-policy', '/admin/evidence-policy', '/admin/workflow-policy', '/admin/compliance',
   '/admin/compliance-frameworks', '/admin/dependency-watchlist', '/admin/topic-polling', '/unclaimed-services']);
 /** Only page routes are intercepted. Export, auth and artifact links remain native. */
@@ -161,7 +163,7 @@ const pages: Record<string, ComponentType<{data: PageData}>> = {
   jobs: Jobs, remediations: Remediations, service_remediations: ServiceRemediations, remediation_report: RemediationReport, requests: Requests,
   service_architecture: ServiceArchitecture,
   risk_intelligence: RiskIntelligence,
-  admin: Admin, staging: Staging, configuration: Configuration, validators: Validators, audit: Audit, diagnostics: Diagnostics,
+  admin: Admin, staging: Staging, initial_setup: InitialSetup, configuration: Configuration, validators: Validators, audit: Audit, diagnostics: Diagnostics,
   general_policy: GeneralPolicy, evidence_policy: EvidencePolicy, workflow_policy: WorkflowPolicy,
   compliance: Compliance, compliance_frameworks: ComplianceFrameworks, dependency_watchlist: DependencyWatchlist,
   topic_polling: TopicPolling, unclaimed_services: UnclaimedServices,
@@ -185,7 +187,7 @@ const pageNames: Record<string, string> = {
   service_definitions: 'Service definitions', exchange: 'Data exchange', purpose_export_template: 'Export template', jobs: 'Jobs',
   remediations: 'Remediations', service_remediations: 'Remediations', remediation_report: 'Remediation results', requests: 'Requests',
   service_architecture: 'Architecture', risk_intelligence: 'Risk Policy', admin: 'Accounts and roles', staging: 'Service staging',
-  configuration: 'Settings', validators: 'Validators', audit: 'Audit Policy', diagnostics: 'Diagnostics Center', general_policy: 'General Policy', evidence_policy: 'Evidence Policy',
+  initial_setup: 'Initial setup', configuration: 'Settings', validators: 'Validators', audit: 'Audit Policy', diagnostics: 'Diagnostics Center', general_policy: 'General Policy', evidence_policy: 'Evidence Policy',
   workflow_policy: 'Workflow Policy', compliance: 'Vulnerability Policy', compliance_frameworks: 'Hardening Policy',
   dependency_watchlist: 'Dependency Watchlist', request_error: 'Request could not be completed', boozled: 'Something went wrong',
 };

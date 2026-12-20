@@ -25,7 +25,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload, object_session
 from .database import SessionLocal, get_db
 from .oidc_diagnostics import correlation_id
 from .account_models import OidcAccountIdentity, AccountRetirement
-from .models import AuditEvent, Group, OidcClaimMapping, OidcRoleEligibility, Role, Service, User, UserRoleAssignment, UserSession
+from .operating_mode import is_replica
+from .models import AuditEvent, Group, OidcClaimMapping, OidcRoleEligibility, PortalSetting, Role, Service, User, UserRoleAssignment, UserSession
 
 logger = logging.getLogger(__name__)
 
@@ -527,6 +528,9 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+INITIAL_SETUP_STEPS = ("certificates", "registries", "intelligence", "groups", "review")
+
+
 def seed_auth():
     with SessionLocal() as db:
         # Schema DDL is serialized separately; seed rows also need a shared
@@ -555,6 +559,10 @@ def seed_auth():
             db.flush()
             admin = db.scalar(select(Role).where(Role.name == "Administrator"))
             db.add(UserRoleAssignment(user=user, role=admin, service_id=None))
+            # Only the transaction creating the bootstrap account starts setup.
+            # An existing installation without this setting is already in use.
+            if not is_replica() and not db.scalar(select(PortalSetting.id).where(PortalSetting.key == "initial_setup")):
+                db.add(PortalSetting(key="initial_setup", value=INITIAL_SETUP_STEPS[0]))
         db.commit()
 
 

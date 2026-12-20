@@ -27,7 +27,7 @@ MIGRATED_PAGES = frozenset({"artifact_catalog.html", "artifact_recommendations.h
                             "service_dependencies.html", "service_artifacts.html", "service_validation.html",
                             "service_definitions.html", "exchange.html", "purpose_export_template.html",
                             "remediations.html", "service_remediations.html", "remediation_report.html", "requests.html", "service_architecture.html",
-                            "admin.html", "staging.html", "configuration.html", "validators.html", "audit.html", "general_policy.html", "evidence_policy.html", "workflow_policy.html", "compliance.html", "compliance_frameworks.html", "dependency_watchlist.html"})
+                            "admin.html", "staging.html", "initial_setup.html", "configuration.html", "validators.html", "audit.html", "general_policy.html", "evidence_policy.html", "workflow_policy.html", "compliance.html", "compliance_frameworks.html", "dependency_watchlist.html"})
 
 
 MIGRATED_PAGES |= {"replica.html", "cyber_overrides.html", "runtime.html", "imported_releases.html"}
@@ -210,7 +210,7 @@ def page_data(request, name, context, deployed_version=None, formatters=None):
         from .frontend_validators import validators_data
         data.update(validators_data(context))
         data["can"].update(data["validator_permissions"])
-    elif name in {"admin.html", "staging.html", "configuration.html", "audit.html"}:
+    elif name in {"admin.html", "staging.html", "initial_setup.html", "configuration.html", "audit.html"}:
         project_admin(data, name, context, can, formatters)
     elif name in {"general_policy.html", "evidence_policy.html", "workflow_policy.html", "compliance.html", "compliance_frameworks.html", "dependency_watchlist.html"}:
         data.update(policies_data(context, formatters.get("cats_datetime")))
@@ -292,6 +292,7 @@ def page_data(request, name, context, deployed_version=None, formatters=None):
         data["job"]["summary"]["formats"] = [_scalar(item) for item in _field(summary, "formats", [])]
         data["job"]["summary"]["compose"] = compose_data(_field(summary, "compose"))
     elif name == "dashboard.html":
+        data["setup_pending"] = bool(context.get("setup_pending"))
         if context.get("dashboard_url"):
             data["dashboard_url"] = context.get("dashboard_url")
         data.update(_fields(context, (

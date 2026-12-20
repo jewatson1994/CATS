@@ -5,6 +5,9 @@ import json
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import HTTPException
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -17,6 +20,7 @@ from .database import SessionLocal
 from .durable_jobs import JobCancelled, JobError, LeaseLost, now, run_worker, submit
 from .diagnostics import capture_failure, sanitize
 from .models import PortalSetting, SecurityDataSource
+from .oci_transport import valid_image_reference
 from .patching import redact
 from .trusted_ca import additional_pem
 
@@ -34,17 +38,82 @@ def enabled(db):
     return value is None or value.strip().lower() == "true"
 
 
-def lock_source(db, key):
+def lock_source(db, key, *, create=True):
     """Serialize saves, manual uploads and scheduled downloads for one feed."""
     if key not in security_data.SOURCE_KEYS:
         raise ValueError("Unknown security data source")
     query = select(SecurityDataSource).where(SecurityDataSource.key == key).with_for_update()
     record = db.scalar(query)
-    if record is None:
+    if record is None and create:
         insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
         db.execute(insert(SecurityDataSource).values(key=key).on_conflict_do_nothing(index_elements=["key"]))
         record = db.scalar(query)
     return record
+
+
+def _validated_source(key: str, source: str) -> str:
+    if key not in security_data.SOURCE_KEYS or not isinstance(source, str):
+        raise HTTPException(422, detail="Invalid security data source")
+    value = source.strip()
+    if not value:
+        return ""
+    if len(value) > 2000:
+        raise HTTPException(422, detail="Source reference is too long")
+    if not value.isprintable() or any(c.isspace() for c in value) or "\\" in value:
+        raise HTTPException(422, detail="Invalid security data source")
+    try:
+        parsed = urlsplit("//" + value if key == "trivy" else value)
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(422, detail="Invalid source host or port") from None
+    if parsed.username is not None or "?" in value or "#" in value:
+        raise HTTPException(422, detail="Source references cannot contain credentials, query strings, or fragments")
+    if not parsed.hostname or parsed.netloc.endswith(":") or port == 0 or "%" in parsed.netloc:
+        raise HTTPException(422, detail="Invalid source host or port")
+    if key == "trivy":
+        if not parsed.path or not valid_image_reference(value):
+            raise HTTPException(422, detail="Trivy source must be one OCI repository reference")
+    elif parsed.scheme not in {"https", "http"}:
+        raise HTTPException(422, detail="Source must be an HTTP(S) URL")
+    elif parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(422, detail="Remote sources must use HTTPS")
+    return value
+
+
+def _set_source(db, auth, record, value):
+    record.source = value
+    record.status = "READY" if record.last_success_at else "CONFIGURED" if value else "NEVER_UPDATED"
+    record.failure_reason = None
+    record_audit(db, auth, "security_data.source_changed", "security_data_source", record.key, source=value)
+
+
+def save_source(db, auth, key: str, source: str):
+    value = _validated_source(key, source)
+    _set_source(db, auth, lock_source(db, key), value)
+
+
+def _save_refresh_preference(db, auth, requested, set_config_value):
+    if requested != enabled(db):
+        set_config_value(db, auth, AUTO_SETTING, "true" if requested else "false", None)
+        record_audit(db, auth, "security_data.automatic_refresh_changed", "portal", "global", enabled=requested)
+
+
+def save_setup_sources(db, auth, sources: dict[str, str], enabled: bool, set_config_value):
+    """Validate the whole setup form before any writes. The caller owns the transaction."""
+    if sources.keys() != security_data.SOURCE_KEYS:
+        raise HTTPException(422, detail="Provide all four security data sources")
+    values = {}
+    for key in security_data.DEFAULT_SOURCES:
+        try:
+            values[key] = _validated_source(key, sources[key])
+        except HTTPException as exc:
+            raise HTTPException(422, detail=f"{key.upper()} - {exc.detail}") from None
+    # Use a consistent lock order. Keep absent defaults absent and retain failed refresh details on unchanged rows.
+    for key, value in values.items():
+        record = lock_source(db, key, create=bool(value))
+        if record is not None and record.source != value:
+            _set_source(db, auth, record, value)
+    _save_refresh_preference(db, auth, enabled, set_config_value)
 
 
 class RefreshSkipped(Exception):

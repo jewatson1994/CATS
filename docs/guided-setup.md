@@ -231,6 +231,39 @@ failure has a concrete service response. Use `--skip-registry` to finish host
 setup and configure this connection later through the portal. Check the
 connection and authorization in the portal before admitting consumers.
 
+## First sign-in to the main portal
+
+After you change the bootstrap administrator password, CATS opens **Initial setup**.
+If the installer already changed the password, sign in at the portal home page.
+The guide shows existing settings, including registries added during installation.
+You can use **Continue** without adding certificates, registries or groups.
+
+1. **Certificates** — If internal services use a private CA, upload the public root
+   and intermediate CA certificates as a PEM bundle. Keep the portal and OCI
+   listener certificates and private keys on the host.
+2. **OCI registries** — Enter each registry's HTTPS endpoint, optional namespace
+   and authentication method. Enter credentials in their own fields. Selecting
+   remediation staging replaces the previous staging registry. **Test connection**
+   checks the registry endpoint. Verify repository access separately.
+3. **Intelligence** — For an isolated installation, turn off **Refresh intelligence
+   daily** and select **Save and continue**. Use **Settings → Data** for manual
+   uploads and import status. For scheduled updates, supply reachable locations
+   for KEV (JSON), EPSS (CSV or CSV.gz), Grype (v6 latest.json or .tar.zst) and
+   Trivy (an OCI reference such as `registry.example.org/mirrors/trivy-db:2`).
+   Blank locations use public publishers. Daily refresh is on by default and runs
+   independently of this guide. Enforce site network restrictions before startup.
+4. **Groups** — Add team names and optional descriptions. Assign roles separately
+   in Administration. Creating a group grants no access.
+5. **Review** — Check the registry status, refresh schedule and effective sources.
+   Select **Finish setup** to return to Services. This closes the guide for the
+   installation. It does not run a scan or download intelligence.
+
+Each save takes effect immediately. **Finish later** keeps saved changes and the
+current step. Use **Resume initial setup** on Services or sign in again at the
+portal home page. Global administrators with configuration and role management
+permissions can reopen **Settings → Open initial setup** at any time. Upgrades
+do not automatically start the guide.
+
 ## Upgrade an existing installation
 
 Back up the existing deployment and database using the site's established

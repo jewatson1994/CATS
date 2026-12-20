@@ -1,0 +1,57 @@
+.initial-setup { max-width: 1080px; margin: 0 auto; }
+.setup-layout { display: grid; grid-template-columns: 218px minmax(0, 1fr); gap: var(--space-6); align-items: start; }
+.setup-layout nav ol, .setup-saved { list-style: none; margin: 0; padding: 0; }
+.setup-layout nav li { margin: 0 0 4px; }
+.setup-layout nav button {
+  width: 100%; display: flex; justify-content: flex-start; align-items: center; gap: var(--space-3);
+  padding: 12px; background: transparent; color: var(--text-muted); border: 1px solid transparent;
+  box-shadow: none; font-weight: 600; text-align: left;
+}
+.setup-layout nav button span:first-child {
+  display: grid; place-items: center; width: 26px; height: 26px; border: 1px solid var(--border-strong);
+  border-radius: 50%; font-size: var(--text-sm);
+}
+.setup-layout nav button:hover:enabled { color: var(--text); background: var(--surface-raised); }
+.setup-layout nav button[aria-current] {
+  opacity: 1; color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); cursor: default;
+}
+.setup-layout nav button[aria-current] span:first-child { background: var(--accent); color: var(--accent-contrast); border-color: transparent; }
+.setup-panel { padding: clamp(18px, 3vw, 34px); overflow-wrap: anywhere; min-width: 0; }
+.setup-panel h2 { font-size: var(--text-xl); margin: 6px 0 14px; }
+.setup-panel h2:focus { outline: none; }
+.setup-panel p { line-height: 1.55; margin: 0 0 var(--space-4); }
+.setup-panel .eyebrow { color: var(--accent); margin: 0; }
+.setup-panel fieldset, .setup-panel form { padding: 0; margin: 0; min-width: 0; border: 0; }
+.setup-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.setup-fields label { display: grid; margin: 0; gap: 6px; min-width: 0; }
+.setup-fields :is(input, select) { width: 100%; min-width: 0; }
+.setup-fields small { font-weight: normal; color: var(--text-muted); }
+.setup-panel .setup-check { display: flex; gap: 10px; align-items: center; }
+.setup-panel .setup-check input { min-width: 0; width: 17px; height: 17px; flex: none; margin: 0; }
+.setup-panel .setup-note { color: var(--text-muted); font-size: var(--text-sm); background: var(--surface-raised);
+  border-radius: var(--radius-md); padding: 12px 16px; margin: 14px 0 18px; }
+.setup-panel :is(.setup-actions, .setup-buttons, .setup-saved form) { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.setup-actions { margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--border); }
+.setup-actions > :last-child, .setup-saved form button { margin-left: auto; }
+.setup-panel [role="alert"] { color: var(--danger); margin-top: 16px; }
+.setup-panel [role="status"]:not(:empty) { margin-top: 14px; color: var(--text-muted); }
+.setup-saved { margin-bottom: 18px; border-top: 1px solid var(--border); }
+.setup-saved li { display: grid; gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.setup-saved :is(span,code) { white-space: normal; color: var(--text-muted); font-size: var(--text-sm); }
+.setup-review { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(0, 2fr); margin: 0 0 20px; }
+.setup-manage { display: inline-block; margin: 8px 12px; }
+.setup-review :is(dt,dd) { margin: 0; padding: 12px 0; border-top: 1px solid var(--border); }
+.setup-review dt { color: var(--text-muted); font-weight: 600; }
+@media (max-width: 800px) {
+  .setup-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .setup-layout nav ol { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .setup-layout nav button { flex-direction: column; font-size: var(--text-xs); white-space: normal; text-align: center;
+    padding: 7px 1px; gap: 5px; overflow-wrap: anywhere; height: 100%; }
+  .setup-review { grid-template-columns: minmax(0, 1fr); }
+  .setup-review dd { padding-top: 0; border: none; }
+  .setup-review dt { padding-bottom: 4px; }
+}
+@media (max-width: 375px) {
+  .setup-label { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+}

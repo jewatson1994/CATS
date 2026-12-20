@@ -31,6 +31,9 @@ function Dashboard({data, error, retry}: {data: any; error?: string; retry: () =
         {!replica && lifecycle === 'active' && <a className="secondary-button" href="/approved-releases?approval=alerts">Approval alerts</a>}
         {!replica && lifecycle === 'active' && data.may_view_unclaimed && <a className="secondary-button" href="/unclaimed-services">Unclaimed Services</a>}
         {canStage && <button type="button" className="secondary-button" onClick={() => dialog.current?.showModal()}>Stage Service</button>}</>}/>
+    {data.setup_pending && !replica && <div className="page-refresh-notice">
+      <p>Initial setup is in progress. <a href="/admin/initial-setup">Resume initial setup</a></p>
+    </div>}
     {error && <div className="page-refresh-notice" role="alert"><p>Unable to refresh the dashboard. {error}</p>
       <button type="button" className="secondary-button" onClick={retry}>Retry dashboard</button></div>}
     {preparing > 0 ? <p className="page-refresh-notice" role="status">Posture is being prepared for {preparing} {preparing === 1 ? 'service' : 'services'}. Compliance and POA&amp;M totals include services with available posture.{data.dashboard_url && !error && ' This page refreshes automatically.'}</p>

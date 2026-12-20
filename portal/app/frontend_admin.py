@@ -61,7 +61,18 @@ def project_admin(data, name, context, can=None, formatters=None):
                 "created_at": _formatted(_field(event, "created_at"), formatters.get("cats_datetime")),
                 "actor": _scalar(_field(_field(event, "actor"), "username")) or safe_detail.get("actor_username") or "system",
                 "detail": {key: value for key, value in safe_detail.items() if value not in ([], {})}})
+    elif name == "initial_setup.html":
+        data.update(_fields(context, ("step", "pending", "automatic")))
+        data["certificates"] = rows("certificates", ("subject", "issuer", "kind", "fingerprint"))
+        data["registries"] = rows("registries", (
+            "id", "display_name", "endpoint", "namespace", "use_for_remediation", "auth_mode", "status",
+        ))
+        data["security_data_sources"] = {
+            key: {"source": _field(context["security_data_sources"].get(key), "source") or "", "default_source": default}
+            for key, default in context["security_data_defaults"].items()
+        }
     elif name == "configuration.html":
+        data["may_run_setup"] = bool(context.get("may_run_setup"))
         data["configuration"] = _fields(context.get("configuration", {}),
             ("display_timezone", "date_format", "time_format", "identity_mode", "remediation_enabled", "security_data_auto_refresh"))
         for key in ("timezones", "package_managers"):
