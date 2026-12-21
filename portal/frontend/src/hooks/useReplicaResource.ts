@@ -25,5 +25,11 @@ export function useReplicaResource<T>(url: string | null, pollMilliseconds: numb
     void refresh();
     return () => {controller.abort(); clearTimeout(timer);};
   }, [url, version, pollMilliseconds]);
-  return {value: state.url === url ? state.value : null, error: state.url === url ? state.error : '', reload: () => setVersion(version => version + 1)};
+  const reload = () => setVersion(version => version + 1);
+  // Show a confirmed change immediately while refreshing the rest of the resource.
+  function updateAndReload(update: (value: T) => T) {
+    setState(current => current.url === url && current.value !== null ? {...current, value: update(current.value)} : current);
+    reload();
+  }
+  return {value: state.url === url ? state.value : null, error: state.url === url ? state.error : '', reload, updateAndReload};
 }

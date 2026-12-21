@@ -29,7 +29,7 @@ from .overview import overview_image_references
 from .scan_artifacts import pack_scan_input, prepare_scan_input, public_job_root
 from .scan_coordination import ScanJob, TERMINAL, enqueue_job
 from .replica_models import reserve_sqlite_writer
-from .topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision
+from .topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision, polling_enabled
 from .topic_scope_rules import effective_project_claim_group, scope_sources
 
 KIND = "topic_intake_process"
@@ -44,6 +44,10 @@ logger = logging.getLogger(__name__)
 
 class IntakeError(ValueError):
     """A safe, actionable reason a revision cannot advance."""
+
+
+class _PollingPaused(Exception):
+    """Return unfinished archive retrieval to the pending revision outbox."""
 
 
 def _queue(db, source, revision):
@@ -70,7 +74,7 @@ def queue_observed(db, source, revision):
 
 def observe_project(db, source, *, gitlab_project_id, project_path, web_url, default_branch, commit_sha,
                     claim_group_id=None, observed_topics=None, defer_queue=False):
-    if not source.enabled:
+    if not source.enabled or source.deleted_at is not None:
         return None
     if claim_group_id is None and not source.namespace:
         raise IntakeError("The project has no resolved claim group in this GitLab source.")
@@ -137,11 +141,15 @@ def _binding(db, revision_id, *, read_only=False, project_metadata=None):
         source = db.scalar(select(GitLabTopicSource).where(GitLabTopicSource.id == source_id).with_for_update(read=True).execution_options(populate_existing=True))
         project = db.scalar(select(TopicProject).where(TopicProject.id == project_id).with_for_update().execution_options(populate_existing=True))
         revision = db.scalar(select(TopicRevision).where(TopicRevision.id == revision_id).with_for_update().execution_options(populate_existing=True))
-    if (not source or not source.enabled or not project or project.source_id != source.id
+    if (not source or not project or project.source_id != source.id
             or project.origin != source.origin or not revision or revision.project_id != project.id):
-        raise IntakeError("The GitLab source is disabled or its project binding changed.")
-    if not project.eligible:
+        raise IntakeError("The GitLab source or its project binding changed.")
+    if source.deleted_at is not None or not project.eligible:
+        # A fresh observation can recover a held commit after the same source
+        # is restored or re-enabled, just as it can after a topic returns.
         raise IntakeError(_OPTED_OUT)
+    if not source.enabled:
+        raise IntakeError("The GitLab source is disabled.")
     if project.latest_revision_id != revision.id:
         raise IntakeError(_SUPERSEDED)
     if effective_project_claim_group(source, project, project_metadata, scope_sources(db, source)) is None:
@@ -278,6 +286,8 @@ def handler(ctx, payload):
             if (ctx.job.result or {}).get("topic_archive"):
                 # A previous lease committed this archive. Reconciliation admits it.
                 return {"revision_id": revision_id}
+            if not polling_enabled(db):
+                raise _PollingPaused()
             settings = {key: getattr(source, key) for key in (
                 "origin", "namespace", "namespace_routes", "topic", "token", "config_revision")}
             settings["ca"] = configured_certificates(db)
@@ -290,6 +300,8 @@ def handler(ctx, payload):
             owner = ctx._owned(db)
             if owner.cancel_requested:
                 raise durable_jobs.JobCancelled()
+            if not polling_enabled(db):
+                raise _PollingPaused()
             if revision.processing_job_id != owner.id or revision.status != "pending":
                 raise IntakeError("The intake job was replaced.")
             if (source.config_revision != settings["config_revision"]
@@ -332,6 +344,17 @@ def handler(ctx, payload):
                     # another archive download even with a one-slot durable queue.
                     return {"revision_id": revision_id}
                 return {"revision_id": revision_id, "discovery_job_id": job.id}
+    except _PollingPaused:
+        # Release shared queue capacity. Only the current lease can return its
+        # own pending revision. On resume it will use fresh source settings.
+        with ctx.session_factory.begin() as db:
+            reserve_sqlite_writer(db)
+            revision = db.get(TopicRevision, revision_id, with_for_update=True)
+            if ctx._owned(db).cancel_requested:
+                raise durable_jobs.JobCancelled()
+            if revision and revision.status == "pending" and revision.processing_job_id == ctx.job.id:
+                revision.processing_job_id = None
+        return {"revision_id": revision_id, "paused": True}
     except IntakeError as exc:
         raise durable_jobs.JobError(str(exc)) from exc
     except discovery_gitlab.GitLabSourceError as exc:
@@ -525,8 +548,9 @@ def _finish_scan(db, project, revision, job):
 def _actionable_ids(db):
     # Running jobs never occupy a reconciliation slot. Pending failures, Discovery and
     # completed scans each get a bounded page even if another stage is backlogged.
-    yield from db.scalars(select(TopicRevision.id).where(TopicRevision.status == "pending",
-        TopicRevision.processing_job_id.is_(None)).order_by(TopicRevision.updated_at, TopicRevision.id).limit(_PAGE))
+    if polling_enabled(db):
+        yield from db.scalars(select(TopicRevision.id).where(TopicRevision.status == "pending",
+            TopicRevision.processing_job_id.is_(None)).order_by(TopicRevision.updated_at, TopicRevision.id).limit(_PAGE))
     for state, model, join_column, statuses in (
         ("pending", durable_jobs.DurableJob, TopicRevision.processing_job_id, (*_FAILURE, "completed")),
         ("discovering", durable_jobs.DurableJob, TopicRevision.discovery_job_id, (*_FAILURE, "completed")),
@@ -557,7 +581,8 @@ def advance_ready(session_factory=SessionLocal):
                 try:
                     source, project, revision = _binding(db, revision_id)
                     if revision.status == "pending" and not revision.processing_job_id:
-                        _queue(db, source, revision)
+                        if polling_enabled(db):
+                            _queue(db, source, revision)
                     elif revision.status == "scanning":
                         scan = db.get(ScanJob, revision.scan_job_id)
                         if scan and scan.status in TERMINAL:

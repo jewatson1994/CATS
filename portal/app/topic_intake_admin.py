@@ -13,11 +13,13 @@ from .auth import AuthContext, record_audit, require_user
 from .database import get_db
 from .discovery_gitlab import GitLabSourceError
 from .durable_jobs import DurableJob
-from .models import Group
+from .models import Group, PortalSetting, utcnow
 from .remediation_list_queries import page_window
 from .replica_models import reserve_sqlite_writer
 from .secrets import encrypt_secret, secret_configured
-from .topic_intake_models import GitLabTopicSource, TopicIntakeGroup, TopicProject, TopicRevision
+from .topic_intake_models import (
+    POLLING_ENABLED_KEY, GitLabTopicSource, TopicIntakeGroup, TopicProject, TopicRevision, polling_enabled,
+)
 
 router = APIRouter(tags=["GitLab topic intake"])
 SOURCES = "/api/admin/topic-polling/sources"
@@ -40,6 +42,11 @@ class NamespaceRoute(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     namespace: str = Field(min_length=1, max_length=255)
     claim_group_id: int = Field(gt=0)
+
+
+class PollingSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
 
 
 class SourceInput(BaseModel):
@@ -98,7 +105,7 @@ def _source(db, source_id, *, lock=False):
     if lock:
         reserve_sqlite_writer(db)
     source = db.get(GitLabTopicSource, source_id, with_for_update=lock)
-    if source is None:
+    if source is None or source.deleted_at is not None:
         raise HTTPException(404, "GitLab topic source not found")
     return source
 
@@ -119,7 +126,8 @@ def _invalidate_routing(db, source, previous, current):
     if not changed:
         return
     peers = db.scalars(select(GitLabTopicSource)
-        .where(GitLabTopicSource.origin == source.origin, GitLabTopicSource.id != source.id)
+        .where(GitLabTopicSource.origin == source.origin, GitLabTopicSource.id != source.id,
+               GitLabTopicSource.deleted_at.is_(None))
         .options(load_only(GitLabTopicSource.id, GitLabTopicSource.namespace, GitLabTopicSource.claim_group_id),
                  selectinload(GitLabTopicSource.routes))
         .order_by(GitLabTopicSource.id))
@@ -165,10 +173,30 @@ def _configuration_lock(db):
         db.execute(text("SELECT pg_advisory_xact_lock(73488368)"))
 
 
-def _hold_unclaimed_projects(db, source_id, namespaces=None):
+def _cancel_polls(db, source_id=None):
+    """Release queued slots immediately. Running workers stop at the next checkpoint."""
+    from .gitlab_topic_poll import KIND, PREVIEW_KIND
+    jobs = select(DurableJob).where(DurableJob.kind.in_((KIND, PREVIEW_KIND)),
+                                   DurableJob.status.in_(("queued", "running")))
+    if source_id is not None:
+        jobs = jobs.where(DurableJob.payload["source_id"].as_integer() == source_id)
+    for job in db.scalars(jobs.options(load_only(DurableJob.status)).order_by(DurableJob.id).with_for_update()):
+        job.cancel_requested = True
+        if job.status == "queued":
+            job.status, job.stage, job.completed_at = "cancelled", "Cancelled", utcnow()
+
+
+def _require_polling(db):
+    if not polling_enabled(db):
+        raise HTTPException(409, "GitLab topic polling is disabled for this site")
+
+
+def _hold_projects(db, source_id, namespaces=None, *, include_claimed=False):
     project = TopicProject
-    hold = update(project).where(project.source_id == source_id, project.eligible.is_(True),
-                                 project.claimed_at.is_(None)).values(eligible=False).execution_options(synchronize_session=False)
+    hold = (update(project).where(project.source_id == source_id, project.eligible.is_(True))
+            .values(eligible=False).execution_options(synchronize_session=False))
+    if not include_claimed:
+        hold = hold.where(project.claimed_at.is_(None))
     if namespaces is None:
         db.execute(hold)
         return
@@ -214,9 +242,17 @@ def _save(db, auth, value, source=None):
                           ~Group.id.in_(select(TopicIntakeGroup.group_id))))
         if set(valid) != groups:
             raise HTTPException(422, "Choose an existing destination group")
-    if not source:
-        source = GitLabTopicSource(origin=origin, namespace=namespace, topic=topic)
-        db.add(source)
+    if source is None:
+        # A deleted source can still anchor immutable service and scan history.
+        # Only a fully validated new configuration for the same scope can reuse it.
+        source = db.scalar(select(GitLabTopicSource).where(
+            GitLabTopicSource.deleted_at.is_not(None), GitLabTopicSource.origin == origin,
+            GitLabTopicSource.namespace == namespace, GitLabTopicSource.topic == topic).with_for_update())
+        if source is None:
+            source = GitLabTopicSource(origin=origin, namespace=namespace, topic=topic)
+            db.add(source)
+        else:
+            source.deleted_at = None
     if routing_changed:
         # Legacy schema requires a source group. An instance source authorizes
         # exclusively through the per-project mapping, never this compatibility value.
@@ -237,8 +273,11 @@ def _save(db, auth, value, source=None):
     access_changed = credentials_changed or value.enabled != source.enabled
     if routing_changed or access_changed:
         if source.id is not None:
+            _cancel_polls(db, source.id)
             changed_roots = None if access_changed else {root for root, _ in old_pairs ^ pairs}
-            _hold_unclaimed_projects(db, source.id, changed_roots)
+            # A paused source must recheck even owned projects before resuming
+            # interrupted intake. No service ownership or evidence is changed.
+            _hold_projects(db, source.id, changed_roots, include_claimed=not value.enabled)
         source.last_attempt_at = source.last_error = None
         source.latest_job_id = None
     source.latest_preview_job_id = None
@@ -280,11 +319,32 @@ def source_list(auth=Depends(administrator), db=Depends(get_db)):
         .options(job_fields(DurableJob), job_fields(preview), selectinload(GitLabTopicSource.routes))
         .outerjoin(DurableJob, DurableJob.id == GitLabTopicSource.latest_job_id)
         .outerjoin(preview, preview.id == GitLabTopicSource.latest_preview_job_id)
+        .where(GitLabTopicSource.deleted_at.is_(None))
         .order_by(GitLabTopicSource.name))
     groups = db.execute(select(Group.id, Group.name).where(
         ~Group.id.in_(select(TopicIntakeGroup.group_id))).order_by(Group.name))
-    return {"sources": [_view(*row) for row in sources],
+    return {"polling_enabled": polling_enabled(db), "sources": [_view(*row) for row in sources],
             "groups": [dict(row) for row in groups.mappings()]}
+
+
+@router.put("/api/admin/topic-polling/settings")
+def set_polling(value: PollingSwitch, auth=Depends(administrator_write), db=Depends(get_db)):
+    _configuration_lock(db)
+    # Poll admission and result publication hold a source lock. Include disabled
+    # sources because an administrator may have requested a preview for them.
+    db.execute(select(GitLabTopicSource.id).where(GitLabTopicSource.deleted_at.is_(None))
+               .order_by(GitLabTopicSource.id).with_for_update()).all()
+    setting = db.scalar(select(PortalSetting).where(PortalSetting.key == POLLING_ENABLED_KEY))
+    if setting is None:
+        setting = PortalSetting(key=POLLING_ENABLED_KEY)
+        db.add(setting)
+    setting.value = "true" if value.enabled else "false"
+    setting.updated_at, setting.updated_by_id = utcnow(), auth.user.id
+    if not value.enabled:
+        _cancel_polls(db)
+    record_audit(db, auth, "topic.polling.configured", "portal_setting", POLLING_ENABLED_KEY, enabled=value.enabled)
+    db.commit()
+    return {"polling_enabled": value.enabled}
 
 
 @router.get(SOURCES + "/{source_id}/results")
@@ -306,13 +366,56 @@ def create_source(value: SourceInput, auth=Depends(administrator_write), db=Depe
 @router.put(SOURCES + "/{source_id}")
 def update_source(source_id: int, value: SourceInput, auth=Depends(administrator_write), db=Depends(get_db)):
     _configuration_lock(db)
-    return _save(db, auth, value, _source(db, source_id, lock=True))
+    source = _source(db, source_id, lock=True)
+    if "enabled" not in value.model_fields_set:
+        value.enabled = source.enabled
+    return _save(db, auth, value, source)
+
+
+@router.patch(SOURCES + "/{source_id}")
+def switch_source(source_id: int, value: PollingSwitch, auth=Depends(administrator_write), db=Depends(get_db)):
+    _configuration_lock(db)
+    source = _source(db, source_id, lock=True)
+    if source.enabled == value.enabled:
+        return _view(source)
+    # Use the locked configuration, never a stale copy from the browser.
+    config = SourceInput(name=source.name, origin=source.origin, namespace=source.namespace, topic=source.topic,
+                         scope_mode="group" if source.namespace else "instance", namespace_routes=source.namespace_routes,
+                         claim_group_id=source.claim_group_id if source.namespace else None,
+                         poll_seconds=source.poll_seconds, enabled=value.enabled)
+    return _save(db, auth, config, source)
+
+
+@router.delete(SOURCES + "/{source_id}")
+def delete_source(source_id: int, auth=Depends(administrator_write), db=Depends(get_db)):
+    _configuration_lock(db)
+    source = _source(db, source_id, lock=True)
+    _cancel_polls(db, source.id)
+    if source.enabled:
+        _invalidate_routing(db, source, _route_pairs(source), set())
+    record_audit(db, auth, "topic.source.deleted", "gitlab_topic_source", source.id,
+                 name=source.name, origin=source.origin, namespace=source.namespace, topic=source.topic)
+    if db.scalar(select(TopicProject.id).where(TopicProject.source_id == source.id).limit(1)) is None:
+        db.delete(source)
+    else:
+        # Retain the stable source key for evidence. Require a fresh observation
+        # before any project can be ingested or claimed under a new configuration.
+        _hold_projects(db, source.id, include_claimed=True)
+        source.deleted_at, source.enabled, source.token = utcnow(), False, ""
+        source.config_revision = uuid4().hex
+        source.name = f"Deleted source {source.id} ({source.config_revision})"
+        source.routes.clear()
+        source.latest_preview_job_id = source.latest_job_id = None
+        source.last_attempt_at = source.last_success_at = source.last_error = None
+    db.commit()
+    return {"deleted": True}
 
 
 @router.post(SOURCES + "/{source_id}/poll", status_code=202)
 def poll_now(source_id: int, auth=Depends(administrator_write), db=Depends(get_db)):
     from .gitlab_topic_poll import enqueue
     source = _source(db, source_id, lock=True)
+    _require_polling(db)
     if not source.enabled:
         raise HTTPException(409, "Enable this source before polling it")
     job = enqueue(db, source, actor_id=auth.user.id)
@@ -325,6 +428,7 @@ def poll_now(source_id: int, auth=Depends(administrator_write), db=Depends(get_d
 def preview_matches(source_id: int, auth=Depends(administrator_write), db=Depends(get_db)):
     from .gitlab_topic_poll import enqueue
     source = _source(db, source_id, lock=True)
+    _require_polling(db)
     job = enqueue(db, source, actor_id=auth.user.id, preview=True)
     record_audit(db, auth, "topic.preview.requested", "gitlab_topic_source", source.id, job_id=job.id)
     db.commit()
@@ -334,6 +438,7 @@ def preview_matches(source_id: int, auth=Depends(administrator_write), db=Depend
 @router.get(SOURCES + "/{source_id}/projects")
 def projects(source_id: int, page: int = 1, auth=Depends(administrator), db=Depends(get_db)):
     source = _source(db, source_id)
+    can_retry = source.enabled and polling_enabled(db)
     total = db.scalar(select(func.count(TopicProject.id)).where(TopicProject.source_id == source_id)) or 0
     page, pages, offset = page_window(total, page, 50)
     records = db.execute(select(TopicProject, TopicRevision)
@@ -349,7 +454,7 @@ def projects(source_id: int, page: int = 1, auth=Depends(administrator), db=Depe
         items.append({"id": project.id, "project_path": project.project_path, "web_url": project.web_url,
                       "default_branch": project.default_branch, "commit_sha": revision.commit_sha if revision else None,
                       "status": status, "error": revision.error if revision and project.eligible else None,
-                      "revision_id": revision.id if revision else None, "can_retry": source.enabled and status == "failed"})
+                      "revision_id": revision.id if revision else None, "can_retry": can_retry and status == "failed"})
     return {"page": page, "pages": pages, "total": total, "projects": items}
 
 
@@ -357,6 +462,7 @@ def projects(source_id: int, page: int = 1, auth=Depends(administrator), db=Depe
 def retry(source_id: int, revision_id: int, auth=Depends(administrator_write), db=Depends(get_db)):
     from .topic_intake_processing import retry_revision
     source = _source(db, source_id, lock=True)
+    _require_polling(db)
     if not source.enabled:
         raise HTTPException(409, "Enable this source before retrying")
     row = db.scalar(select(TopicRevision).join(TopicProject, TopicProject.id == TopicRevision.project_id)

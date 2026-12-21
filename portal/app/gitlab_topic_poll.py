@@ -14,7 +14,7 @@ from .models import User, UserRoleAssignment
 from .operating_mode import is_replica
 from .replica_models import reserve_sqlite_writer
 from .secrets import decrypt_secret
-from .topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision
+from .topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision, polling_enabled
 from .topic_scope_rules import resolve_route, scope_sources
 from .trusted_ca import configured_certificates
 
@@ -28,6 +28,7 @@ DETAIL_LIMIT = 100
 def _active_job(source_id, revision, kind=KIND):
     job = jobs.DurableJob
     return select(job).where(job.kind == kind, job.status.in_(('queued', 'running')),
+                             job.cancel_requested.is_(False),
                              job.payload['source_id'].as_integer() == source_id,
                              job.payload['config_revision'].as_string() == revision)
 
@@ -36,8 +37,10 @@ def enqueue(db, source, actor_id=None, *, preview=False):
     """Manual and scheduled requests coalesce for one source configuration."""
     reserve_sqlite_writer(db)
     source = db.get(GitLabTopicSource, source.id, with_for_update=True, populate_existing=True)
-    if is_replica() or source is None or (not preview and not source.enabled):
+    if is_replica() or source is None or source.deleted_at is not None or (not preview and not source.enabled):
         raise jobs.JobError('GitLab topic polling requires an enabled source on the full portal.')
+    if not polling_enabled(db):
+        raise jobs.JobError('GitLab topic polling is paused.')
     kind = PREVIEW_KIND if preview else KIND
     job = db.scalar(_active_job(source.id, source.config_revision, kind).limit(1))
     if job is None:
@@ -59,12 +62,12 @@ def schedule_due(session_factory=SessionLocal):
         with session_factory() as db:
             reserve_sqlite_writer(db)
             due = db.scalar(select(source).where(
-                source.enabled.is_(True),
+                source.enabled.is_(True), source.deleted_at.is_(None),
                 or_(source.last_attempt_at.is_(None), extract('epoch', source.last_attempt_at) + source.poll_seconds <= timestamp),
                 ~_active_job(source.id, source.config_revision).exists()
             ).order_by(source.last_attempt_at.asc().nulls_first(), source.id)
                 .limit(1).with_for_update(skip_locked=True))
-            if due is None:
+            if due is None or not polling_enabled(db):
                 return
             enqueue(db, due)
             db.commit()
@@ -74,7 +77,8 @@ def _current_source(ctx, db, payload, *, lock=False):
     if lock:
         reserve_sqlite_writer(db)
     source = db.get(GitLabTopicSource, payload['source_id'], with_for_update=lock)
-    if ctx._owned(db).cancel_requested:
+    if (ctx._owned(db).cancel_requested or not polling_enabled(db)
+            or (source is not None and source.deleted_at is not None)):
         raise jobs.JobCancelled()
     if (source is None or (not source.enabled and ctx.job.kind != PREVIEW_KIND)
             or source.config_revision != payload['config_revision']):
@@ -95,7 +99,8 @@ def _check_authority(db, source):
 
 def _known_projects(db, origin, projects):
     ids = [item['project_id'] for item in projects]
-    rows = db.execute(select(TopicProject, TopicRevision.commit_sha, GitLabTopicSource.name, TopicRevision.status)
+    rows = db.execute(select(TopicProject, TopicRevision.commit_sha, GitLabTopicSource.name,
+                             GitLabTopicSource.deleted_at, TopicRevision.status)
                       .join(GitLabTopicSource, GitLabTopicSource.id == TopicProject.source_id)
                       .outerjoin(TopicRevision, (TopicRevision.id == TopicProject.latest_revision_id)
                                  & (TopicRevision.project_id == TopicProject.id))
@@ -105,7 +110,7 @@ def _known_projects(db, origin, projects):
 
 def _classify(source, item, sources, known):
     route = resolve_route(source, item, sources)
-    bound, head, owner_name, _ = known or (None, None, None, None)
+    bound, head, owner_name, deleted_at, _ = known or (None, None, None, None, None)
     if route.conflict_sources:
         names = ', '.join(route.conflict_sources[:3])
         more = len(route.conflict_sources) - 3
@@ -118,6 +123,9 @@ def _classify(source, item, sources, known):
     if route.claim_group_id is None:
         return 'skipped', None, 'The project is outside the configured namespaces.'
     if bound is not None and bound.source_id != source.id:
+        if deleted_at is not None:
+            return ('conflict', route.claim_group_id,
+                    'Previously tracked by a deleted source. Re-add its original GitLab scope to resume.')
         return 'conflict', route.claim_group_id, f'Already tracked by {owner_name}.'
     if head == item['commit_sha']:
         return 'unchanged', route.claim_group_id, 'The default branch still points to the recorded commit.'

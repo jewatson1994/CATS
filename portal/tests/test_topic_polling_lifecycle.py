@@ -278,6 +278,30 @@ def test_polled_project_reuses_evidence_and_keeps_its_owner_across_versions(monk
     assert other.get(discovery_detail).status_code == 404
     assert post_json(manager, discovery_detail + "/cancel", {"csrf_token": csrf(manager)}).status_code == 404
 
+    # Resuming a source requires fresh observation even for an owned project.
+    path = f"{source_path}/{source_id}"
+    for enabled in (False, True):
+        switched = admin.patch(path, json={"enabled": enabled}, headers={"X-CSRF-Token": csrf(admin)})
+        assert switched.status_code == 200, switched.text
+        with SessionLocal() as db:
+            assert not db.get(TopicProject, project_id).eligible
+    poll()
+    with SessionLocal() as db:
+        assert db.get(TopicProject, project_id).eligible
+
+    # Removing a polling rule must preserve the claimed service and its evidence.
+    removed = admin.delete(path, headers={"X-CSRF-Token": csrf(admin)})
+    assert removed.status_code == 200, removed.text
+    assert manager.get(f"/services/{service_key}").status_code == 200
+    assert manager.get(discovery_detail).status_code == 200
+    with SessionLocal() as db:
+        service = db.get(Service, service_id)
+        assert [g.id for g in service.groups] == [group_id]
+        assert {run.id for run in service.executions} == {first, second}
+        assert not db.get(TopicProject, project_id).eligible
+    recreated = post_json(admin, source_path, {**config, "enabled": True})
+    assert recreated.status_code == 201 and recreated.json()["id"] == source_id
+
     gitlab.sha = SHA3
     poll()
     discover()
@@ -366,8 +390,10 @@ def test_conflicting_namespace_routes_hold_new_intake_until_resolved(monkeypatch
         assert project.source_id == sources[0]
         assert db.scalars(select(TopicRevision.commit_sha)).all() == [SHA1]
 
-def test_portal_navigation_returns_while_gitlab_worker_is_waiting(monkeypatch):
+@pytest.mark.parametrize("stop", [None, "global", "disable", "delete"])
+def test_portal_navigation_returns_while_gitlab_worker_is_waiting(monkeypatch, stop):
     from app import gitlab_topic_poll
+    from app.topic_intake_models import TopicProject
 
     provider_entered = Event()
     release_provider = Event()
@@ -399,7 +425,8 @@ def test_portal_navigation_returns_while_gitlab_worker_is_waiting(monkeypatch):
     assert admission.status_code == 202
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        running = pool.submit(run_queued, gitlab_topic_poll.KIND, gitlab_topic_poll.poll)
+        running = pool.submit(run_queued, gitlab_topic_poll.KIND, gitlab_topic_poll.poll,
+                              "cancelled" if stop else "completed")
         try:
             assert provider_entered.wait(10)
             home = admin.get("/", headers={"Accept": "application/vnd.cats.page+json"}, follow_redirects=False)
@@ -411,6 +438,19 @@ def test_portal_navigation_returns_while_gitlab_worker_is_waiting(monkeypatch):
             assert repeated.status_code == 202
             assert repeated.json()["job_id"] == admission.json()["job_id"]
             assert not running.done()
+            headers = {"X-CSRF-Token": csrf(admin)}
+            if stop == "global":
+                # A quick resume must not allow cancelled work to publish.
+                settings = "/api/admin/topic-polling/settings"
+                for enabled in (False, True):
+                    assert admin.put(settings, json={"enabled": enabled}, headers=headers).status_code == 200
+            elif stop == "disable":
+                assert admin.patch(admin_path, json={"enabled": False}, headers=headers).status_code == 200
+            elif stop == "delete":
+                assert admin.delete(admin_path, headers=headers).status_code == 200
         finally:
             release_provider.set()
         assert running.result(timeout=10) == admission.json()["job_id"]
+    if stop:
+        with SessionLocal() as db:
+            assert db.scalar(select(TopicProject.id)) is None

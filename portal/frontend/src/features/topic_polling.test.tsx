@@ -53,6 +53,126 @@ it('keeps token edits write-only and leaves the source identity fixed', async ()
   expect(JSON.parse(String(api.mock.calls.filter(([,options]) => options?.method === 'PUT')[1][1]?.body))).toHaveProperty('clear_token',true);
 });
 
+it('pauses all runs and retries without changing individual sources or blocking configuration', async () => {
+  const other = {...source,id:8,name:'Other',enabled:false};
+  let polling_enabled = true;
+  api.mockImplementation(async (url, options) => {
+    if (url.endsWith('/settings')) {
+      polling_enabled = JSON.parse(String(options?.body)).enabled;
+      return {polling_enabled};
+    }
+    if (url.includes('/projects?')) return {projects:[{id:7,project_path:'dev/web',status:'failed',revision_id:15,can_retry:true}],page:1,pages:1,total:1};
+    return {sources:[source, other],groups,polling_enabled};
+  });
+  render(<Sources data={data}/>);
+  const card = within(await screen.findByRole('article',{name:'Platform'}));
+  const disabled = within(screen.getByRole('article',{name:'Other'}));
+  fireEvent.click(card.getByRole('button',{name:'Projects'}));
+  expect(await card.findByRole('button',{name:'Retry revision'})).toBeEnabled();
+  fireEvent.click(screen.getByRole('button',{name:'Disable topic polling'}));
+  const resume = await screen.findByRole('button',{name:'Enable topic polling'});
+  expect(api).toHaveBeenCalledWith('/api/admin/topic-polling/settings',{method:'PUT',
+    headers:{'Content-Type':'application/json','X-CSRF-Token':'csrf'},body:'{"enabled":false}'});
+  for (const name of ['Poll now', 'Preview matches', 'Retry revision']) expect(await card.findByRole('button',{name})).toBeDisabled();
+  for (const name of ['Edit source', 'Disable source', 'Delete source']) expect(card.getByRole('button',{name})).toBeEnabled();
+  expect(disabled.getByRole('button',{name:'Preview matches'})).toBeDisabled();
+  expect(screen.getByRole('button',{name:'Add source'})).toBeEnabled();
+  fireEvent.click(resume);
+  await screen.findByRole('button',{name:'Disable topic polling'});
+  expect(api).toHaveBeenCalledWith('/api/admin/topic-polling/settings',expect.objectContaining({method:'PUT',body:'{"enabled":true}'}));
+  for (const name of ['Poll now', 'Preview matches', 'Retry revision']) expect(await card.findByRole('button',{name})).toBeEnabled();
+  expect(disabled.getByRole('button',{name:'Poll now'})).toBeDisabled();
+  expect(disabled.getByRole('button',{name:'Preview matches'})).toBeEnabled();
+  expect(api.mock.calls.some(([,options]) => options?.method === 'PATCH')).toBe(false);
+});
+
+it('toggles a source independently and keeps an open editor from changing that setting', async () => {
+  let current = source;
+  api.mockImplementation(async (_url, options) => {
+    if (options?.method === 'PATCH') {
+      current = {...current, ...JSON.parse(String(options.body))};
+      return current;
+    }
+    return {sources:[current],groups};
+  });
+  render(<Sources data={data}/>);
+  const card = within(await screen.findByRole('article',{name:'Platform'}));
+  fireEvent.click(card.getByRole('button',{name:'Edit source'}));
+  fireEvent.change(card.getByLabelText('Source name'),{target:{value:'Production'}});
+  fireEvent.click(card.getByRole('button',{name:'Disable source'}));
+  await card.findByText('Source disabled.');
+  expect(api).toHaveBeenCalledWith('/api/admin/topic-polling/sources/6',{method:'PATCH',
+    headers:{'Content-Type':'application/json','X-CSRF-Token':'csrf'},body:'{"enabled":false}'});
+  expect(card.getByRole('button',{name:'Poll now'})).toBeDisabled();
+  expect(card.getByRole('button',{name:'Preview matches'})).toBeEnabled();
+  fireEvent.click(card.getByRole('button',{name:'Save changes'}));
+  await card.findByText('Source saved.');
+  const update = JSON.parse(String(api.mock.calls.find(([,options]) => options?.method === 'PUT')![1]?.body));
+  expect(update.name).toBe('Production');
+  expect(update).not.toHaveProperty('enabled');
+  fireEvent.click(card.getByRole('button',{name:'Enable source'}));
+  await card.findByText('Source enabled.');
+  expect(api).toHaveBeenCalledWith('/api/admin/topic-polling/sources/6',expect.objectContaining({method:'PATCH',body:'{"enabled":true}'}));
+  expect(card.getByRole('button',{name:'Poll now'})).toBeEnabled();
+});
+
+it('requires confirmation to delete a named source and keeps it visible if the request fails', async () => {
+  let deleted = false, attempts = 0;
+  api.mockImplementation(async (_url, options) => {
+    if (options?.method === 'DELETE') {
+      if (++attempts === 1) throw new ApiError('Could not delete this source.',409);
+      deleted = true;
+      return {deleted};
+    }
+    return {sources:deleted ? [] : [source],groups,polling_enabled:false};
+  });
+  render(<Sources data={data}/>);
+  const card = within(await screen.findByRole('article',{name:'Platform'}));
+  const dialog = card.getByRole('dialog',{hidden:true}) as HTMLDialogElement;
+  dialog.showModal = () => {dialog.open = true;};
+  dialog.close = () => {dialog.open = false;};
+  const remove = card.getByRole('button',{name:'Delete source'});
+  fireEvent.click(remove);
+  expect(card.getByRole('dialog',{name:'Delete Platform?'})).toHaveAccessibleDescription(/access token.*history and claimed services/);
+  fireEvent.click(within(dialog).getByRole('button',{name:'Cancel'}));
+  expect(card.queryByRole('dialog')).toBeNull();
+  expect(attempts).toBe(0);
+  fireEvent.click(remove);
+  fireEvent.click(within(dialog).getByRole('button',{name:'Confirm deletion'}));
+  expect(await card.findByRole('alert')).toHaveTextContent('Could not delete this source.');
+  fireEvent.click(remove);
+  fireEvent.click(within(dialog).getByRole('button',{name:'Confirm deletion'}));
+  await screen.findByText('Deleted source “Platform”.');
+  expect(api).toHaveBeenCalledWith('/api/admin/topic-polling/sources/6',{method:'DELETE',headers:{'X-CSRF-Token':'csrf'}});
+  expect(screen.queryByRole('article',{name:'Platform'})).toBeNull();
+  expect(screen.getByRole('button',{name:'Refresh status'})).toHaveFocus();
+  expect(screen.getByRole('button',{name:'Enable topic polling'})).toBeEnabled();
+});
+
+it('keeps a globally paused list paused when resuming fails', async () => {
+  api.mockResolvedValue({sources:[source],groups,polling_enabled:false});
+  render(<Sources data={data}/>);
+  const resume = await screen.findByRole('button',{name:'Enable topic polling'});
+  expect(screen.getByRole('button',{name:'Preview matches'})).toBeDisabled();
+  api.mockRejectedValueOnce(new ApiError('Cannot resume polling.',403));
+  fireEvent.click(resume);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Cannot resume polling.');
+  expect(resume).toBeEnabled();
+  expect(screen.getByRole('button',{name:'Poll now'})).toBeDisabled();
+});
+
+it('applies a confirmed pause immediately while the source list refreshes', async () => {
+  api.mockResolvedValueOnce({sources:[source],groups,polling_enabled:true})
+    .mockResolvedValueOnce({polling_enabled:false})
+    .mockImplementationOnce(() => new Promise(() => {}));
+  render(<Sources data={data}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Disable topic polling'}));
+  expect(await screen.findByRole('button',{name:'Enable topic polling'})).toBeEnabled();
+  expect(screen.getByRole('button',{name:'Poll now'})).toBeDisabled();
+  expect(screen.getByRole('button',{name:'Preview matches'})).toBeDisabled();
+  expect(api.mock.calls[2][0]).toBe('/api/admin/topic-polling/sources');
+});
+
 it('saves explicit namespace routes and allows updating an instance source', async () => {
   const namespace_routes = [{namespace:'platform',claim_group_id:2},{namespace:'mission/apps',claim_group_id:3}];
   const instance = {...source, scope_mode:'instance', namespace:'', claim_group_id:null, namespace_routes};

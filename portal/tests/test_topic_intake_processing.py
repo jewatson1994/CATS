@@ -6,9 +6,9 @@ import pytest
 from sqlalchemy import select
 
 from app import durable_jobs, topic_intake_processing as intake
-from app.models import Group, User
+from app.models import Group, PortalSetting, User
 from app.topic_intake_claims import ensure_intake_service
-from app.topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision
+from app.topic_intake_models import POLLING_ENABLED_KEY, GitLabTopicSource, TopicProject, TopicRevision
 from test_portal import SessionLocal, setup_function
 
 
@@ -31,7 +31,9 @@ def observe(db, source, sha):
         web_url="https://gitlab.example/team/test", default_branch="main", commit_sha=sha)
 
 
-@pytest.mark.parametrize('change,expected', [('rotate', 'queued'), ('revoke', 'failed'), ('opt-out', 'failed')])
+@pytest.mark.parametrize('change,expected', [
+    ('rotate', 'queued'), ('revoke', 'failed'), ('opt-out', 'failed'), ('delete', 'failed'), ('pause', 'completed'),
+])
 def test_archive_stops_sending_token_after_authority_changes_mid_fetch(monkeypatch, tmp_path, change, expected):
     import json
     from io import BytesIO
@@ -59,6 +61,10 @@ def test_archive_stops_sending_token_after_authority_changes_mid_fetch(monkeypat
                 source.config_revision, source.token = 'b' * 32, encrypt_secret('replacement-token')
             elif change == 'revoke':
                 db.get(User, source.authorized_by_id).enabled = False
+            elif change == 'delete':
+                source.deleted_at = durable_jobs.now()
+            elif change == 'pause':
+                db.add(PortalSetting(key=POLLING_ENABLED_KEY, value='false'))
             else:
                 db.get(TopicProject, project_id).eligible = False
         data = dict(id=42, topics=['cats'], archived=False, path_with_namespace='team/test',
@@ -72,8 +78,52 @@ def test_archive_stops_sending_token_after_authority_changes_mid_fetch(monkeypat
     assert requests == [(origin + '/api/v4/projects/42', 'initial-token')]
     with SessionLocal() as db:
         assert db.get(durable_jobs.DurableJob, job.id).status == expected
+        if change == 'pause':
+            pending = db.scalar(select(TopicRevision))
+            assert pending.status == 'pending' and pending.processing_job_id is None
         assert not db.scalar(select(durable_jobs.DurableJob.id).where(durable_jobs.DurableJob.kind == 'discovery'))
     assert not list(tmp_path.rglob('*.part')) and not list(tmp_path.rglob('repository.zip'))
+
+
+def test_paused_archive_frees_queue_capacity_and_resumes_once_with_fresh_settings(monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("CATS_JOB_QUEUE_CAPACITY", "1")
+    monkeypatch.setenv("CATS_DISCOVERY_UPLOAD_ROOT", str(tmp_path))
+    monkeypatch.setenv("CATS_CONFIG_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    reads = []
+
+    def download(source, project_id, sha, stream, **kwargs):
+        reads.append((source["config_revision"], sha))
+        stream.write(b"archive")
+        return "b" * 64
+
+    monkeypatch.setattr(intake, "fetch_project_archive", download)
+    with SessionLocal.begin() as db:
+        source = add_source(db)
+        revision_id = observe(db, source, SHA).id
+        db.add(PortalSetting(key=POLLING_ENABLED_KEY, value="false"))
+    original = durable_jobs.claim((intake.KIND,), "polling")
+    durable_jobs.execute(original, intake.handler)
+    intake.advance_ready()
+    with SessionLocal.begin() as db:
+        assert reads == []
+        pending = db.get(TopicRevision, revision_id)
+        assert pending.status == "pending" and pending.processing_job_id is None
+        assert db.get(durable_jobs.DurableJob, original.id).result["paused"]
+        other = durable_jobs.submit(db, kind="replica_sync", payload={}, commit=False)
+        other.status = "completed"
+        db.scalar(select(GitLabTopicSource)).config_revision = "c" * 32
+        db.scalar(select(PortalSetting).where(PortalSetting.key == POLLING_ENABLED_KEY)).value = "true"
+    intake.advance_ready()
+    intake.advance_ready()
+    resumed = durable_jobs.claim((intake.KIND,), "polling")
+    assert resumed.id != original.id and resumed.payload["revision_id"] == revision_id
+    durable_jobs.execute(resumed, intake.handler)
+    assert reads == [("c" * 32, SHA)]
+    intake.advance_ready()
+    with SessionLocal() as db:
+        assert db.get(TopicRevision, revision_id).status == "discovering"
 
 
 def test_overlapping_scopes_cannot_rebind_and_failed_revision_retry_is_explicit():
@@ -319,17 +369,23 @@ def test_retention_cleans_abandoned_encrypted_archive_and_keeps_waiting_handoff(
     assert (tmp_path / waiting_id / "repository.zip").is_file()
 
 
-def test_returning_topic_requeues_the_same_revision_after_an_opt_out():
+@pytest.mark.parametrize("change", ["opt-out", "disable", "delete"])
+def test_returning_topic_requeues_the_same_revision_after_an_opt_out(change):
     with SessionLocal.begin() as db:
         source = add_source(db)
         rev = observe(db, source, SHA)
         project = db.get(TopicProject, rev.project_id)
         project.eligible = False
-        rev.status, rev.error = "failed", intake._OPTED_OUT
+        if change != "opt-out":
+            source.enabled = False
+        if change == "delete":
+            source.deleted_at = durable_jobs.now()
         old_id = rev.processing_job_id
         db.flush()
-        with pytest.raises(intake.IntakeError, match="no longer opted in"):
+        with pytest.raises(intake.IntakeError, match="no longer opted in") as exc:
             intake._binding(db, rev.id)
+        rev.status, rev.error = "failed", str(exc.value)
+        source.enabled, source.deleted_at = True, None
         assert observe(db, source, SHA).id == rev.id and project.eligible
         assert rev.status == "pending" and rev.processing_job_id is None
     intake.advance_ready()

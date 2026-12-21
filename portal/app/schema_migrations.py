@@ -5,7 +5,10 @@ from sqlalchemy import inspect, text
 def upgrade_topic_scopes(connection):
     """Extend existing group sources and bindings without rewriting scan history."""
     additions = {
-        "gitlab_topic_sources": {"latest_preview_job_id": "VARCHAR(32) REFERENCES durable_jobs(id)"},
+        "gitlab_topic_sources": {
+            "latest_preview_job_id": "VARCHAR(32) REFERENCES durable_jobs(id)",
+            "deleted_at": "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME",
+        },
         "topic_projects": {"claim_group_id": "INTEGER REFERENCES groups(id)", "observed_topics": "JSON"},
     }
     for table, columns in additions.items():

@@ -12,6 +12,7 @@ from test_portal import SessionLocal, add_user, csrf, new_client, setup_function
 
 
 API = "/api/admin/topic-polling/sources"
+SETTINGS = "/api/admin/topic-polling/settings"
 ORIGIN = "https://gitlab.example"
 
 
@@ -82,6 +83,132 @@ def test_source_admin_auth_csrf_mode_and_validation(monkeypatch):
     assert admin.get(API).status_code == 403
     assert admin.post(API, json=body, headers=headers).status_code == 403
     assert admin.get("/api/unclaimed-services").status_code == 403
+
+
+def test_switches_and_delete_require_global_permission_full_mode_and_csrf(monkeypatch):
+    admin, headers, body = configure(monkeypatch)
+    path = f"{API}/{admin.post(API, json=body, headers=headers).json()['id']}"
+    add_user("topic-reader", "Assessor")
+    reader = new_client("topic-reader")
+    reader_headers = {"X-CSRF-Token": csrf(reader)}
+    actions = [("PUT", SETTINGS, {"enabled": False}), ("PATCH", path, {"enabled": True}), ("DELETE", path, None)]
+    for method, url, payload in actions:
+        assert admin.request(method, url, json=payload).status_code == 403
+        assert reader.request(method, url, json=payload, headers=reader_headers).status_code == 403
+        if payload:
+            for invalid in ({"enabled": "false"}, {"enabled": False, "token": "no"}, {}):
+                assert admin.request(method, url, json=invalid, headers=headers).status_code == 422
+    assert admin.get(API).json()["polling_enabled"] is True
+    assert admin.get(API).json()["sources"][0]["enabled"] is False
+    monkeypatch.setenv("CATS_MODE", "replica")
+    for method, url, payload in actions:
+        assert admin.request(method, url, json=payload, headers=headers).status_code == 403
+
+
+def test_pause_cancels_gitlab_jobs_and_preserves_individual_switches(monkeypatch):
+    from app import durable_jobs, gitlab_topic_poll
+    admin, headers, body = configure(monkeypatch)
+    one = admin.post(API, headers=headers, json={**body, "enabled": True}).json()["id"]
+    two = admin.post(API, headers=headers, json={**body, "name": "Other", "topic": "other"}).json()["id"]
+    poll_id = admin.post(f"{API}/{one}/poll", headers=headers).json()["job_id"]
+    preview_id = admin.post(f"{API}/{two}/preview", headers=headers).json()["job_id"]
+    with SessionLocal.begin() as db:
+        other = durable_jobs.submit(db, kind="replica_sync", payload={}, commit=False).id
+    assert admin.put(SETTINGS, headers=headers, json={"enabled": False}).json() == {"polling_enabled": False}
+    listing = new_client().get(API).json()
+    assert not listing["polling_enabled"]
+    assert {s["id"]: s["enabled"] for s in listing["sources"]} == {one: True, two: False}
+    for action in ("poll", "preview", "revisions/1/retry"):
+        assert admin.post(f"{API}/{one}/{action}", headers=headers).status_code == 409
+    gitlab_topic_poll.schedule_due(SessionLocal)
+    with SessionLocal() as db:
+        for job_id in (preview_id, poll_id):
+            job = db.get(DurableJob, job_id)
+            assert job.status == "cancelled" and job.completed_at and job.cancel_requested
+        assert db.get(DurableJob, other).status == "queued"
+        assert not db.get(DurableJob, other).cancel_requested
+        assert db.get(GitLabTopicSource, one).latest_job_id == poll_id
+        assert db.scalar(select(AuditEvent.detail).where(
+            AuditEvent.action == "topic.polling.configured"))["enabled"] is False
+    assert admin.put(SETTINGS, headers=headers, json={"enabled": True}).json() == {"polling_enabled": True}
+    gitlab_topic_poll.schedule_due(SessionLocal)
+    with SessionLocal() as db:
+        assert db.get(GitLabTopicSource, one).latest_job_id != poll_id
+        assert db.get(GitLabTopicSource, two).latest_job_id is None
+
+
+def test_disable_without_allowlist_and_edit_preserve_state_and_token(monkeypatch):
+    admin, headers, body = configure(monkeypatch)
+    created = admin.post(API, headers=headers, json={**body, "enabled": True, "token": "test-private-token"}).json()
+    path = f"{API}/{created['id']}"
+    poll_id = admin.post(path + "/poll", headers=headers).json()["job_id"]
+    monkeypatch.delenv("CATS_DISCOVERY_GITLAB_SOURCES")
+    switched = admin.patch(path, headers=headers, json={"enabled": False})
+    assert switched.status_code == 200 and not switched.json()["enabled"] and switched.json()["has_token"]
+    with SessionLocal() as db:
+        assert db.get(DurableJob, poll_id).status == "cancelled"
+        assert decrypt_secret(db.get(GitLabTopicSource, created["id"]).token) == "test-private-token"
+    assert admin.put(path, headers=headers, json=body).json()["enabled"] is False
+    assert admin.patch(path, headers=headers, json={"enabled": True}).status_code == 403
+    monkeypatch.setenv("CATS_DISCOVERY_GITLAB_SOURCES", ORIGIN)
+    assert admin.patch(path, headers=headers, json={"enabled": True}).json()["enabled"]
+    assert admin.put(path, headers=headers, json=body).json()["enabled"]
+
+
+def test_delete_unused_source_clears_routes_releases_name_and_cancels_preview(monkeypatch):
+    from app.topic_intake_models import GitLabTopicRoute
+    admin, headers, body = configure(monkeypatch)
+    source = dict(name=body["name"], origin=ORIGIN, topic=body["topic"], scope_mode="instance",
+                  namespace_routes=[{"namespace": "team", "claim_group_id": body["claim_group_id"]}])
+    source_id = admin.post(API, headers=headers, json=source).json()["id"]
+    path = f"{API}/{source_id}"
+    preview_id = admin.post(path + "/preview", headers=headers).json()["job_id"]
+    assert admin.delete(path, headers=headers).json() == {"deleted": True}
+    assert admin.delete(path, headers=headers).status_code == 404
+    assert not admin.get(API).json()["sources"]
+    with SessionLocal() as db:
+        assert db.get(GitLabTopicSource, source_id) is None
+        assert db.scalar(select(GitLabTopicRoute)) is None
+        assert db.get(DurableJob, preview_id).status == "cancelled"
+    assert admin.post(API, headers=headers, json=source).status_code == 201
+
+
+def test_delete_with_history_drops_credentials_and_requires_fresh_observation(monkeypatch):
+    admin, headers, body = configure(monkeypatch)
+    source = dict(name=body["name"], origin=ORIGIN, topic=body["topic"], scope_mode="instance", enabled=True,
+                  namespace_routes=[{"namespace": "team", "claim_group_id": body["claim_group_id"]}])
+    source_id = admin.post(API, headers=headers, json={**source, "token": "private-test-token"}).json()["id"]
+    path = f"{API}/{source_id}"
+    with SessionLocal.begin() as db:
+        old_revision = db.get(GitLabTopicSource, source_id).config_revision
+        db.add(TopicProject(source_id=source_id, origin=ORIGIN, gitlab_project_id=42,
+                            project_path="team/service", web_url=ORIGIN + "/team/service", default_branch="main"))
+    with monkeypatch.context() as missing:
+        missing.delenv("CATS_DISCOVERY_GITLAB_SOURCES")
+        missing.delenv("CATS_CONFIG_ENCRYPTION_KEY")
+        assert admin.delete(path, headers=headers).status_code == 200
+    assert admin.get(API).json()["sources"] == []
+    for suffix in ("/results", "/projects"):
+        assert admin.get(path + suffix).status_code == 404
+    for suffix in ("/poll", "/preview", "/revisions/1/retry"):
+        assert admin.post(path + suffix, headers=headers).status_code == 404
+    assert admin.delete(path, headers=headers).status_code == 404
+    assert admin.patch(path, headers=headers, json={"enabled": True}).status_code == 404
+    assert admin.put(path, headers=headers, json=source).status_code == 404
+    with SessionLocal() as db:
+        deleted = db.get(GitLabTopicSource, source_id)
+        assert deleted.deleted_at and not deleted.token and not deleted.routes and not deleted.enabled
+        assert deleted.config_revision != old_revision and not db.scalar(select(TopicProject.eligible))
+        detail = db.scalar(select(AuditEvent.detail).where(AuditEvent.action == "topic.source.deleted"))
+        assert detail["name"] == body["name"] and "private-test-token" not in json.dumps(detail)
+    # The old name is available even for a different scope.
+    assert admin.post(API, headers=headers, json=body).status_code == 201
+    assert admin.post(API, headers=headers, json=source).status_code == 409
+    recreated = admin.post(API, headers=headers, json={**source, "name": "Replacement"})
+    assert recreated.status_code == 201, recreated.text
+    assert recreated.json()["id"] == source_id and not recreated.json()["has_token"]
+    assert recreated.json()["namespace_routes"] == source["namespace_routes"]
+    assert admin.get(path + "/projects").json()["projects"][0]["status"] == "out_of_scope"
 
 
 def test_another_configuration_administrator_can_reauthorize_a_source(monkeypatch):

@@ -90,4 +90,6 @@ def test_legacy_topic_schema_upgrades_twice_without_changing_bindings():
         assert connection.exec_driver_sql("SELECT id,claim_group_id,observed_topics FROM topic_projects").one() == (
             17, None, None)
         assert [r["referred_table"] for r in inspect(connection).get_foreign_keys("topic_projects")] == ["groups"]
-        assert "latest_preview_job_id" in {c["name"] for c in inspect(connection).get_columns("gitlab_topic_sources")}
+        assert {"latest_preview_job_id", "deleted_at"} <= {
+            c["name"] for c in inspect(connection).get_columns("gitlab_topic_sources")
+        }

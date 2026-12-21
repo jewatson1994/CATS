@@ -1,11 +1,12 @@
 import {useRef, useState, type FormEvent} from 'react';
 import {requestJson, type PageData} from '../api';
 import {safeReference} from '../components/Form';
-import {EmptyState, ErrorState, Loading, StatusBadge} from '../components/ui';
+import {EmptyState, ErrorState, Loading, Modal, StatusBadge} from '../components/ui';
 import {useReplicaResource} from '../hooks/useReplicaResource';
 import {AdminTabs, Heading} from './admin_shared';
 
-const sourcesApi = '/api/admin/topic-polling/sources';
+const pollingApi = '/api/admin/topic-polling';
+const sourcesApi = pollingApi + '/sources';
 type Group = {id: number; name: string};
 type ScopeMode = 'group' | 'instance';
 type NamespaceRoute = {namespace: string; claim_group_id: number};
@@ -31,7 +32,7 @@ type Source = {
   last_attempt_at?: string | null; last_success_at?: string | null; last_error?: string | null;
   latest_job?: PollJob | null; latest_preview?: PollJob | null;
 };
-type SourceList = {sources: Source[]; groups: Group[]};
+type SourceList = {polling_enabled?: boolean; sources: Source[]; groups: Group[]};
 type Project = {id: number; project_path: string; default_branch?: string; commit_sha?: string; status: string;
   error?: string | null; revision_id?: number | null; can_retry: boolean};
 type Projects = {projects: Project[]; page: number; pages: number; total: number};
@@ -42,7 +43,14 @@ const activeJob = (job?: PollJob | null) => job?.status === 'queued' || job?.sta
 const refreshWhileActive = (list: SourceList) => list.sources.some(source =>
   activeJob(source.latest_job) || activeJob(source.latest_preview)) ? 5000 : 0;
 
-function SourceProjects({source, data}: {source: Source; data: PageData}) {
+function setEnabled<T>(data: PageData, url: string, method: 'PUT' | 'PATCH', enabled: boolean) {
+  return requestJson<T>(url, {
+    method, headers: {'Content-Type': 'application/json', 'X-CSRF-Token': data.csrf_token || ''},
+    body: JSON.stringify({enabled}),
+  });
+}
+
+function SourceProjects({source, data, canRetry}: {source: Source; data: PageData; canRetry: boolean}) {
   const [page, setPage] = useState(1), [retrying, setRetrying] = useState<number | null>(null);
   const [error, setError] = useState(''), [notice, setNotice] = useState('');
   const prefix = sourcesApi + '/' + source.id;
@@ -66,7 +74,7 @@ function SourceProjects({source, data}: {source: Source; data: PageData}) {
               <td><code className="wrap-text">{project.commit_sha || 'Unknown'}</code></td><td><StatusBadge value={project.status}
                 label={project.status === 'out_of_scope' ? 'No longer matches this source' : undefined}/>
                 {project.error && <p>{project.error}</p>}{project.can_retry && project.revision_id != null &&
-                  <button type="button" className="secondary-button" disabled={retrying !== null} onClick={() => void retry(project.revision_id!)}>
+                  <button type="button" className="secondary-button" disabled={!canRetry || retrying !== null} onClick={() => void retry(project.revision_id!)}>
                     {retrying === project.revision_id ? 'Queuing…' : 'Retry revision'}</button>}</td></tr>)}</tbody></table></div>}
         {list.value.pages > 1 && <nav className="pager" aria-label="Source project pages">
           <button className="secondary-button" disabled={list.value.page <= 1} onClick={() => setPage(list.value!.page - 1)}>Previous page</button>
@@ -99,7 +107,8 @@ function SourceForm({source, groups, data, onSaved}: {
         method: source ? 'PUT' : 'POST',
         headers: {'Content-Type': 'application/json', 'X-CSRF-Token': data.csrf_token || ''},
         body: JSON.stringify({
-          name: fields.get('name'), enabled: fields.has('enabled'), poll_seconds: Number(fields.get('poll_seconds')),
+          name: fields.get('name'), poll_seconds: Number(fields.get('poll_seconds')),
+          ...(!source && {enabled: fields.has('enabled')}),
           origin: source?.origin ?? fields.get('origin'), topic: source?.topic ?? fields.get('topic'),
           ...(mode === 'instance' ? {scope_mode: mode, namespace_routes: routes.map(route =>
             ({namespace: route.namespace.trim(), claim_group_id: route.claim_group_id}))}
@@ -154,7 +163,7 @@ function SourceForm({source, groups, data, onSaved}: {
       <label>{source?.has_token ? 'Replacement access token' : 'Access token (optional)'}
         <input name="token" type="password" autoComplete="new-password" disabled={clearToken}/></label>
       {source?.has_token && <label><input type="checkbox" checked={clearToken} onChange={event => setClearToken(event.target.checked)}/> Remove stored token</label>}
-      <label><input type="checkbox" name="enabled" defaultChecked={source?.enabled ?? false}/> Enable automatic polling</label>
+      {!source && <label><input type="checkbox" name="enabled"/> Enable automatic polling</label>}
     </fieldset>
     {error && <p role="alert">{error}</p>}
     <button disabled={busy || (!source && !groups.length)}>{busy ? 'Saving…' : source ? 'Save changes' : 'Add source'}</button>
@@ -213,22 +222,43 @@ function RunResults({kind, sourceId, job, groups, expanded, toggle}: {
   </section>;
 }
 
-function SourceCard({source, groups, data, reload}: {source: Source; groups: Group[]; data: PageData; reload: () => void}) {
-  const [editing, setEditing] = useState(false), [busy, setBusy] = useState<RunKind | null>(null);
+type SourceAction = RunKind | 'toggle' | 'delete';
+function SourceCard({source, groups, data, pollingEnabled, savingSettings, reload, onChange}: {
+  source: Source; groups: Group[]; data: PageData; pollingEnabled: boolean; savingSettings: boolean; reload: () => void;
+  onChange: (updated: Source | null) => void;
+}) {
+  const [editing, setEditing] = useState(false), [busy, setBusy] = useState<SourceAction | null>(null);
   const [expanded, setExpanded] = useState<RunKind | null>(null);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [message, setMessage] = useState(''), [error, setError] = useState('');
-  async function queue(kind: RunKind) {
-    setBusy(kind); setError(''); setMessage('');
+  const canRun = pollingEnabled && !savingSettings && busy === null;
+  async function perform(action: SourceAction) {
+    const url = sourcesApi + '/' + source.id;
+    const headers = {'X-CSRF-Token': data.csrf_token || ''};
+    setBusy(action); setError(''); setMessage('');
     try {
-      await requestJson(sourcesApi + '/' + source.id + '/' + kind, {method: 'POST', headers: {'X-CSRF-Token': data.csrf_token || ''}});
-      setMessage(kind === 'preview' ? 'Preview queued. The worker will check project metadata only.' : 'Poll queued.');
-      setExpanded(kind); reload();
-    } catch (cause) {setError(cause instanceof Error ? cause.message : 'Could not queue the ' + kind + '.');}
+      if (action === 'toggle') {
+        const updated = await setEnabled<Source>(data, url, 'PATCH', !source.enabled);
+        setMessage(updated.enabled ? 'Source enabled.' : 'Source disabled.');
+        onChange(updated);
+      } else if (action === 'delete') {
+        await requestJson(url, {method: 'DELETE', headers});
+        onChange(null);
+      } else {
+        await requestJson(url + '/' + action, {method: 'POST', headers});
+        setMessage(action === 'preview' ? 'Preview queued. The worker will check project metadata only.' : 'Poll queued.');
+        setExpanded(action); reload();
+      }
+    } catch (cause) {setError(cause instanceof Error ? cause.message : 'Could not complete the source action.');}
     finally {setBusy(null);}
   }
   return <article className="panel padded" aria-label={source.name}>
-    <h3>{source.name}</h3><StatusBadge value={source.enabled ? 'enabled' : 'disabled'}/>
+    <div className="panel-actions"><h3>{source.name}</h3>
+      <StatusBadge value={source.enabled ? 'enabled' : 'disabled'}
+        label={source.enabled && !pollingEnabled ? 'Enabled · polling paused' : undefined}/>
+      <button type="button" className="secondary-button" disabled={busy !== null} onClick={() => void perform('toggle')}>
+        {busy === 'toggle' ? 'Saving…' : source.enabled ? 'Disable source' : 'Enable source'}</button>
+    </div>
     <dl className="kv-grid kv-cols-3">
       <div><dt>GitLab origin</dt><dd>{source.origin}</dd></div><div><dt>Topic</dt><dd>{source.topic}</dd></div>
       {source.scope_mode === 'instance' ? <div><dt>Approved namespaces and claim groups</dt><dd><ul>
@@ -246,37 +276,81 @@ function SourceCard({source, groups, data, reload}: {source: Source; groups: Gro
     {source.latest_preview && <RunResults kind="preview" sourceId={source.id} job={source.latest_preview} groups={groups} expanded={expanded === 'preview'}
       toggle={() => setExpanded(expanded === 'preview' ? null : 'preview')}/>}
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-    <div className="button-row"><button type="button" onClick={() => void queue('poll')} disabled={busy !== null || !source.enabled || activeJob(source.latest_job)}>
+    <div className="panel-actions"><button type="button" onClick={() => void perform('poll')} disabled={!canRun || !source.enabled || activeJob(source.latest_job)}>
       {busy === 'poll' ? 'Queuing…' : 'Poll now'}</button>
-      <button type="button" className="secondary-button" onClick={() => void queue('preview')} disabled={busy !== null || activeJob(source.latest_preview)}>
+      <button type="button" className="secondary-button" onClick={() => void perform('preview')} disabled={!canRun || activeJob(source.latest_preview)}>
         {busy === 'preview' ? 'Queuing preview…' : 'Preview matches'}</button>
       <button type="button" className="secondary-button" aria-expanded={editing} onClick={() => setEditing(!editing)}>{editing ? 'Close editor' : 'Edit source'}</button>
-      <button type="button" className="secondary-button" aria-expanded={projectsOpen} onClick={() => setProjectsOpen(!projectsOpen)}>Projects</button></div>
+      <button type="button" className="secondary-button" aria-expanded={projectsOpen} onClick={() => setProjectsOpen(!projectsOpen)}>Projects</button>
+      <Modal trigger={busy === 'delete' ? 'Deleting…' : 'Delete source'} triggerClassName="danger-button"
+        title={`Delete ${source.name}?`} description="This removes the source and its stored access token. Unclaimed projects from this source can no longer be claimed. Scan history and claimed services are kept.">
+        {close => <div className="dialog-actions">
+          <button type="button" className="secondary-button" onClick={close}>Cancel</button>
+          <button type="button" className="danger-button" disabled={busy !== null} onClick={() => {close(); void perform('delete');}}>
+            Confirm deletion</button>
+        </div>}
+      </Modal>
+    </div>
     {editing && <SourceForm data={data} groups={groups} source={source} onSaved={() => {setEditing(false); setMessage('Source saved.'); reload();}}/>}
-    {projectsOpen && <SourceProjects source={source} data={data}/>}
+    {projectsOpen && <SourceProjects key={String(source.enabled && pollingEnabled)} source={source} data={data} canRetry={canRun && source.enabled}/>}
   </article>;
 }
 
 export function Page({data}: {data: PageData}) {
-  const enabled = data.cats_mode !== 'replica' && data.may_manage_topic_sources === true;
-  const list = useReplicaResource<SourceList>(enabled ? sourcesApi : null, refreshWhileActive);
-  const [notice, setNotice] = useState('');
-  if (!enabled) return <ErrorState title="Topic polling is unavailable"/>;
+  const allowed = data.cats_mode !== 'replica' && data.may_manage_topic_sources === true;
+  const list = useReplicaResource<SourceList>(allowed ? sourcesApi : null, refreshWhileActive);
+  const pollingEnabled = list.value?.polling_enabled ?? true;
+  const [saving, setSaving] = useState(false), [error, setError] = useState('');
+  const [notice, setNotice] = useState<{added?: boolean; deleted?: string}>({});
+  const refresh = useRef<HTMLButtonElement>(null);
+  async function togglePolling() {
+    setSaving(true); setError('');
+    try {
+      const settings = await setEnabled<{polling_enabled: boolean}>(data, pollingApi + '/settings', 'PUT', !pollingEnabled);
+      list.updateAndReload(current => ({...current, polling_enabled: settings.polling_enabled}));
+    } catch (cause) {setError(cause instanceof Error ? cause.message : 'Could not update topic polling.');}
+    finally {setSaving(false);}
+  }
+  function updateSource(source: Source, updated: Source | null) {
+    if (!updated) {
+      setNotice({deleted: source.name});
+      refresh.current?.focus();
+    }
+    list.updateAndReload(current => ({...current, sources: updated
+      ? current.sources.map(item => item.id === source.id ? {...item, ...updated} : item)
+      : current.sources.filter(item => item.id !== source.id)}));
+  }
+  if (!allowed) return <ErrorState title="Topic polling is unavailable"/>;
   return <div className="admin-workspace"><Heading title="GitLab topic polling" description="Choose the GitLab projects CATS checks for new revisions and the group that can claim them."/>
     <AdminTabs data={data} selected="topic-polling"/>
     <div className="settings-workspace-main">
       {list.error ? <ErrorState title="Could not load polling sources" onRetry={list.reload}>{list.error}</ErrorState> :
        !list.value ? <Loading label="Loading polling sources…"/> : <>
-        <section aria-label="Configured sources"><div className="button-row"><h2>Configured sources</h2>
-          <button type="button" className="secondary-button" onClick={list.reload}>Refresh status</button></div>
+        <section className="panel padded" aria-label="Polling for all sources">
+          <div className="panel-actions"><h2>Polling for all sources</h2>
+            <span role="status"><StatusBadge value={pollingEnabled ? 'enabled' : 'disabled'}/></span>
+            <button type="button" disabled={saving} onClick={() => void togglePolling()}>
+              {saving ? 'Saving…' : pollingEnabled ? 'Disable topic polling' : 'Enable topic polling'}</button>
+          </div>
+          <p>{pollingEnabled
+            ? 'Disabling topic polling pauses scheduled and manual polls, previews and retries. Each source keeps its own setting.'
+            : 'Scheduled and manual polls, previews and retries are paused. You can still edit sources. Only enabled sources will resume automatic polling.'}</p>
+          {error && <p role="alert">{error}</p>}
+        </section>
+        <section aria-label="Configured sources"><div className="panel-actions"><h2>Configured sources</h2>
+          <button type="button" ref={refresh} className="secondary-button" onClick={list.reload}>Refresh status</button></div>
+          {notice.deleted && <p role="status">Deleted source “{notice.deleted}”.</p>}
           {!list.value.sources.length && <EmptyState title="No GitLab sources configured">Add a source and enable polling to discover projects.</EmptyState>}
-          {list.value.sources.map(source => <SourceCard key={source.id} source={source} groups={list.value!.groups} data={data} reload={list.reload}/>)}
+          {list.value.sources.map(source => <SourceCard key={source.id} source={source} groups={list.value!.groups} data={data}
+            pollingEnabled={pollingEnabled} savingSettings={saving} reload={list.reload} onChange={updated => updateSource(source, updated)}/>)}
         </section>
         <section className="panel padded"><h2>Add a source</h2>
-          {notice && <p role="status">{notice}</p>}
+          {notice.added && <p role="status">Source added.</p>}
           {!list.value.groups.length && <p>Create a service group before adding a source.</p>}
-          <p>Use an HTTPS origin approved in <code>CATS_DISCOVERY_GITLAB_SOURCES</code>. Save a disabled source to preview its matches before enabling polling.</p>
-          <SourceForm data={data} groups={list.value.groups} onSaved={() => {setNotice('Source added.'); list.reload();}}/>
+          <p>Use an HTTPS origin approved in <code>CATS_DISCOVERY_GITLAB_SOURCES</code>. {pollingEnabled
+            ? 'Save a disabled source to preview its matches before enabling polling.'
+            : 'New sources will stay paused until topic polling is enabled.'}</p>
+          <SourceForm data={data} groups={list.value.groups} onSaved={() => {setNotice({added: true}); list.reload();}}/>
         </section>
       </>}
     </div>

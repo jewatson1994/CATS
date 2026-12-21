@@ -7,8 +7,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app import durable_jobs as jobs, gitlab_topic_poll as polling, polling_worker, topic_intake_processing
 from app.database import Base
-from app.models import Group, Role, Service, User, UserRoleAssignment
-from app.topic_intake_models import GitLabTopicSource, TopicProject, TopicRevision
+from app.models import Group, PortalSetting, Role, Service, User, UserRoleAssignment
+from app.topic_intake_models import POLLING_ENABLED_KEY, GitLabTopicSource, TopicProject, TopicRevision
 
 
 @pytest.fixture
@@ -51,6 +51,55 @@ def test_manual_and_due_polls_coalesce_and_reconfigure_safely(source_db, monkeyp
         assert db.get(jobs.DurableJob, first.id).status == 'failed'
         assert db.get(GitLabTopicSource, source_id).latest_job_id == current.id
         assert db.get(GitLabTopicSource, source_id).last_attempt_at is None
+
+
+@pytest.mark.parametrize('deleted', [False, True])
+def test_global_pause_and_deletion_block_scheduling_enqueue_and_claimed_work(source_db, monkeypatch, deleted):
+    sessions, source_id = source_db
+    with sessions.begin() as db:
+        source = db.get(GitLabTopicSource, source_id)
+        for preview in (False, True):
+            polling.enqueue(db, source, preview=preview)
+    claimed = [jobs.claim((kind,), 'polling-worker', sessions) for kind in (polling.KIND, polling.PREVIEW_KIND)]
+    with sessions.begin() as db:
+        if deleted:
+            # The deletion marker alone must fence even an enabled source and its previews.
+            db.get(GitLabTopicSource, source_id).deleted_at = jobs.now()
+        else:
+            db.add(PortalSetting(key=POLLING_ENABLED_KEY, value='false'))
+    monkeypatch.setattr(polling.gitlab, 'iter_topic_projects', lambda *a, **kw: pytest.fail('Unexpected request'))
+    for job in claimed:
+        jobs.execute(job, polling.poll, sessions)
+    polling.schedule_due(sessions)
+    with sessions() as db:
+        assert list(db.scalars(select(jobs.DurableJob.status))) == ['cancelled', 'cancelled']
+        source = db.get(GitLabTopicSource, source_id)
+        assert source.last_attempt_at is None and source.last_error is None
+        for preview in (False, True):
+            with pytest.raises(jobs.JobError):
+                polling.enqueue(db, source, preview=preview)
+
+
+@pytest.mark.parametrize('preview', [False, True])
+def test_running_poll_rechecks_global_pause_before_next_request(source_db, monkeypatch, preview):
+    sessions, source_id = source_db
+    with sessions.begin() as db:
+        kind = polling.enqueue(db, db.get(GitLabTopicSource, source_id), preview=preview).kind
+
+    def listing(*args, check, **kwargs):
+        check()
+        with sessions.begin() as db:
+            db.add(PortalSetting(key=POLLING_ENABLED_KEY, value='false'))
+        check()
+        pytest.fail('Polling continued after pause')
+
+    monkeypatch.setattr(polling.gitlab, 'iter_topic_projects', listing)
+    job = jobs.claim((kind,), 'polling-worker', sessions)
+    jobs.execute(job, polling.poll, sessions)
+    with sessions() as db:
+        assert db.get(jobs.DurableJob, job.id).status == 'cancelled'
+        source = db.get(GitLabTopicSource, source_id)
+        assert source.last_success_at is None and source.last_error is None
 
 
 def test_partial_project_failure_commits_other_revisions_and_replays_cleanly(source_db, monkeypatch):
@@ -282,8 +331,16 @@ def test_peer_polling_a_new_conflicting_topic_immediately_withdraws_claim(source
     _run_poll(sessions, source_id)
     duplicate = _run_poll(sessions, peer.id)
     assert duplicate['details'][0]['reason'] == 'Already tracked by GitLab team.'
-    with sessions() as db:
+    with sessions.begin() as db:
         assert db.scalar(select(TopicProject)).eligible
+        source = db.get(GitLabTopicSource, source_id)
+        source.enabled, source.deleted_at, source.name = False, jobs.now(), 'placeholder'
+    deleted = _run_poll(sessions, peer.id)
+    assert deleted['conflicts'] == 1
+    assert deleted['details'][0]['reason'] == (
+        'Previously tracked by a deleted source. Re-add its original GitLab scope to resume.')
+    with sessions() as db:
+        assert db.scalar(select(TopicProject)).source_id == source_id
 
 
 def test_batch_binds_and_marks_projects_before_queue_admission(source_db, monkeypatch):

@@ -2,11 +2,21 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, true
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, select, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
-from .models import TopicIntakeGroup, utcnow
+from .models import PortalSetting, TopicIntakeGroup, utcnow
+
+
+POLLING_ENABLED_KEY = "gitlab_topic_polling_enabled"
+
+
+def polling_enabled(db):
+    """Existing sites keep polling until an administrator switches it off."""
+    value = db.scalar(select(PortalSetting.value).where(
+        PortalSetting.key == POLLING_ENABLED_KEY, PortalSetting.group_id.is_(None)))
+    return value is None or value == "true"
 
 
 class GitLabTopicSource(Base):
@@ -22,6 +32,7 @@ class GitLabTopicSource(Base):
     authorized_by_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     token: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     poll_seconds: Mapped[int] = mapped_column(Integer, default=300)
     config_revision: Mapped[str] = mapped_column(String(32), default=lambda: uuid4().hex)
     latest_job_id: Mapped[str | None] = mapped_column(ForeignKey("durable_jobs.id"))
