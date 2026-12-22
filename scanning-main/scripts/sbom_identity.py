@@ -173,6 +173,9 @@ def identity_comment(fields):
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 MANIFEST_TYPES = {'application/vnd.oci.image.manifest.v1+json',
                   'application/vnd.docker.distribution.manifest.v2+json'}
+INDEX_TYPES = {'application/vnd.oci.image.index.v1+json',
+               'application/vnd.docker.distribution.manifest.list.v2+json'}
+MAX_INDEX_BYTES = 4 * 1024 * 1024
 
 
 def _digest(raw):
@@ -226,6 +229,69 @@ def image_identity(image, document, provenance=None):
         return {'image': image, 'digest': digest, 'platform': platform, 'media_type': media}
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
+
+
+def index_member(requested, raw_index, document):
+    """Prove the native Syft manifest belongs to exactly this immutable index."""
+    repository, _, pin = requested.partition('@')
+    if not repository or len(raw_index) > MAX_INDEX_BYTES or _digest(raw_index) != pin:
+        raise ValueError("Registry index differs from the requested digest")
+    index = json.loads(raw_index)
+    if (not isinstance(index, dict) or index.get('schemaVersion') != 2
+            or index.get('mediaType') not in INDEX_TYPES or not isinstance(index.get('manifests'), list)):
+        raise ValueError("Expected a Docker manifest list or OCI index")
+    # Verify the native child manifest and config independently. A digest
+    # mismatch alone is never sufficient to treat an input as an index.
+    child = image_identity(repository, document)
+    if not child:
+        raise ValueError("Invalid acquired platform manifest or config")
+    matches = [entry for entry in index['manifests']
+               if isinstance(entry, dict) and entry.get('digest') == child['digest']]
+    if len(matches) != 1:
+        raise ValueError("Acquired manifest is not a unique member of the requested index")
+    entry = matches[0]
+    platform = entry.get('platform')
+    manifest = base64.b64decode(document['source']['metadata']['manifest'], validate=True)
+    if (entry.get('mediaType') != child['media_type'] or entry.get('size') != len(manifest)
+            or not isinstance(platform, dict)):
+        raise ValueError("Index descriptor differs from the acquired manifest")
+    declared = _platform(platform).split('/')
+    actual = child['platform'].split('/')
+    if ('unknown' in declared[:2] or declared[:2] != actual[:2]
+            or (len(declared) == len(actual) == 3 and declared[2] != actual[2])):
+        raise ValueError("Index platform differs from the acquired config")
+    return {**child, 'image': repository + '@' + child['digest'],
+            'requested_reference': requested, 'index_digest': pin}
+
+
+def record_index_member(sbom_path, requested, index_path):
+    path = Path(sbom_path)
+    with Path(index_path).open('rb') as stream:
+        raw = stream.read(MAX_INDEX_BYTES + 1)
+    identity = index_member(requested, raw, json.loads(path.read_bytes()))
+    # Keep the original index bytes for independent verification. All scanner
+    # consumers use the selected manifest, never the unscanned sibling images.
+    path.with_suffix('.index').write_bytes(raw)
+    for suffix in ('.image', '.digest'):
+        path.with_suffix(suffix).write_text(identity['image'] + '\n', encoding='utf-8')
+    print(f"Verified {requested} -> {identity['platform']} {identity['image']}")
+
+
+def inventory_identity(mapping):
+    image = mapping.read_text(encoding='utf-8').strip()
+    document = json.loads(mapping.with_suffix('.json').read_bytes())
+    index_path = mapping.with_suffix('.index')
+    if index_path.is_file():
+        with index_path.open('rb') as stream:
+            raw = stream.read(MAX_INDEX_BYTES + 1)
+        requested = image.partition('@')[0] + '@' + _digest(raw)
+        identity = index_member(requested, raw, document)
+        if identity['image'] != image:
+            raise ValueError("Selected platform image differs from the acquired manifest")
+        return identity
+    provenance_path = mapping.with_suffix('.provenance')
+    provenance = json.loads(provenance_path.read_bytes()) if provenance_path.exists() else None
+    return image_identity(image, document, provenance)
 
 
 def bounded_json(value, limit):
@@ -315,4 +381,10 @@ def binding_from_files(sbom_path, image, provenance_path=None, scan_binding_path
 
 
 if __name__ == "__main__":
-    print(json.dumps(binding_from_files(*sys.argv[1:]), separators=(",", ":")))
+    if sys.argv[1] == "--verify-index":
+        try:
+            record_index_member(*sys.argv[2:])
+        except (ValueError, OSError) as exc:
+            sys.exit(f"Image index verification failed: {exc}")
+    else:
+        print(json.dumps(binding_from_files(*sys.argv[1:]), separators=(",", ":")))

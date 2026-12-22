@@ -78,6 +78,8 @@ def test_many_images_release_archives_and_merge_configuration_evidence(pipeline)
     result = run_pipeline(pipeline, source=True)
     _, root = pipeline
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "SBOM GENERATION COMPLETE" in result.stdout
+    assert "Images requested: 12, SBOMs generated: 12, skipped: 0" in result.stdout
     assert_released(root)
     output = root / "output"
     events = [json.loads(line) for line in (output / "calls.jsonl").read_text().splitlines()]
@@ -96,6 +98,7 @@ def test_many_images_release_archives_and_merge_configuration_evidence(pipeline)
     assert len(json.loads((output / "portal-policy-findings.json").read_text())) == 25
     assert len(list((output / "trivy-results/raw").glob("*.json"))) == 25
     assert len(list((output / "sboms").glob("*.digest"))) == 12
+    assert json.loads((output / "scan-summary.json").read_text())["sboms"] == 12
 
 
 @pytest.mark.parametrize("failure", ["acquire", "inventory", "identity", "convert", "configuration", "normalize"])
@@ -104,7 +107,16 @@ def test_failed_consumers_release_archives(pipeline, failure):
     _, root = pipeline
     assert_released(root)
     output = root / "output"
-    if failure == "normalize":
+    if failure in {"acquire", "inventory", "identity", "convert"}:
+        assert result.returncode != 0
+        assert json.loads((output / "scan-failure.json").read_text())["phase"] == "generate_sboms"
+        assert (output / "scan-status.txt").read_text().strip() == "failed"
+        assert "Images requested: 3, SBOMs generated: 0, skipped: 3" in result.stdout
+        assert "No SBOMs were generated" in result.stdout
+        assert "SBOM GENERATION COMPLETE" not in result.stdout
+        assert not (output / "ran-scan-sboms.sh").exists()
+        assert not (output / "ran-report.sh").exists()
+    elif failure == "normalize":
         assert result.returncode != 0
         assert json.loads((output / "scan-failure.json").read_text())["phase"] == "configuration_scan"
         assert not (output / "ran-report.sh").exists()
@@ -113,6 +125,34 @@ def test_failed_consumers_release_archives(pipeline, failure):
         status = json.loads((output / "configuration-scan-status.json").read_text())
         assert not status["complete"]
         assert status["failures"] == 3
+
+
+def test_all_previously_skipped_images_fail_despite_existing_artifacts(pipeline):
+    _, root = pipeline
+    inputs = root / "inputs"
+    write(inputs / "images.yml", '{"images":["registry.test/image:0"]}')
+    write(inputs / "skipped_images.txt", "registry.test/image:0\n")
+    (inputs / "sboms/formats").mkdir(parents=True)
+    write(inputs / "sboms/formats/manifest.json", '{"reports":[]}')
+    write(inputs / "sboms/registry.test-image-0.json", '{"artifacts":[]}')
+    result = run_pipeline(pipeline, mode="sbom")
+    assert result.returncode != 0
+    assert "Images requested: 1, SBOMs generated: 0, skipped: 1" in result.stdout
+    assert "SBOM GENERATION COMPLETE" not in result.stdout
+    assert json.loads((root / "output/scan-failure.json").read_text())["phase"] == "generate_sboms"
+    assert_released(root)
+
+
+def test_no_images_still_runs_configuration_and_reporting(pipeline):
+    _, root = pipeline
+    write(root / "inputs/images.yml", '{"images":[]}')
+    result = run_pipeline(pipeline, source=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = root / "output"
+    assert json.loads((output / "phase-generate_sboms.json").read_text())["note"] == "no images supplied"
+    assert (output / "ran-report.sh").exists()
+    assert not (output / "scan-failure.json").exists()
+    assert_released(root)
 
 
 def test_strict_image_failure_keeps_configuration_phase_attribution(pipeline):
@@ -163,6 +203,8 @@ def test_previously_and_later_skipped_images_keep_configuration_counts(pipeline)
     write(root / "scripts/scan-sboms.sh", "#!/bin/bash\necho registry.test/image:1 >> skipped_images.txt\n")
     result = run_pipeline(pipeline)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Images requested: 3, SBOMs generated: 2, skipped: 1" in result.stdout
+    assert "SBOM GENERATION COMPLETE" not in result.stdout
     assert_released(root)
     output = root / "output"
     status = json.loads((output / "configuration-scan-status.json").read_text())

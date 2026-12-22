@@ -23,7 +23,7 @@ def digest(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _identity_module():
+def scanner_identity_module():
     candidates = (Path(__file__).resolve().parents[2] / "scanning-main/scripts/sbom_identity.py",
                   Path("/opt/catscan/scripts/sbom_identity.py"),
                   Path("/opt/cats/scanning/scripts/sbom_identity.py"))
@@ -118,7 +118,7 @@ def scan_sbom(sbom_path: Path, result_path: Path, *, database: Path | None = Non
                 provenance = json.loads(sidecar.read_bytes()) if sidecar.is_file() else None
             except ValueError as exc:
                 raise RendererError("Invalid scanner input provenance", reason="invalid_scanner_input") from exc
-        binding = _identity_module().document_binding(raw, document, image, provenance)
+        binding = scanner_identity_module().document_binding(raw, document, image, provenance)
     settings = environment if environment is not None else os.environ
     database = Path(database or settings.get("GRYPE_DB_CACHE_DIR", "/opt/catscan/grype-db"))
     with scanner_stage("database_validation"):

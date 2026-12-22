@@ -278,7 +278,6 @@ source "$1"
          "worker" if worker_tmp else "standalone", failed_stage], cwd=tmp_path,
         capture_output=True, text=True, timeout=30,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
     calls = [call.splitlines() for call in (tmp_path / "skopeo-args.txt").read_text().strip().split("\n\n")]
     arguments = calls[0]
     assert arguments[0] == "--tmpdir"
@@ -302,10 +301,14 @@ source "$1"
         assert calls[1][4].startswith("docker-archive:")
         assert len(calls[1]) == 5
     if failed_stage != "none":
+        assert result.returncode != 0
+        assert "No SBOMs were generated" in result.stderr
+        assert "SBOM GENERATION COMPLETE" not in result.stdout
         assert (tmp_path / "skipped_images.txt").read_text().strip() == "nginx:1.27.0-alpine"
         assert not (tmp_path / "image-sources.tsv").read_text()
         assert not list((tmp_path / "sboms").glob("*.json"))
         return
+    assert result.returncode == 0, result.stdout + result.stderr
     inventory = (tmp_path / "inventory-args.txt").read_text().splitlines()
     assert inventory[2] == arguments[-1].removeprefix("oci-archive:")
     assert inventory[-2:] == ["--source-type", "oci-archive"]

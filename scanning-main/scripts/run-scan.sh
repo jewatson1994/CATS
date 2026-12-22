@@ -213,7 +213,8 @@ write_sbom_summary() {
 
 write_scan_summary() {
   local sbom_count=0 result_count=0 skipped_count=0 skipped_chart_count=0 policy_count=0
-  [ -d sboms ] && sbom_count="$(find sboms -name '*.json' -type f | wc -l | tr -d ' ')"
+  # Count native inventories once, excluding the export manifest and formats.
+  [ -d sboms ] && sbom_count="$(find sboms -maxdepth 1 -name '*.json' -type f | wc -l | tr -d ' ')"
   [ -d results ] && result_count="$(find results -name '*.json' -type f | wc -l | tr -d ' ')"
   [ -f skipped_images.txt ] && skipped_count="$(grep -cve '^[[:space:]]*$' skipped_images.txt || true)"
   [ -f portal-policy-findings.json ] && policy_count="$(jq 'length' portal-policy-findings.json 2>/dev/null || echo 0)"

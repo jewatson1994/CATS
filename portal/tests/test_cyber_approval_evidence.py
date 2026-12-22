@@ -331,6 +331,30 @@ def test_continuous_preview_uses_real_frozen_service_and_chart(tmp_path, monkeyp
             'integrity': 'pass', 'critical': 'pass', 'high': 'warn', 'sbom': 'pass', 'scan_age': 'pass'}
 
 
+@pytest.mark.parametrize('render_parent', [False, True])
+def test_platform_scan_cannot_authorize_rendered_index(render_parent):
+    client = new_client()
+    index = 'sha256:' + 'b' * 64
+    parent, child = 'registry.example/app@' + index, 'registry.example/app@' + D
+    body = payload('platform-scan', datetime.now(timezone.utc), [])
+    body['sbom_images'] = [child]
+    body['sbom_components'] = [{'name': 'pkg', 'version': '1', 'image': child, 'image_digest': D}]
+    body['evidence_documents'] = retained_reports([child])
+    body['service_overview'] = {'images': [{'image': child, 'digest': D, 'platform': 'linux/amd64',
+        'requested_reference': parent, 'index_digest': index}],
+        'rendered_resources': [{'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': 'app'},
+            'spec': {'containers': [{'name': 'app', 'image': parent if render_parent else child}]}}]}
+    response = client.post('/api/v1/pipeline-results', json=body, headers=pipeline_headers)
+    assert response.status_code == 201, response.text
+    with SessionLocal() as db:
+        ready = evidence.readiness(db, db.scalar(select(Service)))
+        assert [item['reference'] for item in ready['artifacts'] if item['kind'] == 'image'] == [child]
+        if render_parent:
+            assert not ready['ready'] and evidence.INDEX_BLOCKER in ready['blockers']
+        else:
+            assert ready['ready'], ready['blockers']
+
+
 def test_ready_uses_exact_scan_and_preserves_chart_values_and_inventory(tmp_path, monkeypatch):
     seeded()
     monkeypatch.setattr('app.service_exports.write_all', fake_export)

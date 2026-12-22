@@ -108,7 +108,7 @@ from .schemas import ExecutionPayload
 from .pipeline_api import (AmendmentReceipt, PipelineReceipt, bound_project_payload, pipeline_openapi,
                            require_pipeline, router as pipeline_router)
 from .policy_data import epss_scores, intelligence_status, kev_cves, observation_risk, risk_metadata
-from .overview import normalize_overview, overview_image_references
+from .overview import image_index_rows, normalize_overview, overview_image_references
 from .helm_assessment_values import archive_digest, checked_values, open_values, sealed_values, submitted_values, save_job_values
 from .scan_artifacts import pack_scan_input, prepare_scan_input, public_job_root
 from .service_export import build_service_workbook, service_export_filename
@@ -3209,6 +3209,21 @@ def _image_identity(reference: str | None, digest: str | None = None) -> tuple[s
     return value, digest_value
 
 
+def _scanned_scope_image(requested: str, data: dict) -> str:
+    """Limit an index scan to the exact platform identified by the scanner."""
+    rows = image_index_rows(data.get("service_overview") or {})
+    if not rows:
+        return requested
+    repository, _, index = requested.partition("@")
+    row = rows[0]
+    digest = row.get("digest")
+    if (len(rows) != 1 or row.get("requested_reference") != requested or row["index_digest"] != index
+            or digest == index or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            or row.get("image") != repository + "@" + digest or data.get("sbom_images") != [row["image"]]):
+        raise ValueError("Inconsistent platform image scope")
+    return row["image"]
+
+
 def _ensure_service_image(db: Session, service: Service, reference: str | None, digest: str | None = None) -> ServiceImage | None:
     image_reference, image_digest = _image_identity(reference, digest)
     if not image_reference:
@@ -3267,7 +3282,9 @@ def _reconcile_image_scope(db: Session, service: Service, target_image: str, obs
         return
     other_active_image = select(FindingObservation.id).join(ServiceImage, and_(
         ServiceImage.service_id == service.id,
-        ServiceImage.image_reference == FindingObservation.image,
+        # Observations retain the full pin. Inventory stores its digest separately.
+        or_(ServiceImage.image_reference == FindingObservation.image,
+            ServiceImage.image_reference + "@" + ServiceImage.image_digest == FindingObservation.image),
         ServiceImage.lifecycle_status == "active",
     )).where(FindingObservation.finding_id == Finding.id,
              FindingObservation.image != target).exists()
@@ -5253,7 +5270,7 @@ def ingest_public_scan(
             data.pop("scope_image", None)
         if selected_scope != "service" and data.get("scan_scope") == "service" and image_only_job and len(set(job_input_images)) == 1 and not data.get("skipped_images") and not data.get("skipped_charts"):
             data["scan_scope"] = "image"
-            data["scope_image"] = job_input_images[0]
+            data["scope_image"] = _scanned_scope_image(job_input_images[0], data)
         if job.get("schedule_context"):
             # Registry inventory covers only part of a service's artifacts. Retain
             # findings without resolving unseen CVEs or configuration findings.

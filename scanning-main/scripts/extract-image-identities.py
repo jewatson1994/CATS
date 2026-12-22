@@ -9,18 +9,15 @@ import sys
 
 # Keep the CLI importable by callers that load the script by file path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sbom_identity import image_identity, _digest
+from sbom_identity import _digest, image_identity, inventory_identity
 
 def merge_overview(sboms, overview):
     identities = {}
     for mapping in sorted(Path(sboms).glob('*.image')):
         try:
-            image = mapping.read_text().strip()
-            document = json.loads(mapping.with_suffix('.json').read_text())
-            provenance_path = mapping.with_suffix('.provenance')
-            provenance = json.loads(provenance_path.read_text()) if provenance_path.exists() else None
-            identity = image_identity(image, document, provenance)
+            identity = inventory_identity(mapping)
             if identity:
+                image = identity['image']
                 if image in identities:
                     identities[image] = None  # ambiguous duplicate mappings fail closed
                 else:

@@ -1,5 +1,6 @@
 """Durability, lease fencing and untrusted worker artifact boundary checks."""
 import hashlib
+import base64
 import os
 import uuid
 import asyncio
@@ -622,6 +623,57 @@ def test_pinned_image_accepts_exact_digest(tmp_path, actual):
     (tmp_path / "portal-result.json").write_text(json.dumps({"findings": [
         {"image": reference, "image_digest": actual}]}), encoding="utf-8")
     verify_image_identity({"image_list": reference}, tmp_path)
+
+
+def test_index_image_evidence_is_reverified_even_without_findings(tmp_path):
+    from app.scan_protocol import verify_image_identity
+    from app.scanner_actions import digest
+    platform = {"os": "linux", "architecture": "amd64"}
+    media = "application/vnd.docker.distribution.manifest.v2+json"
+    config = json.dumps(platform).encode()
+    manifest = json.dumps({"schemaVersion": 2, "mediaType": media,
+                           "config": {"digest": digest(config), "size": len(config)}}).encode()
+    index = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "manifests": [{"platform": platform, "mediaType": media, "size": len(manifest),
+                                       "digest": digest(manifest)}]}).encode()
+    requested = "example/app@" + digest(index)
+    selected = "example/app@" + digest(manifest)
+    sboms = tmp_path / "sboms"
+    sboms.mkdir()
+    (sboms / "one.image").write_text(selected)
+    (sboms / "one.json").write_text(json.dumps({"source": {"type": "image", "metadata": {
+        "manifest": base64.b64encode(manifest).decode(), "config": base64.b64encode(config).decode(),
+        "manifestDigest": digest(manifest), "mediaType": media, "imageID": digest(config)}}}))
+    row = {"requested_reference": requested, "index_digest": digest(index), "platform": "linux/amd64",
+           "image": selected, "digest": digest(manifest), "media_type": media}
+    data = {"service_overview": {"images": [row]}, "sbom_images": [selected], "findings": []}
+    result = tmp_path / "portal-result.json"
+    result.write_text(json.dumps(data))
+    payload = {"image_list": requested}
+    with pytest.raises(ValueError, match="index evidence"):
+        verify_image_identity(payload, tmp_path)
+    proof = sboms / "one.index"
+    proof.write_bytes(index)
+    assert verify_image_identity(payload, tmp_path)
+    with pytest.raises(ValueError, match="immutable input"):
+        verify_image_identity({"image_list": selected}, tmp_path)
+    proof.write_bytes(index + b" ")
+    with pytest.raises(ValueError, match="immutable input"):
+        verify_image_identity(payload, tmp_path)
+    with pytest.raises(ValueError, match="index member"):
+        verify_image_identity({}, tmp_path)
+    proof.write_bytes(index)
+    for extra in ({"sbom_images": [selected, requested]}, {"scope_image": requested},
+                  {"findings": [{"image": requested, "image_digest": digest(index)}]},
+                  {"sbom_components": [{"image": selected, "image_digest": digest(index)}]},
+                  {"service_overview": {"images": [row, {"image": requested}]}}):
+        result.write_text(json.dumps({**data, **extra}))
+        with pytest.raises(ValueError, match="[Uu]nscanned index"):
+            verify_image_identity(payload, tmp_path)
+    result.write_text(json.dumps(data))
+    (tmp_path / "service-overview.json").write_text(json.dumps({"images": [{"image": requested}]}))
+    with pytest.raises(ValueError, match="Conflicting image index overview"):
+        verify_image_identity(payload, tmp_path)
 
 
 def test_evidence_rejects_self_conflicting_digest_identity(tmp_path):

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import pytest
 
 
 SCRIPTS = Path(__file__).parents[1] / "scripts"
@@ -29,6 +30,69 @@ def native():
             "config": base64.b64encode(config).decode(), "manifestDigest": digest,
             "mediaType": "application/vnd.oci.image.manifest.v1+json", "imageID": identity._digest(config),
             "os": "linux", "architecture": "arm64"}}}, digest
+
+
+def index_for(document):
+    metadata = document["source"]["metadata"]
+    return {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{"mediaType": metadata["mediaType"], "digest": metadata["manifestDigest"],
+                           "size": len(base64.b64decode(metadata["manifest"])),
+                           "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}}]}
+
+
+@pytest.mark.parametrize("media", sorted(identity.INDEX_TYPES))
+def test_index_pin_retains_original_bytes_and_only_binds_the_scanned_child(tmp_path, media):
+    document, digest = native()
+    index = index_for(document)
+    index["mediaType"] = media
+    index["manifests"].append({"digest": "sha256:" + "c" * 64, "platform": {"architecture": "amd64"}})
+    raw = json.dumps(index, indent=2).encode()
+    requested = "registry:5000/team/image@" + identity._digest(raw)
+    child = "registry:5000/team/image@" + digest
+    sbom = tmp_path / "one.json"
+    sbom.write_text(json.dumps(document))
+    path = tmp_path / "raw-index"
+    path.write_bytes(raw)
+    assert identity.image_identity(requested, document) is None
+    identity.record_index_member(sbom, requested, path)
+    assert sbom.with_suffix(".index").read_bytes() == raw
+    assert sbom.with_suffix(".digest").read_text().strip() == child
+    assert sbom.with_suffix(".image").read_text().strip() == child
+    assert identity.inventory_identity(sbom.with_suffix(".image")) == {
+        **identity.image_identity(child, document), "index_digest": identity._digest(raw),
+        "requested_reference": requested}
+    assert identity.binding_from_files(sbom, child)["image_digest"] == digest
+    assert "image_digest" not in identity.binding_from_files(sbom, requested)
+    with pytest.raises(ValueError, match="requested digest"):
+        identity.index_member(requested, raw + b"\n", document)
+    sbom.with_suffix(".image").write_text(requested)
+    with pytest.raises(ValueError, match="Selected platform"):
+        identity.inventory_identity(sbom.with_suffix(".image"))
+
+
+@pytest.mark.parametrize("invalid", ["digest", "mediaType", "size", "os", "architecture", "variant",
+                                     "duplicate", "missing", "config", "type", "schema"])
+def test_rejects_unproven_platform_even_with_matching_index_digest(invalid):
+    document, _ = native()
+    index = index_for(document)
+    entry = index["manifests"][0]
+    if invalid in ("os", "architecture", "variant"):
+        entry["platform"][invalid] = "different"
+    elif invalid == "duplicate":
+        index["manifests"].append(entry)
+    elif invalid == "missing":
+        del entry["platform"]
+    elif invalid == "config":
+        document["source"]["metadata"]["config"] = "e30="
+    elif invalid == "type":
+        index["mediaType"] = entry["mediaType"]
+    elif invalid == "schema":
+        index["schemaVersion"] = 1
+    else:
+        entry[invalid] = "different"
+    raw = json.dumps(index).encode()
+    with pytest.raises(ValueError):
+        identity.index_member("example@" + identity._digest(raw), raw, document)
 
 
 def test_document_binding_hashes_original_bytes_and_verified_platform():

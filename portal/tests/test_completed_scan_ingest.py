@@ -7,7 +7,8 @@ from sqlalchemy import select
 
 from app import main
 from app.auth import AuthContext
-from app.models import Execution, Finding, Service
+from app.models import Execution, Finding, Service, ServiceImage
+from app.oci_compliance import payload_covers_image
 from test_portal import setup_function, new_client, payload, pipeline_headers, SessionLocal
 
 
@@ -29,6 +30,49 @@ def completed_scan(monkeypatch, tmp_path):
                                "image_list": "registry/payments:2", "ingest_scope": "auto"}
     yield client, f"/api/public/jobs/{job_id}/ingest"
     client.close()
+
+
+def test_index_scan_reconciles_only_the_scanned_platform(completed_scan, tmp_path):
+    client, url = completed_scan
+    job_id = "completed-temporary-scan"
+    repository = "registry.example/app"
+    index, digest, sibling = ("sha256:" + letter * 64 for letter in "abc")
+    requested, child = repository + "@" + index, repository + "@" + digest
+    before = payload("two-platforms", datetime.now(timezone.utc) - timedelta(hours=1), ["CVE-A", "CVE-B"])
+    before["service"]["version"] = "1.0"
+    before["findings"][0]["image"] = child
+    before["findings"][1]["image"] = repository + "@" + sibling
+    assert client.post("/api/v1/pipeline-results", json=before, headers=pipeline_headers).status_code == 201
+
+    main.PUBLIC_JOBS.update_job(job_id, {"image_list": requested})
+    path = tmp_path / job_id / "output" / "portal-result.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(findings=[], sbom_images=[child], service_overview={"images": [{
+        "image": child, "digest": digest, "platform": "linux/amd64", "media_type": "application/vnd.oci.image.manifest.v1+json",
+        "index_digest": index, "requested_reference": requested}]})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    response = client.post(url, params={"service_id": "payments-service"})
+    assert response.status_code == 200, response.text
+    with SessionLocal() as db:
+        execution = db.scalar(select(Execution).where(Execution.execution_key == "public:" + job_id))
+        assert execution.scan_scope == "image" and execution.scope_image == child
+        assert payload_covers_image(execution.raw_payload, repository, digest)
+        assert not payload_covers_image(execution.raw_payload, repository, index)
+        assert set(db.scalars(select(ServiceImage.image_digest).where(
+            ServiceImage.image_reference == repository))) == {digest, sibling}
+        active = {row.cve for row in db.scalars(select(Finding)) if row.active}
+        assert active == {"CVE-B"}
+
+
+def test_index_scope_requires_matching_request_and_single_platform_sbom():
+    index, digest = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    parent, child = "registry.example/app@" + index, "registry.example/app@" + digest
+    row = {"image": child, "digest": digest, "index_digest": index, "requested_reference": parent}
+    data = {"service_overview": {"images": [row]}, "sbom_images": [child]}
+    with pytest.raises(ValueError):
+        main._scanned_scope_image("registry.example/other@" + index, data)
+    with pytest.raises(ValueError):
+        main._scanned_scope_image(parent, {**data, "sbom_images": [child, parent]})
 
 
 def test_manual_ingest_rechecks_expiry_after_waiting_for_cleanup(completed_scan, monkeypatch):

@@ -120,6 +120,16 @@ def missing_evidence_entry(value: Any, default_type: str, reason_override: Any =
     return result
 
 
+def image_index_rows(overview: dict) -> list[dict]:
+    """Indexes recorded as the source of a single scanned platform."""
+    return [row for key in ("images", "container_images") for row in overview.get(key) or []
+            if isinstance(row, dict) and isinstance(row.get("index_digest"), str) and row["index_digest"]]
+
+
+def image_index_digests(overview: dict) -> set[str]:
+    return {row["index_digest"] for row in image_index_rows(overview)}
+
+
 def overview_image_references(overview) -> list[tuple[str | None, str | None]]:
     """Image references a scan's service overview declares, with any digest."""
     overview = overview if isinstance(overview, dict) else {}

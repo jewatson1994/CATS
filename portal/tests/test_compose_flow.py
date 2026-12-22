@@ -394,6 +394,27 @@ def test_compose_form_preserves_upload_order_and_preview_scope(monkeypatch, prev
         main.app.dependency_overrides.clear()
 
 
+def test_scanned_platform_does_not_cover_compose_index(tmp_path):
+    from app.compose_ingestion import discover
+    from app.compose_scan import finalize_compose
+    index, digest = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    parent, child = "registry.example/app@" + index, "registry.example/app@" + digest
+    row = {"image": child, "digest": digest, "index_digest": index, "requested_reference": parent}
+    (tmp_path / "compose.yaml").write_text(f"services:\n  web:\n    image: '{parent}'\n", encoding="utf-8")
+    model = discover(tmp_path, ["compose.yaml"], [])
+    (tmp_path / "portal-result.json").write_text(json.dumps({"complete": True, "sbom_images": [child],
+        "service_overview": {"images": [row]}}), encoding="utf-8")
+    (tmp_path / "scan-summary.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
+    finalize_compose(tmp_path, model)
+    result = json.loads((tmp_path / "portal-result.json").read_text())
+    overview = result["service_overview"]
+    assert not result["complete"] and overview["missing_evidence"]
+    assert overview["images"] == [row]
+    service = overview["compose"]["services"][0]
+    assert service["image"] == parent and service["image_scan"] == "incomplete"
+    assert overview["compose"]["coverage"]["scanned_images"] == 0
+
+
 @pytest.mark.parametrize("skipped", [False, True])
 def test_missing_or_failed_image_cannot_count_as_compose_coverage(tmp_path, skipped):
     from app.compose_ingestion import discover

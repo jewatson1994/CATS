@@ -31,6 +31,19 @@ fi
 record_daemonless_digest() {
   local image="$1" safe="$2" source="$3"
   if [[ "$source" == registry:* ]]; then
+    # Only a pin that differs from Syft's selected manifest needs a second
+    # registry read. Fetch the immutable index with the same acquisition auth.
+    if [[ "$image" == *@sha256:* ]] && \
+        ! jq -e --arg pin "${image##*@}" '.source.metadata.manifestDigest == $pin' "sboms/${safe}.json" >/dev/null; then
+      local -a inspect=(skopeo --tmpdir "$ACTIVE_ACQUIRE_TMP" inspect --raw)
+      if [ -f "${DOCKER_CONFIG:-${HOME}/.docker}/config.json" ]; then
+        inspect+=(--authfile "${DOCKER_CONFIG:-${HOME}/.docker}/config.json")
+      fi
+      "${inspect[@]}" "docker://${source#registry:}" | head -c 4194305 > "$ACTIVE_IMAGE_DIRECTORY/index" || return 1
+      python3 "${SCRIPT_DIRECTORY}/sbom_identity.py" --verify-index \
+        "sboms/${safe}.json" "$image" "$ACTIVE_IMAGE_DIRECTORY/index"
+      return
+    fi
     python3 "${SCRIPT_DIRECTORY}/sbom_identity.py" "sboms/${safe}.json" "$image" \
       | jq -er --arg image "$image" 'select(.image_digest | type == "string") |
           ($image | sub("@.*$"; "") | sub(":[^/:]*$"; "")) + "@" + .image_digest' \
@@ -94,7 +107,7 @@ generate_daemonless_sbom() {
   if ! record_daemonless_digest "$image" "$safe" "$identity_source"; then
     echo "WARNING: Failed to verify acquired image identity for $image"
     echo "$image" >> skipped_images.txt
-    rm -f "sboms/${safe}.json" "sboms/${safe}.digest"
+    rm -f "sboms/${safe}.json" "sboms/${safe}.digest" "sboms/${safe}.index"
     return 1
   fi
   if [[ "$identity_source" == registry:* ]]; then
@@ -105,7 +118,7 @@ generate_daemonless_sbom() {
       if ! skopeo --tmpdir "$ACTIVE_ACQUIRE_TMP" copy "$source" "docker-archive:${configuration_archive}"; then
         echo "WARNING: Failed to materialize acquired image configuration for $image"
         echo "$image" >> skipped_images.txt
-        rm -f "sboms/${safe}.json" "sboms/${safe}.digest"
+        rm -f "sboms/${safe}.json" "sboms/${safe}.digest" "sboms/${safe}.index"
         return 1
       fi
       configuration_source="docker-archive:${configuration_archive}"
@@ -116,7 +129,7 @@ generate_daemonless_sbom() {
     rm -rf -- "$ACTIVE_ACQUIRE_TMP"
     ACTIVE_ACQUIRE_TMP=""
   fi
-  printf '%s\t%s\n' "$image" "$configuration_source" >> image-sources.tsv
+  printf '%s\t%s\n' "$(< "sboms/${safe}.image")" "$configuration_source" >> image-sources.tsv
 }
 
 scan_daemonless_image_configuration() {
@@ -130,6 +143,14 @@ scan_daemonless_image_configuration() {
 
 serialize_sbom_formats() {
   local image="$1" safe="$2"
+  # Both sources reach this point only after a successful inventory. Count
+  # those results, never sidecars, format reports or files from prior jobs.
+  if [ ! -s "sboms/${safe}.json" ]; then
+    echo "WARNING: Missing or empty SBOM for $image" >&2
+    echo "$image" >> skipped_images.txt
+    return 0
+  fi
+  generated_sboms=$((generated_sboms + 1))
   echo ""
   echo "SBOM CREATED:"
   ls -lah "sboms/${safe}.json"
@@ -175,6 +196,7 @@ process_daemonless_image() {
   local image="$1" safe="$2" generated=false
   if generate_daemonless_sbom "$image" "$safe"; then
     generated=true
+    image="$(< "sboms/${safe}.image")"
     serialize_sbom_formats "$image" "$safe"
   elif ! grep -Fqx "$image" skipped_images.txt; then
     echo "$image" >> skipped_images.txt
@@ -301,9 +323,12 @@ echo "FINAL IMAGES"
 echo "======================================"
 cat final_images.txt
 
-while read IMAGE; do
+requested_images=0
+generated_sboms=0
+while IFS= read -r IMAGE; do
 
   [ -z "$IMAGE" ] && continue
+  requested_images=$((requested_images + 1))
 
   echo ""
   echo "======================================"
@@ -319,6 +344,7 @@ while read IMAGE; do
   fi
 
   SAFE_NAME=$(echo "$IMAGE" | tr '/:' '---')
+  rm -f "sboms/${SAFE_NAME}.index"
   echo "$IMAGE" > "sboms/${SAFE_NAME}.image"
 
   if [ "$CATS_IMAGE_SOURCE" = daemonless ]; then
@@ -330,21 +356,24 @@ while read IMAGE; do
 done < final_images.txt
 
 echo ""
-echo "======================================"
-echo "SBOM GENERATION COMPLETE"
-echo "======================================"
-
-echo ""
 echo "SBOM DIRECTORY:"
-
-if [ ! -d "sboms" ] || [ -z "$(ls -A sboms 2>/dev/null)" ]; then
-    echo "WARNING: No SBOMs were generated. The assessment will continue as incomplete evidence."
-fi
-
 ls -lah sboms/
 
 echo ""
 echo "SKIPPED IMAGES:"
 cat skipped_images.txt || true
+
+echo ""
+echo "Images requested: $requested_images, SBOMs generated: $generated_sboms, skipped: $((requested_images - generated_sboms))"
+if [ "$requested_images" -eq 0 ]; then
+  echo "SBOM generation skipped: no images requested."
+elif [ "$generated_sboms" -eq 0 ]; then
+  echo "ERROR: No SBOMs were generated. All requested images were skipped. See skipped_images.txt and the warnings above." >&2
+  exit 1
+elif [ "$generated_sboms" -lt "$requested_images" ]; then
+  echo "WARNING: SBOM generation was partial. Continuing with the available SBOMs."
+else
+  echo "SBOM GENERATION COMPLETE"
+fi
 
 # Docker-daemon images remain available for the separate configuration pass.

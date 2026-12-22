@@ -23,6 +23,57 @@ from .scan_artifacts import digest, unpack
 router = APIRouter(prefix="/internal/scan-worker", tags=["internal scan worker"])
 
 
+def _verify_index_members(payload, data, output):
+    """Recheck retained index and Syft bytes even when the image had zero findings."""
+    from .overview import image_index_rows, overview_image_references
+
+    overview = data.get("service_overview") or {}
+    claims = image_index_rows(overview)
+    indexes = list((output / "sboms").glob("*.index"))
+    if not claims and not indexes:
+        return
+    if len(claims) != len(indexes):
+        raise ValueError("Missing or ambiguous image index evidence")
+    from .scanner_actions import scanner_identity_module
+    companion = output / "service-overview.json"
+    if companion.is_file():
+        saved = json.loads(companion.read_bytes())
+        if any(key in saved and saved[key] != overview.get(key)
+               for key in ("images", "container_images", "artifacts")):
+            raise ValueError("Conflicting image index overview")
+    identity = scanner_identity_module()
+    verified = {}
+    for index in indexes:
+        member = identity.inventory_identity(index.with_suffix(".image"))
+        verified[member["requested_reference"]] = member
+    if len(verified) != len(claims):
+        raise ValueError("Duplicate image index evidence")
+    inputs = set(str(payload.get("image_list") or "").splitlines())
+    if (inputs and not any(payload.get(key) for key in ("chart_url", "chart_names", "archive_names",
+                                                       "compose_enabled", "definition_context"))
+            and not inputs.issuperset(verified)):
+        raise ValueError("Verified image index differs from immutable input")
+    index_digests = {member["index_digest"] for member in verified.values()}
+    sboms = set(data.get("sbom_images") or [])
+    for row in claims:
+        member = verified.pop(row.get("requested_reference"), None)
+        if (not member or any(row.get(key) != value for key, value in member.items())
+                or member["image"] not in sboms):
+            raise ValueError("Reported image differs from verified index member")
+
+    def is_index(value):
+        return str(value or "").rsplit("@", 1)[-1] in index_digests
+
+    if (any(map(is_index, sboms)) or is_index(data.get("scope_image"))
+            or any(is_index(ref) or is_index(digest) for ref, digest in overview_image_references(overview))):
+        raise ValueError("Unscanned index cannot be reported as a scanned image")
+    for key in ("findings", "sbom_components", "policy_findings"):
+        for item in data.get(key) or []:
+            if isinstance(item, dict) and any(is_index(item.get(field)) for field in
+                                              ("image", "image_digest", "image_manifest_digest")):
+                raise ValueError("Evidence refers to an unscanned index")
+
+
 def verify_image_identity(payload, output):
     """Verify immutable identities and return whether the reported evidence is complete."""
     from .helm_coverage import admitted_assessments, bind_job_handoff, coverage_gaps
@@ -30,6 +81,7 @@ def verify_image_identity(payload, output):
     if not result.is_file():
         return not payload.get("helm_assessment_required") and not admitted_assessments(payload)
     data = json.loads(result.read_text(encoding="utf-8"))
+    _verify_index_members(payload, data, output)
     pinned = {reference: reference.rsplit("@", 1)[1]
               for reference in str(payload.get("image_list") or "").splitlines()
               if "@sha256:" in reference}

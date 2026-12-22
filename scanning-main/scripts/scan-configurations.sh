@@ -797,10 +797,16 @@ scan_image_configuration() {
 }
 
 scan_listed_images() {
-  local image
+  local image safe
   if [ -f final_images.txt ]; then
     while IFS= read -r image; do
       [ -n "$image" ] || continue
+      # Standalone runs retain the requested list, but use the same selected
+      # platform as the inventory and the acquired archive.
+      safe="$(printf '%s' "$image" | tr '/:' '---')"
+      if [ -f "sboms/$safe.index" ]; then
+        image="$(< "sboms/$safe.image")"
+      fi
       scan_image_configuration "$image"
     done < final_images.txt
   else

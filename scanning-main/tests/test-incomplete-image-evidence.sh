@@ -43,17 +43,24 @@ chmod +x "$TEMPORARY_DIRECTORY/fake-bin/yq" "$TEMPORARY_DIRECTORY/fake-bin/jq" "
 
 (
   cd "$TEMPORARY_DIRECTORY"
-  PATH="$TEMPORARY_DIRECTORY/fake-bin:$PATH" \
+  if PATH="$TEMPORARY_DIRECTORY/fake-bin:$PATH" \
+  CATS_IMAGE_SOURCE=docker \
   CI_PROJECT_DIR="$TEMPORARY_DIRECTORY" \
   IMAGE_MATERIALIZATION_DIR="$TEMPORARY_DIRECTORY/image-filesystems" \
   UPSTREAM_PROJECT_ID="" \
   UPSTREAM_PIPELINE_ID="" \
-    bash "$REPOSITORY_ROOT/scripts/generate-sboms.sh"
+    bash "$REPOSITORY_ROOT/scripts/generate-sboms.sh" > generate.log 2>&1; then
+    echo "Generation succeeded despite every image being skipped" >&2
+    exit 1
+  fi
 
+  grep -Fq 'Images requested: 1, SBOMs generated: 0, skipped: 1' generate.log
+  grep -Fq 'No SBOMs were generated' generate.log
+  if grep -Fq 'SBOM GENERATION COMPLETE' generate.log; then exit 1; fi
   grep -Fxq 'registry.example/unavailable:1.0.0' skipped_images.txt
   test -z "$(find sboms -name '*.json' -print -quit)"
   PATH="$TEMPORARY_DIRECTORY/fake-bin:$PATH" \
     bash "$REPOSITORY_ROOT/scripts/scan-sboms.sh"
 )
 
-echo "Unavailable-image evidence path passed without terminating the pipeline."
+echo "Unavailable images fail SBOM generation and retain skip evidence."

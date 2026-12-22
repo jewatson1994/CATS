@@ -18,7 +18,8 @@ from .models import (Execution, RemediationExecution, Finding, PolicyFinding,
                      ExceptionRecord, PolicyExceptionRecord, PoamEntry)
 from .deployment_bundle import safe_path, file_digest, dependency_inventory, workload_images
 from .execution_summaries import payload_digest
-from .overview import normalize_overview, parse_image_reference
+from .overview import image_index_digests, normalize_overview, parse_image_reference
+from .runtime_image_manifests import INDEX_BLOCKER
 from .service_evidence import current_execution
 from .policy_data import review_intelligence_snapshot
 
@@ -379,6 +380,7 @@ def readiness(db, service, variant='current_service', remediation_id=None, *, _p
     for item in ([] if candidate_path else raw.get('charts') or raw.get('helm_charts') or []):
         if not isinstance(item, dict) or (str(item.get('name') or item.get('chart') or ''), str(item.get('version') or '')) not in known:
             blockers.append('A scanned chart cannot be matched to retained exact chart sources.')
+    indexes = image_index_digests(raw)
     identities = {}
     for item in image_rows:
         reference = item.get('image') or item.get('reference') or item.get('name') if isinstance(item, dict) else item
@@ -398,6 +400,9 @@ def readiness(db, service, variant='current_service', remediation_id=None, *, _p
                         'digest': None, 'resolve_at_publication': True})
                     continue
             pinned, digest = _identity(reference, digest)
+            if digest in indexes:
+                blockers.append(INDEX_BLOCKER)
+                continue
             if reference in identities and identities[reference]['digest'] and identities[reference]['digest'] != digest:
                 raise ValueError('Conflicting retained image digests: ' + reference)
             identities[reference] = {'kind': 'image', 'reference': pinned, 'digest': digest}
@@ -408,6 +413,9 @@ def readiness(db, service, variant='current_service', remediation_id=None, *, _p
             if reference not in identities:
                 if '@' in reference:
                     pinned, digest = _identity(reference)
+                    if digest in indexes:
+                        blockers.append(INDEX_BLOCKER)
+                        continue
                     identities[reference] = {'kind': 'image', 'reference': pinned, 'digest': digest}
                 else:
                     from .cyber_release_publication import image_source

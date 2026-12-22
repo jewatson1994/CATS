@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .compose_ingestion import ComposeInputError, MAX_VARIABLE_BYTES, discover, validate_variables
+from .overview import image_index_digests
 
 
 COMPOSE_VARIABLES_FILE = ".cats-compose-variables.json"
@@ -65,7 +66,9 @@ def finalize_compose(output: Path, model: dict, preview: bool = False) -> None:
     })
     skipped = result.get("skipped_images") or summary.get("skipped_images") or []
     skipped_refs = {str(item).split(" :: ", 1)[0] for item in skipped} if isinstance(skipped, list) else set()
-    scanned = set(result.get("sbom_images") or []) - skipped_refs
+    overview = result.get("service_overview") or _load(output / "service-overview.json", {})
+    indexes = image_index_digests(overview)
+    scanned = {ref for ref in result.get("sbom_images") or [] if ref.partition("@")[2] not in indexes} - skipped_refs
     if summary.get("status") != "complete" or (output / "scan-failure.json").exists():
         scanned = set()
     ports, dependencies, images = [], [], []
@@ -74,7 +77,9 @@ def finalize_compose(output: Path, model: dict, preview: bool = False) -> None:
         eligible = config.get("scan_eligible", bool(reference))
         status = "not_scanned" if preview else "blocked" if not eligible else "complete" if reference in scanned else "incomplete"
         service["image_scan"] = status
-        if reference:
+        # Keep the declared index on the Compose service. Adding it to the
+        # scanned inventory would also grant coverage to unscanned platforms.
+        if reference and reference.partition("@")[2] not in indexes:
             images.append({"image": reference, "discovered_from": "Compose service " + name,
                            "source_file": "\n".join(service["source_files"]), "compose_service": name})
         if status == "incomplete":
@@ -95,7 +100,6 @@ def finalize_compose(output: Path, model: dict, preview: bool = False) -> None:
                          "scanned_images": len(set(model["images"]) & scanned) if not preview else 0,
                          "preview": preview}
     model["complete"] = not any(issue["blocking"] for issue in model["issues"])
-    overview = result.get("service_overview") or _load(output / "service-overview.json", {})
     overview.update(source="Docker Compose declared configuration", compose=model)
     for key, values in (("ports", ports), ("dependencies", dependencies), ("images", images)):
         overview[key] = [*(overview.get(key) or []), *values]
