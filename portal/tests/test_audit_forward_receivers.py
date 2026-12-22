@@ -149,8 +149,21 @@ def test_live_hec_receiver(monkeypatch, receiver_tls):
 def test_live_receiver_rejects_untrusted_ca(kind, receiver_tls, monkeypatch):
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     server, _ = receiver_tls
-    with receiver(lambda sock: sock.recv(1), server) as (port, received):
+    handshake_completed = threading.Event()
+
+    def read(sock):
+        handshake_completed.set()
+        return sock.recv(1)
+
+    with receiver(read, server) as (port, received):
         config = {"host": "127.0.0.1", "port": port} if kind == "syslog" else {"url": f"https://127.0.0.1:{port}"}
         with pytest.raises(RuntimeError, match="certificate verification failed"):
             send_event(kind, config, "test-only-token", EVENT)
-        assert isinstance(received.exception(timeout=5), ssl.SSLError)
+        # Windows can reset the socket before the server reads the client's
+        # unknown-CA alert. The client must reject the certificate above and
+        # the server must never finish the handshake or read an event.
+        error = received.exception(timeout=5)
+        assert not handshake_completed.is_set()
+        assert isinstance(error, ssl.SSLError) or (
+            isinstance(error, ConnectionError) and getattr(error, "winerror", None) in (10053, 10054)
+        ), error

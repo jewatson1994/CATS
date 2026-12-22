@@ -20,6 +20,31 @@ const fixture = (extra: Partial<PageData> = {}): PageData => ({
 });
 
 describe('native service finding pages', () => {
+  it('requires the exact service name for an archived service deletion', () => {
+    const data = fixture({ can: { 'service.delete': { '7': true }, 'archive.request': { '7': true } } });
+    data.view.archive = true;
+    render(<Page data={data}/>);
+    expect(screen.queryByRole('button', { name: /archive/i, hidden: true })).toBeNull();
+    const zone = within(screen.getByRole('region', { name: 'Permanent deletion' }));
+    const confirm = zone.getByLabelText('Type delete Sample to confirm');
+    const submit = zone.getByRole('button', { name: 'Permanently delete' });
+    expect(submit).toBeDisabled();
+    expect(zone.getByLabelText('Reason')).toHaveAttribute('minlength', '3');
+    fireEvent.change(confirm, { target: { value: 'sample' } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(confirm, { target: { value: 'delete Sample' } });
+    expect(submit).toBeEnabled();
+    expect(submit.closest('form')).toHaveAttribute('action', '/services/sample/delete');
+    expect(submit.closest('form')!.querySelector('[name="csrf_token"]')).toHaveValue('csrf-proof');
+  });
+
+  it.each(['imported_service', 'read_only'])('hides archived deletion for %s services', flag => {
+    const data = fixture({ can: { 'service.delete': { '7': true } }, [flag]: true });
+    data.view.archive = true;
+    render(<Page data={data}/>);
+    expect(screen.queryByRole('region', { name: 'Permanent deletion' })).toBeNull();
+  });
+
   it('keeps retained versions accessible when the current version is unknown', () => {
     const data = fixture({history_versions: ['Unknown', '1.2']});
     data.view.version = 'Unknown';

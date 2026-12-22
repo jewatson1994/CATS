@@ -159,4 +159,10 @@ def test_inspection_rejects_invalid_variable_values_without_echo_or_retention(tm
     assert isinstance(response.json()['detail'], str)
     assert 'invalid-variable-secret' not in response.text
     assert len(response.text) < 500
+    diagnostic = response.json()['diagnostic']
+    assert diagnostic['code'] == 'CAT-VALIDATION-001'
+    assert diagnostic['error_id'] and diagnostic['correlation_id'] == response.headers['x-correlation-id']
+    assert diagnostic['summary'] and diagnostic['resolution']
+    assert 'technical' not in diagnostic
+    assert 'no-store' in response.headers['cache-control']
     assert list(tmp_path.iterdir()) == []

@@ -1,7 +1,8 @@
 import {VexEvidence} from './native_vex';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { can, requestJson, type PageData } from '../api';
-import { ServiceHeader, ServiceTabs } from '../components/ServiceHeader';
+import { ServiceHeader, ServiceTabs, serviceDeletionPhrase } from '../components/ServiceHeader';
+import { useServiceReadOnly } from '../operatingMode';
 const Remediate = lazy(() => import('./remediations').then(module => ({default:module.Remediate})));
 import { EmptyState, ErrorState, Loading, SeverityBadge, StatusBadge } from '../components/ui';
 import { DataGrid, type GridColumn } from '../components/DataGrid';
@@ -77,8 +78,11 @@ function GroupMembers({ data, item, open, cache }: { data: PageData; item: any; 
 export function Page({ data }: { data: PageData }) {
   const [action, setAction] = useState<Action | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [confirmation, setConfirmation] = useState('');
+  const readOnly = useServiceReadOnly(Boolean(data.imported_service || data.read_only));
   const members = useRef(new Map<string, Members>());
   const view = data.view, service = view.service;
+  const deletePhrase = serviceDeletionPhrase(service.name);
   const root = `/services/${encodeURIComponent(service.service_key)}`;
   const simplified = data.selected_findings_view === 'simplified' || data.page_name === 'service_simplified';
   const state = data.finding_state || 'active';
@@ -141,7 +145,16 @@ export function Page({ data }: { data: PageData }) {
           empty={emptyState('No findings in this category.')} footer={<Pagination data={data} />} />;
   return <><ServiceHeader data={data} /><ServiceTabs serviceKey={service.service_key} />{findingTabs}{!simplified && <p className="muted finding-scope-note">Raw findings preserve original scanner evidence. VEX Excluded observations are available in their separate view. Vulnerabilities are grouped by CVE across images and packages; Scan counts individual observations and may also include vulnerabilities without fixes. Exceptions and resolved findings have separate views.</p>}{['skipped_images', 'skipped_charts'].map(key => view[key]?.length > 0 && <span className="sr-only" key={key}>Skipped {key === 'skipped_images' ? 'images' : 'charts'} ({view[key].length}): {view[key].join(', ')}</span>)}
     <section className="panel service-findings">{filterForm}{grid}</section>
-    {view.archive && can(data, 'service.delete', service.id) && <section className="danger-zone" aria-labelledby="danger-zone-title"><h2 id="danger-zone-title">Permanent deletion</h2><p>Permanent deletion removes every execution, finding, observation, and exception.</p><form method="post" action={`${root}/delete`}><input type="hidden" name="csrf_token" value={data.csrf_token || ''} /><label>Reason<input name="reason" required /></label><label>Type <code>{service.service_key}</code> to confirm<input name="confirmation" required autoComplete="off" /></label><button className="danger-button">Permanently delete</button></form></section>}
+    {view.archive && !readOnly && can(data, 'service.delete', service.id) && <section className="danger-zone" aria-labelledby="danger-zone-title">
+      <h2 id="danger-zone-title">Permanent deletion</h2>
+      <p>Permanent deletion removes every execution, finding, observation, and exception.</p>
+      <form method="post" action={`${root}/delete`}>
+        <input type="hidden" name="csrf_token" value={data.csrf_token || ''} />
+        <label>Reason<input name="reason" required minLength={3} /></label>
+        <label>Type <code>{deletePhrase}</code> to confirm<input name="confirmation" required autoComplete="off" value={confirmation} onChange={event => setConfirmation(event.target.value)} /></label>
+        <button className="danger-button" disabled={confirmation !== deletePhrase}>Permanently delete</button>
+      </form>
+    </section>}
     <ActionDialog data={data} action={action} close={() => setAction(null)} />
   </>;
 }

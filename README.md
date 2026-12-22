@@ -67,6 +67,8 @@ Open [localhost:8080](http://localhost:8080), or the configured `CATS_PORT`, and
 | Governance | Manage scoped access, POA&Ms, exceptions, mitigations, group-owned risk profiles, and independent Cyber review. |
 | Remediation and validation | Plan and patch supported Linux images, rescan candidates, and validate retained Helm artifacts in a dedicated sandbox. |
 | Approved releases | Publish signed immutable artifacts and offline bundles; track publication, verification, expiry, and revocation. |
+| Job storage | [Review retention, preview cleanup and restore archives](docs/storage-retention.md) under Settings → Storage. |
+| OCI Registry | [Configure private or public scanning, patch staging and release destinations](docs/oidc-and-registries.md) in one place. |
 | Distribution | Serve authorized artifacts through the OCI compliance proxy and synchronize retained evidence to a separate replica. |
 | Clusters & agents | [Connect a Kubernetes cluster or Docker host](docs/runtime-agents.md), inspect namespace findings and compare running images with current approved releases. |
 

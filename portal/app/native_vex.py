@@ -31,8 +31,11 @@ def _inject_intelligence_token(execution):
     token = ''  # No valid generation can equal the unavailable sentinel.
     if not execution.session.info.get('posture_without_native_exclusions'):
         try:
-            token = current_generation(execution.session)
-            guard_generation(execution.session, token)
+            # A committed token may still be visible while an import owns
+            # the row. Only use it after acquiring the shared lock.
+            candidate = current_generation(execution.session)
+            guard_generation(execution.session, candidate)
+            token = candidate
         except GenerationUnavailable:
             pass
     parameters = execution.parameters

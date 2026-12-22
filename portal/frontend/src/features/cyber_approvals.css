@@ -6,6 +6,10 @@
 .approval-form textarea {min-height:6rem}
 .approval-badges,.approval-filters {display:flex;gap:1rem;flex-wrap:wrap;align-items:center}
 .approval-badges {margin-top:1rem}
+.publication-progress {margin-block:1rem}
+.publication-progress .stage-progress {max-width:48rem}
+.publication-progress .stage-horizontal .stage:not(:last-child)::after {left:2.25rem}
+.publication-progress p {margin-bottom:0}
 .approval-release-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:1rem;margin-top:1rem}
 .approval-release-card,.approval-evidence {padding:1rem;border:1px solid var(--border, #7d879433);border-radius:.5rem;margin-bottom:.6rem}
 .approval-release-card h2 {margin-top:0}

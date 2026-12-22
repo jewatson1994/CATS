@@ -45,23 +45,25 @@ class ComposeInputError(ValueError):
 def validate_variables(value: Any) -> dict[str, str]:
     """Validate explicit, literal interpolation values without disclosing them."""
     if not isinstance(value, dict):
-        raise ComposeInputError("Compose variables must be an object of string values.")
+        raise ComposeInputError("Use a JSON object of text values.")
     if len(value) > 200:
-        raise ComposeInputError("Compose variables exceed the entry limit.")
+        raise ComposeInputError("Use up to 200 Compose variables.")
     for name, content in value.items():
         if (not isinstance(name, str) or len(name) > 128
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)):
-            raise ComposeInputError("Compose variable names must be valid identifiers of at most 128 characters.")
+            raise ComposeInputError("Use valid names up to 128 chars.")
         if not isinstance(content, str):
-            raise ComposeInputError("Compose variable values must be strings.")
-        if len(content) > 8192 or "\x00" in content:
-            raise ComposeInputError("Compose variable values exceed the length limit or contain unsupported characters.")
+            raise ComposeInputError("Use text for all variable values.")
+        if len(content) > 8192:
+            raise ComposeInputError("Limit values to 8,192 characters.")
+        if "\x00" in content:
+            raise ComposeInputError("Remove NULs from variable values.")
     try:
         size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     except (UnicodeError, TypeError, ValueError):
-        raise ComposeInputError("Compose variables must contain valid UTF-8 text.") from None
+        raise ComposeInputError("Use UTF-8 for Compose variables.") from None
     if size > MAX_VARIABLE_BYTES:
-        raise ComposeInputError("Compose variables exceed the total size limit.")
+        raise ComposeInputError("Limit total size to 64 KiB.")
     return dict(value)
 
 

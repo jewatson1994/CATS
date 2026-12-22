@@ -53,6 +53,7 @@ def workspace_bytes(directory):
 def _assign_job_owner(directory, uid, private_layers):
     if uid is None:
         return
+    layers_to_transfer = None
     for path in chain((directory,), directory.rglob("*")):
         if path.is_symlink():
             continue
@@ -61,7 +62,14 @@ def _assign_job_owner(directory, uid, private_layers):
             mode &= 0o700
         os.chown(path, 0, 0)
         path.chmod(mode)
-        os.chown(path, uid, 0)
+        if path == private_layers:
+            # The broker lacks DAC_OVERRIDE. Keep the 0700 directory accessible
+            # to it until rglob has visited and assigned every private file.
+            layers_to_transfer = path
+        else:
+            os.chown(path, uid, 0)
+    if layers_to_transfer is not None:
+        os.chown(layers_to_transfer, uid, 0, follow_symlinks=False)
 
 
 class Worker:

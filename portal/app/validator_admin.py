@@ -59,9 +59,10 @@ async def secure(request, call_next):
     if request.url.scheme != "https":
         return HTMLResponse("HTTPS required", status_code=403)
     response = await call_next(request)
+    # A no-referrer policy also strips the Origin checked on a browser's login form POST.
     response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
-        "Strict-Transport-Security": "max-age=31536000", "Referrer-Policy": "no-referrer"})
+        "Strict-Transport-Security": "max-age=31536000", "Referrer-Policy": "same-origin"})
     return response
 
 

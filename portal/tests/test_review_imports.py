@@ -146,8 +146,12 @@ def test_confirmation_is_atomic_and_rechecks_targets(monkeypatch):
             raise RuntimeError("simulated write failure")
         return original(*args, **kwargs)
     monkeypatch.setattr(review_imports, "add_poam_request", fail_second)
-    with pytest.raises(RuntimeError, match="simulated"):
-        confirm(client, token)
+    # The HTTP diagnostics middleware catches and redacts unhandled errors.
+    failure = confirm(client, token)
+    assert len(calls) == 2
+    assert failure.status_code == 500
+    assert failure.headers["x-correlation-id"]
+    assert "simulated write failure" not in failure.text
     with SessionLocal() as db:
         assert not db.get(ExchangePreview, token).consumed
         for model in (WorkflowImportBatch, WorkflowRequest, PoamEntry):

@@ -79,13 +79,17 @@ def test_mtls_checks_enrollment_and_hostname_before_http_request(monkeypatch, tm
         def log_message(self, *args):
             pass
 
+    client_rejections = []
+
     class Server(HTTPServer):
         def get_request(self):
             connection, address = super().get_request()
             connection.settimeout(5)
             try:
                 return server_context.wrap_socket(connection, server_side=True), address
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ssl.SSLCertVerificationError):
+                    client_rejections.append(exc)
                 connection.close()
                 raise
 
@@ -100,15 +104,19 @@ def test_mtls_checks_enrollment_and_hostname_before_http_request(monkeypatch, tm
             if peer == "enrolled":
                 assert validator_client._request(url, context, {"certificate": "secret"}) == {}
             else:
-                with pytest.raises((urllib.error.URLError, ssl.SSLError)) as error:
+                with pytest.raises((urllib.error.URLError, ssl.SSLError, ConnectionError)) as error:
                     validator_client._request(url, context, {"certificate": "secret"})
                 reason = error.value.reason if isinstance(error.value, urllib.error.URLError) else error.value
-                assert isinstance(reason, ssl.SSLError)
-                if peer != "untrusted-client":
+                if peer == "untrusted-client":
+                    # The client may see a disconnect before the TLS alert.
+                    # Require the actual certificate failure at the server below.
+                    assert isinstance(reason, (ssl.SSLError, ConnectionError))
+                else:
                     assert isinstance(reason, ssl.SSLCertVerificationError)
         finally:
             worker.join(timeout=6)
         assert not worker.is_alive()
+        assert len(client_rejections) == (1 if peer == "untrusted-client" else 0)
     assert received == ([("/protected", b'{"certificate": "secret"}')] if peer == "enrolled" else [])
 
 

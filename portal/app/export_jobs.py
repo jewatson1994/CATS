@@ -12,7 +12,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from .auth import AuthContext, require_user
 from .database import get_db
@@ -24,6 +24,17 @@ BUILDERS = {}
 
 def output_root():
     return Path(os.getenv("CATS_EXPORT_JOB_ROOT", "/data/export-jobs"))
+
+
+def portfolio_service_ids(db, allowed: set[int] | None, service_term: str = "") -> list[int]:
+    """Apply the same service filter within the user's grants at submission and generation."""
+    query = select(Service.id)
+    if allowed is not None:
+        query = query.where(Service.id.in_(allowed))
+    if service_term:
+        pattern = f"%{service_term}%"
+        query = query.where(or_(Service.name.ilike(pattern), Service.service_key.ilike(pattern)))
+    return list(db.scalars(query.order_by(Service.id)))
 
 
 def snapshots(db, ids):
@@ -101,7 +112,12 @@ def queued_export(name, permission="service.export"):
                 allowed = auth.accessible_service_ids(required)
                 if allowed == set():
                     raise HTTPException(403, "Permission denied")
-                ids = list(db.scalars(select(Service.id))) if allowed is None else sorted(allowed)
+                term = values.get("service", "") if name == "poams" else ""
+                ids = portfolio_service_ids(db, allowed, term)
+                if not ids:
+                    if term:
+                        raise HTTPException(409, "No services match this export. Change the service filter and try again.")
+                    raise HTTPException(409, "No services are available to export. Try again after a service is added.")
             scope = {str(sid): [required] for sid in ids}
             if name == "all":
                 for sid in ids:
@@ -139,7 +155,20 @@ def download_export(job_id: str, db=Depends(get_db), auth=Depends(require_user))
     if job.status != "completed":
         raise HTTPException(409, "Export is not complete")
     from .auth import aware
-    if not job.completed_at or (utcnow() - aware(job.completed_at)).total_seconds() >= int(os.getenv("CATS_EXPORT_RETENTION_HOURS", "24")) * 3600:
+    from . import storage_policy
+    start = aware(job.completed_at) if job.completed_at else None
+    seconds = int(os.getenv("CATS_EXPORT_RETENTION_HOURS", "24")) * 3600
+    if start and storage_policy.enabled():
+        state = db.get(storage_policy.StorageState, 1)
+        if state:
+            rule = storage_policy.Policy.model_validate(state.policy).rules["downloads"]
+            seconds = None if rule.action == "retain" else rule.days * 86400
+            archive = storage_policy.StorageArchive
+            restored = db.scalar(select(func.max(archive.restored_at)).where(
+                archive.source == "export", archive.name == job.id))
+            if restored:
+                start = max(start, aware(restored))
+    if not start or (seconds is not None and (utcnow() - start).total_seconds() >= seconds):
         raise HTTPException(410, "Export expired; request a new export")
     original_root = output_root()
     if any(item.is_symlink() for item in (original_root, *original_root.parents)):

@@ -4,11 +4,29 @@ import json
 import pytest
 
 from app import cyber_release_publication as publication, release_oci, signing
-from test_cyber_release_publication import environment, publish
+from test_cyber_release_publication import environment, publish, write_service_evidence
 
 
 def freeze_snapshot(env):
     env.approval.snapshot_digest = release_oci._digest(publication.canonical(env.approval.snapshot))
+
+
+def new_approval(env, tmp_path, approval_id, service_id, service_key, *, sequence=1):
+    # The worker resumes a retained receipt under the approval's evidence directory.
+    # A separate approval must have its own frozen capture and publication files.
+    path = tmp_path / str(approval_id) / "evidence.zip"
+    path.parent.mkdir()
+    write_service_evidence(path, service_id, service_key)
+    approval = env.approval
+    approval.id, approval.service_id = approval_id, service_id
+    approval.release_key = f"approval-{approval_id}"
+    snapshot = approval.snapshot
+    snapshot.update(service_key=service_key, service_id=service_id,
+                    evidence={"path": str(path), "digest": publication.file_digest(path)})
+    portable = snapshot["portable_release"]
+    portable.update(service_uuid=service_key, release_uuid=str(approval_id), release_sequence=sequence,
+                    supersedes_release_uuid=portable["release_uuid"] if sequence > 1 else None)
+    freeze_snapshot(env)
 
 
 def content_tags(env, artifact):
@@ -37,7 +55,9 @@ def test_named_repositories_and_release_tags(environment, namespace):
     for artifact, name in zip(artifacts, ("node", "redis", "charts/sample"), strict=True):
         assert artifact["reference"] == prefix + name + "@" + artifact["digest"]
     release = receipt["release"]
-    assert release["reference"] == f"{prefix}releases/{env.approval.release_key}@{release['digest']}"
+    assert release["reference"] == f"{prefix}releases@{release['digest']}"
+    assert release["tag"] == "release-00000000000000000001-7"
+    assert release["tag"] in content_tags(env, release)
     assert all(artifact["digest"] == image["digest"] for artifact in artifacts[:2])
     node_tags, redis_tags = (content_tags(env, artifact) for artifact in artifacts[:2])
     assert node_tags and redis_tags and node_tags.isdisjoint(redis_tags)
@@ -80,16 +100,13 @@ def test_registry_chart_without_display_name_uses_its_source_repository(environm
     assert artifact["reference"] == "approved.example/team/demo/charts/sample@" + image["digest"]
 
 
-def test_unsafe_service_id_uses_one_distinct_registry_segment(environment):
+def test_unsafe_service_id_uses_one_distinct_registry_segment(environment, tmp_path):
     env = environment
     env.destination["namespace"] = "cyber-approved"
     env.approval.snapshot["artifacts"] = env.approval.snapshot["artifacts"][:1]
 
     def segment(service_key, service_id):
-        env.approval.id = env.approval.service_id = service_id
-        env.approval.release_key = f"approval-{service_id}"
-        env.approval.snapshot.update(service_key=service_key, service_id=service_id)
-        freeze_snapshot(env)
+        new_approval(env, tmp_path, service_id, service_id, service_key)
         artifact, = publish(env, [])["artifacts"]
         _, repo, _ = release_oci._reference(artifact["reference"])
         project, service, image = repo.split("/")
@@ -101,7 +118,7 @@ def test_unsafe_service_id_uses_one_distinct_registry_segment(environment):
     assert unsafe != segment(unsafe, 14)
 
 
-def test_two_approvals_retain_their_tags_and_signatures_for_one_digest(environment, monkeypatch):
+def test_two_approvals_retain_their_tags_and_signatures_for_one_digest(environment, monkeypatch, tmp_path):
     env = environment
     env.destination["namespace"] = "cyber-approved"
     env.approval.snapshot["artifacts"] = env.approval.snapshot["artifacts"][:1]
@@ -128,8 +145,7 @@ def test_two_approvals_retain_their_tags_and_signatures_for_one_digest(environme
     first, = publish(env, [])["artifacts"]
     first_tags = content_tags(env, first)
     assert first_tags
-    env.approval.id += 1
-    env.approval.release_key = "second-approval"
+    new_approval(env, tmp_path, env.approval.id + 1, 12, "demo", sequence=2)
     second, = publish(env, [])["artifacts"]
     assert first["reference"] == second["reference"]
     assert first_tags < content_tags(env, second)

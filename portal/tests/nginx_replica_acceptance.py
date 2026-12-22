@@ -248,16 +248,18 @@ def assert_root_denied(session, proxy_base, repository, digest, auth=None, *, re
         _require(response.status_code == 403, f"Expected pull denial, got HTTP {response.status_code}")
         errors = response.json().get("errors", [])
         _require(len(errors) == 1 and errors[0].get("code") == "DENIED", "Expected OCI authorization denial")
-        _require(errors[0].get("message") == reason, "Pull was denied for a different reason")
-        if reason == "Artifact does not belong to this verified replica repository":
-            # Repository membership is rejected before release-policy evaluation;
-            # this boundary intentionally has no policy-detail payload.
-            return {"requested_artifact_digest": digest, "allowed": False,
-                    "denial_stage": "replica_repository_membership", "message": reason}
+        # The precise policy reason belongs in the private audit log. Pull-only
+        # credentials must receive a reference, never a policy or evidence payload.
+        _require(errors[0].get("message") == "Registry request denied" and reason not in response.text,
+                 "OCI denial exposed private information")
         detail = errors[0].get("detail", {})
-        _require(detail.get("artifact_digest") == digest and detail.get("allowed") is False,
-                 "Denial does not identify the requested artifact")
-        return detail
+        _require(set(detail) == {"error_id", "correlation_id", "resolution"},
+                 "Unexpected OCI denial details")
+        for field, header in (("error_id", "X-Error-ID"), ("correlation_id", "X-Correlation-ID")):
+            _require(detail[field] and detail[field] == response.headers.get(header),
+                     "OCI denial diagnostic reference is missing or inconsistent")
+        return {"requested_artifact_digest": digest, "allowed": False,
+                "error_id": detail["error_id"], "correlation_id": detail["correlation_id"]}
     finally:
         response.close()
 

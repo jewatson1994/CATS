@@ -9,7 +9,9 @@ import sys
 import tarfile
 import types
 import subprocess
+import tempfile
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -420,7 +422,7 @@ def test_ingest_failure_retains_attempt_evidence(database, protocol, tmp_path):
 
 
 @pytest.fixture
-def worker_harness(tmp_path, monkeypatch):
+def worker_harness(tmp_path, monkeypatch, request):
     from app import scan_worker
     monkeypatch.setenv("CATS_SCAN_WORKER_TOKEN", "worker-credential-" + "x" * 32)
     monkeypatch.setenv("CATS_PORTAL_API_TOKEN", "portal-credential")
@@ -433,8 +435,19 @@ def worker_harness(tmp_path, monkeypatch):
     monkeypatch.setenv("CATS_SCAN_JOB_TIMEOUT", "10")
     monkeypatch.setattr(scan_worker, "STOP", threading.Event())
     monkeypatch.setattr(scan_worker.shutil, "which", lambda _: None)
-    root = tmp_path / "worker"
-    root.mkdir()
+    # Exercise database pinning without depending on the size or contents of
+    # the scanner image's bundled databases during short lease tests.
+    for tool, relative in (("GRYPE", "6/vulnerability.db"), ("TRIVY", "db/trivy.db")):
+        source = tmp_path / tool
+        (source / relative).parent.mkdir(parents=True)
+        (source / relative).write_bytes(b"test intelligence")
+        monkeypatch.setenv(f"CATS_SCAN_{tool}_SOURCE", str(source))
+    # The scanner runs as a separate UID. Keep pytest's private directories
+    # private and give the broker a traversable root like scan_worker.initialize.
+    workspace = tempfile.TemporaryDirectory(prefix="cats-test-worker-", dir=tmp_path if os.name == "nt" else None)
+    request.addfinalizer(workspace.cleanup)
+    root = Path(workspace.name)
+    root.chmod(0o711)
     monkeypatch.setattr(scan_worker, "ROOT", root)
     source = tmp_path / "worker-input-source"
     (source / "charts").mkdir(parents=True)
@@ -455,14 +468,13 @@ def worker_harness(tmp_path, monkeypatch):
         def json(self): return {"cancelled": False}
         def iter_content(self, size):
             yield archive.read_bytes()
-    def request(method, suffix, **kwargs):
+    def worker_request(method, suffix, **kwargs):
         calls.append((method, suffix, kwargs))
         if method == "GET": return Response()
         if method == "PUT": uploaded.append(kwargs["data"].read())
         return Response()
-    monkeypatch.setattr(worker, "request", request)
-    script = tmp_path / "fake-scanner.py"
-    script.write_text(
+    monkeypatch.setattr(worker, "request", worker_request)
+    script = (
         "import json, os, sys, time\nfrom pathlib import Path\n"
         "output = Path(sys.argv[2])\n"
         "(output / 'phase-generate_sboms.json').write_text('{\"status\": \"running\"}')\n"
@@ -471,15 +483,18 @@ def worker_harness(tmp_path, monkeypatch):
         "'environment_keys': list(os.environ), 'trust': Path(os.environ['SSL_CERT_FILE']).read_text()}))\n"
         "print('scanner ran', flush=True)\n"
         "print('token: fake-sensitive-value', flush=True)\n"
-        "time.sleep(float(sys.argv[3]))\nsys.exit(int(sys.argv[4]))\n", encoding="utf-8")
+        "time.sleep(float(sys.argv[3]))\nsys.exit(int(sys.argv[4]))\n")
     real_popen = subprocess.Popen
     def popen(arguments, **kwargs):
-        process = real_popen([sys.executable, str(script), *arguments[1:], "1.5", "2"], **kwargs)
+        # Replace only the scanner executable, preserving the Linux supervisor,
+        # scanner identity and separate process group.
+        process = real_popen([*arguments[:-3], sys.executable, "-c", script,
+                              *arguments[-2:], "1.5", "2"], **kwargs)
         processes.append(process)
         started.set()
         return process
     monkeypatch.setattr(scan_worker.subprocess, "Popen", popen)
-    yield scan_worker, worker, job, root, calls, uploaded, processes, started, request
+    yield scan_worker, worker, job, root, calls, uploaded, processes, started, worker_request
     worker.session.close()
     for process in processes:
         if process.poll() is None:

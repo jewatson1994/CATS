@@ -30,6 +30,17 @@ def test_local_login_password_is_hashed(client):
     assert client.get("http://validator.test/").status_code == 403
 
 
+def test_login_form_preserves_origin_and_blocks_cross_site_posts(client):
+    assert client.get("/").headers["Referrer-Policy"] == "same-origin"
+    credentials = {"username": "admin", "password": "long-test-password-123"}
+    for origin in ("null", "https://other.test"):
+        assert client.post("/login", data=credentials, headers={"Origin": origin}).status_code == 403
+    response = client.post("/login", data=credentials, headers={"Origin": "https://validator.test"},
+                           follow_redirects=False)
+    assert response.status_code == 303
+    assert client.cookies.get(admin.COOKIE)
+
+
 def test_settings_require_authentication_and_csrf(client):
     assert client.post("/settings", data={"csrf": "invalid"}).status_code == 401
     login(client)

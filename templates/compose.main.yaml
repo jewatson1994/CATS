@@ -159,7 +159,8 @@ services:
       CATS_SCAN_QUEUE_CAPACITY: ${CATS_SCAN_QUEUE_CAPACITY:-100}
       CATS_SCAN_ANONYMOUS_QUEUE_CAPACITY: ${CATS_SCAN_ANONYMOUS_QUEUE_CAPACITY:-10}
       CATS_SCAN_PREPARATION_TTL_SECONDS: ${CATS_SCAN_PREPARATION_TTL_SECONDS:-900}
-      CATS_SCAN_RETENTION_DAYS: ${CATS_SCAN_RETENTION_DAYS:-30}
+      CATS_STORAGE_WORKER_ENABLED: "true"
+      CATS_SCAN_RETENTION_DAYS: ${CATS_SCAN_RETENTION_DAYS:-3}
       CATS_SCAN_CLEANUP_BATCH_SIZE: ${CATS_SCAN_CLEANUP_BATCH_SIZE:-20}
       CATS_SCAN_MAX_ATTEMPTS: ${CATS_SCAN_MAX_ATTEMPTS:-3}
       CATS_SCAN_DISK_BYTES: ${CATS_SCAN_DISK_BYTES:-21474836480}
@@ -945,6 +946,7 @@ services:
     <<: *background_worker
     command: ["python", "-m", "app.settings_worker"]
     environment: &job_worker_environment
+      CATS_STORAGE_WORKER_ENABLED: "true"
       CATS_MODE: ${CATS_MODE:-full}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cats}@db:5432/${POSTGRES_DB:-cats}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -965,6 +967,52 @@ services:
     cpus: ${CATS_SETTINGS_CPUS:-1.0}
     mem_limit: ${CATS_SETTINGS_MEMORY:-1g}
     pids_limit: 128
+
+  cleanup-worker:
+    logging: *cats_component_logging
+    <<: *background_worker
+    command: ["python", "-m", "app.cleanup_worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *job_worker_environment
+      CATS_SCAN_RETENTION_DAYS: ${CATS_SCAN_RETENTION_DAYS:-3}
+      CATS_PUBLIC_JOB_ROOT: /tmp/cats-public-jobs
+      CATS_PATCH_JOB_ROOT: /tmp/cats-patch-jobs
+      CATS_REMEDIATION_JOB_ROOT: /tmp/cats-remediation-jobs
+      CATS_DISCOVERY_RENDER_CACHE_DIR: /data/discovery-render-cache
+      CATS_EXPORT_JOB_ROOT: /data/export-jobs
+      CATS_ARCHIVE_MOUNT: ${CATS_ARCHIVE_SOURCE:+${CATS_ARCHIVE_MOUNT:-}}
+      CATS_ARCHIVE_S3_BUCKET: ${CATS_ARCHIVE_S3_BUCKET:-}
+      CATS_ARCHIVE_S3_ENDPOINT: ${CATS_ARCHIVE_S3_ENDPOINT:-}
+      CATS_ARCHIVE_S3_REGION: ${CATS_ARCHIVE_S3_REGION:-us-east-1}
+      CATS_ARCHIVE_S3_ACCESS_KEY: ${CATS_ARCHIVE_S3_ACCESS_KEY:-}
+      CATS_ARCHIVE_S3_SECRET_KEY: ${CATS_ARCHIVE_S3_SECRET_KEY:-}
+      CATS_ARCHIVE_S3_SESSION_TOKEN: ${CATS_ARCHIVE_S3_SESSION_TOKEN:-}
+      CATS_ARCHIVE_S3_CA_BUNDLE: ${CATS_ARCHIVE_S3_CA_BUNDLE:-}
+      TMPDIR: /data/archive-staging
+    volumes:
+      - public_jobs:/tmp/cats-public-jobs
+      - patch_jobs:/tmp/cats-patch-jobs
+      - remediation_jobs:/tmp/cats-remediation-jobs
+      - export_jobs:/data/export-jobs
+      - discovery_render_cache:/data/discovery-render-cache
+      - ${CATS_ARCHIVE_SOURCE:-storage_archive}:/data/archive
+      - ${CATS_ARCHIVE_STAGING:-storage_staging}:/data/archive-staging
+    group_add: ["10003"]
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ALL]
+    # Read the discovery worker's private cache and restore files to its owner.
+    cap_add: [DAC_OVERRIDE, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    cpu_shares: 128
+    cpus: ${CATS_CLEANUP_CPUS:-1.0}
+    mem_limit: ${CATS_CLEANUP_MEMORY:-1g}
+    pids_limit: 96
 
   polling-worker:
     logging: *cats_component_logging
@@ -1171,6 +1219,8 @@ services:
     restart: unless-stopped
 
 volumes:
+  storage_archive:
+  storage_staging:
   component_log_spool:
 
   oci_proxy_cache:

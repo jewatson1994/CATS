@@ -107,6 +107,8 @@ destination; an incomplete directory is not ready for ingress.
 
 ## Prepare the destination and operator files
 
+For main installations, read [Job storage and retention](storage-retention.md) before starting the updated services. Check the default expiry periods and prepare [optional archive storage](storage-archive.md) first if required. Review the rules in **Initial setup → Review** or **Settings → Storage**. The first scheduled run previews eligible files. Later scheduled runs apply the saved rules automatically.
+
 Install Docker Engine, the Docker Compose v2 plugin, Bash, OpenSSL, and Python 3.9 or newer
 using approved Linux OS installation media or packages. The setup bundle does
 not install the operating system, Docker, Python, kernel features, or host trust

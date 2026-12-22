@@ -2,10 +2,12 @@
 import os
 import io
 import json
+import sys
 import tarfile
 from pathlib import Path
+from subprocess import PIPE, Popen
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import requests
@@ -171,11 +173,21 @@ def test_worker_transports_admitted_helm_receipts_and_private_values(worker_harn
     receipts = [{"chart_instance_id": "agent", "status": "assessment", "coverage": "partial"}]
     job.update(helm_assessments=receipts, helm_values_yaml=["existingSecret: worker-private-marker"])
     observed = []
-    def scanner(*args, env, **kwargs):
-        layers = Path(env["CATS_HELM_OPERATOR_VALUES_DIR"])
-        observed.append((json.loads(Path(env["CATS_HELM_DISCOVERY_ASSESSMENTS"]).read_bytes()),
-                         (layers / "000.yaml").read_text()))
-        return SimpleNamespace(poll=lambda: 0, returncode=0, pid=987654321)
+    def scanner(command, **kwargs):
+        # Only the scanner UID can read these layers. Use a private pipe for
+        # the assertion so that the values never enter the evidence archive.
+        script = (
+            "import os, json\nfrom pathlib import Path\n"
+            "layers = Path(os.environ['CATS_HELM_OPERATOR_VALUES_DIR'])\n"
+            "receipts = Path(os.environ['CATS_HELM_DISCOVERY_ASSESSMENTS'])\n"
+            "print(json.dumps([json.loads(receipts.read_bytes()), (layers / '000.yaml').read_text()]))\n"
+        )
+        kwargs["stdout"] = PIPE
+        process = Popen([*command[:-3], sys.executable, "-c", script], **kwargs)
+        output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0, output
+        observed.append(tuple(json.loads(output)))
+        return process
     monkeypatch.setattr(module.subprocess, "Popen", scanner)
     worker.execute(job)
     assert observed == [(receipts, "existingSecret: worker-private-marker")]
@@ -192,10 +204,13 @@ def test_job_owner_assignment_preserves_private_layer_modes(tmp_path, monkeypatc
     ordinary = tmp_path / "ordinary.yaml"
     ordinary.touch()
     modes = {}
-    monkeypatch.setattr(scan_worker.os, "chown", lambda *args: None, raising=False)
+    chown = Mock()
+    monkeypatch.setattr(scan_worker.os, "chown", chown, raising=False)
     monkeypatch.setattr(Path, "chmod", lambda path, mode: modes.update({path: mode}))
     scan_worker._assign_job_owner(tmp_path, 10002, layers)
     assert modes == {tmp_path: 0o770, ordinary: 0o660, layers: 0o700, private: 0o600}
+    assignments = chown.call_args_list
+    assert assignments.index(call(private, 10002, 0)) < assignments.index(call(layers, 10002, 0, follow_symlinks=False))
 
 
 def test_worker_records_build_versions_without_native_tool_probes(worker_harness, monkeypatch):

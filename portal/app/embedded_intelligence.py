@@ -307,7 +307,11 @@ def _import(db, directory, manifest):
             if key not in existing:
                 unique[key] = row
         if unique:
-            db.execute(IntelligenceRecord.__table__.insert(), list(unique.values()))
+            statement = IntelligenceRecord.__table__.insert()
+            if db.get_bind().dialect.name == 'postgresql':
+                # Enable SQLAlchemy's insertmanyvalues path with psycopg.
+                statement = statement.returning(IntelligenceRecord.__table__.c.id)
+            db.execute(statement, list(unique.values()))
         pending.clear()
     total = 0
     last_progress = time.monotonic()
@@ -365,15 +369,24 @@ def _import(db, directory, manifest):
         raise ValueError('Uncompressed payload size mismatch')
     flush()
     flush_documents()
+    if counts.get('vex') and db.get_bind().dialect.name == 'postgresql':
+        # Autovacuum cannot see the imported rows before commit or analyze
+        # our temporary membership table. A retry can otherwise plan a
+        # nested loop for one row and execute it millions of times.
+        logging.getLogger(__name__).info('Updating statistics for imported VEX documents and statements')
+        db.execute(text('ANALYZE cats_intelligence_import_docs'))
+        db.execute(text('ANALYZE vex_statements (document_id, product_id)'))
     for source_key in sources:
         ids = select(import_docs.c.document_id).where(import_docs.c.source_key == source_key).distinct()
         documents = db.scalar(select(func.count()).select_from(ids.subquery()))
         if not documents:
             continue
+        logging.getLogger(__name__).info('Counting statements and products for %d VEX documents', documents)
         statements, products = db.execute(select(func.count(), func.count(func.distinct(VexStatement.product_id)))
             .where(VexStatement.document_id.in_(ids))).one()
         source_counts[source_key].update(vex_documents=documents, vex_statements=statements, vex_products=products)
         counts.update(vex_documents=documents, vex_statements=statements, vex_products=products)
+    logging.getLogger(__name__).info('Finished source counts, building intelligence catalogs')
     import_docs.drop(db.connection())
     counts['sources'] = len(sources)
     counts['records'] = sum(counts[kind] for kind in KINDS)

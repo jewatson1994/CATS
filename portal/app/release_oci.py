@@ -236,7 +236,7 @@ class _Client:
     def _authenticate(self, challenge):
         scheme, _, parameters = challenge.partition(" ")
         if scheme.lower() != "bearer":
-            raise ValueError("Registry authentication failed")
+            raise _RegistryError(401) from None
         fields = urllib.request.parse_keqv_list(urllib.request.parse_http_list(parameters))
         realm = fields.get("realm", "")
         if _origin(realm) not in self.auth_origins:

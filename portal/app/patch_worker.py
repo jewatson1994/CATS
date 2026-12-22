@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .admin_config import OS_DEFINITIONS, resolve_policy, write_repository_config
+from .admin_config import OS_DEFINITIONS, resolve_policy, validate_policy, write_repository_config
 from .signing import SECRET_ENV, clean_environment, sign_and_verify
 from .oci_attestations import attest_patch_evidence
 from .remediation import summarize_grype_reports
@@ -35,6 +35,14 @@ class PatchCancelled(Exception):
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def maintenance_container_command(container: str, image: str, *, network: str | None) -> list[str]:
+    # Docker may inherit the container entrypoint even after a commit with
+    # ENTRYPOINT []. Clear it at startup and run the maintenance shell as CMD.
+    network_args = ["--network", network] if network is not None else []
+    return ["docker", "run", "-d", *network_args, "--name", container, "--entrypoint=",
+            image, "sh", "-c", "while :; do sleep 60; done"]
 
 
 def runtime_commit_command(container: str, destination: str, configuration: dict) -> list[str]:
@@ -398,7 +406,8 @@ def execute() -> int:
         package_probe_stdout = ""
         capability_reason = "unsupported operating system or package manager"
         try:
-            release = run(["docker", "run", "--rm", "--entrypoint", "cat", source_ref, "/etc/os-release"], timeout=60)
+            probe_command = ["docker", "run", "--rm", "--network", "none", "--entrypoint"]
+            release = run([*probe_command, "cat", source_ref, "/etc/os-release"], timeout=60)
             for line in (release.stdout or "").splitlines():
                 if "=" in line:
                     key, value = line.split("=", 1)
@@ -406,7 +415,7 @@ def execute() -> int:
             os_id = values.get("ID", "").lower()
             if os_id not in os_definitions:
                 os_id = next((candidate for candidate in values.get("ID_LIKE", "").lower().split() if candidate in os_definitions), "")
-            probe = run(["docker", "run", "--rm", "--entrypoint", "sh", source_ref, "-c", package_manager_probe_script()], timeout=60)
+            probe = run([*probe_command, "sh", source_ref, "-c", package_manager_probe_script()], timeout=60)
             package_probe_exit_code = "0"
             package_probe_stdout = " ".join(line.strip() for line in (probe.stdout or "").splitlines() if line.strip())
             package_manager = next((line.strip().lower() for line in package_probe_stdout.split() if line.strip()), "")
@@ -454,7 +463,25 @@ def execute() -> int:
             f"trust_strategy={'target-derived trust container' if manager else 'none'} "
             f"system_ca_bundle_present=true custom_ca_count={len(configured_certificates)}"
         )
-        if manager:
+        repo_file = None
+        if manager and os_id:
+            repository_policy = resolve_policy(os_id, config.get("repository_policies") or {})
+            valid, reason = validate_policy(os_id, **repository_policy)
+            if not valid:
+                raise ValueError(reason)
+            if repository_policy["mode"] == "custom" and any(char.isspace() for char in repository_policy["url"]):
+                raise ValueError("Invalid repository URL")
+            # Installing ca-certificates can itself fetch packages. Use the
+            # selected mirror from the first request, with strict verification
+            # until certificate installation has completed.
+            bootstrap_policy = dict(repository_policy, verify_tls=True, verify_packages=True)
+            repo_file = write_repository_config(bootstrap_policy, repository_root, os_id, manager)
+        if manager and execution_binding and not repo_file:
+            raise RuntimeError("Bound execution requires an explicit repository overlay before trust preparation")
+        missing_mirror = manager and config.get("require_repository_policy") is True and not repo_file
+        if missing_mirror:
+            unsupported_reason = "No matching explicit package repository mirror is configured for the detected operating system"
+        elif manager:
             runtime_inspect = run(["docker", "image", "inspect", source_ref, "--format", "{{json .Config}}"])
             runtime_configuration = json.loads(runtime_inspect.stdout)
             if not isinstance(runtime_configuration, dict):
@@ -462,58 +489,43 @@ def execute() -> int:
             trusted_image_ref = f"cats-trust-{config['job_id']}:base"
             trust_container = f"cats-trust-{config['job_id']}"
             created_containers.append(trust_container)
-            network_args = ["--network", execution_binding.manifest["spec"]["network"]] if execution_binding else []
-            run(["docker", "run", "-d", *network_args, "--name", trust_container, "--entrypoint", "sh", source_ref, "-c", "while :; do sleep 60; done"])
-            if execution_binding:
-                repository_policy = resolve_policy(os_id, config.get("repository_policies") or {})
-                repo_file = write_repository_config(repository_policy, repository_root, os_id, manager)
-                if not repo_file:
-                    raise RuntimeError("Bound execution requires an explicit repository overlay before trust preparation")
+            network = execution_binding.manifest["spec"]["network"] if execution_binding else None
+            run(maintenance_container_command(trust_container, source_ref, network=network))
+            if repo_file:
                 repository_manager = manager
                 run(["docker", "cp", str(repo_file), f"{trust_container}:/tmp/cats-repository"])
                 run(["docker", "exec", trust_container, "sh", "-c", repository_overlay_script(
-                    manager, repository_policy["verify_tls"], repository_policy["verify_packages"], repository_marker
+                    manager, marker=repository_marker
                 )])
             run(["docker", "cp", str(trusted_bundle), f"{trust_container}:/tmp/cats-patch-ca-bundle.pem"])
             if custom_ca:
                 run(["docker", "cp", str(custom_bundle), f"{trust_container}:/tmp/cats-custom-ca.pem"])
             run(["docker", "exec", trust_container, "sh", "-c", certificate_trust_script(manager, ca_marker)])
+            if repo_file and repository_policy != bootstrap_policy:
+                # Exceptions requested for Copa must never weaken CA bootstrap.
+                run(["docker", "exec", trust_container, "sh", "-c", repository_cleanup_script(
+                    manager, marker=repository_marker
+                )])
+                write_repository_config(repository_policy, repository_root, os_id, manager)
+                run(["docker", "cp", str(repo_file), f"{trust_container}:/tmp/cats-repository"])
+                run(["docker", "exec", trust_container, "sh", "-c", repository_overlay_script(
+                    manager, repository_policy["verify_tls"], repository_policy["verify_packages"], repository_marker
+                )])
+            if repo_file:
+                run(["docker", "exec", trust_container, "rm", "-f", "/tmp/cats-repository"])
             run(runtime_commit_command(trust_container, trusted_image_ref, runtime_configuration))
             run(["docker", "rm", "--force", trust_container])
             created_containers.remove(trust_container)
             created_images.append(trusted_image_ref)
             source_for_patch = trusted_image_ref
-            if execution_binding:
+            if repo_file:
                 policy_image_ref = trusted_image_ref
+                log(f"Applied {os_id} {manager} repository policy in an isolated patch image.")
             log(f"Applied public trust and {len(configured_certificates)} centrally configured CA certificate(s) to a temporary {manager} patch image.")
         elif configured_certificates:
             log(f"Skipping target CA injection: {capability_reason}")
-        if os_id and manager and not execution_binding:
-            repository_policy = resolve_policy(os_id, config.get("repository_policies") or {})
-            repo_file = write_repository_config(repository_policy, repository_root, os_id, manager)
-            if repo_file:
-                # Copa does not consume a host-side repository environment
-                # variable. Build a short-lived derivative image with the
-                # configured mirror made authoritative, then restore the
-                # original files after patching so mirror details never leak
-                # into the output image.
-                repository_manager = manager
-                policy_image_ref = f"cats-policy-{config['job_id']}:base"
-                container = f"cats-policy-{config['job_id']}"
-                run(["docker", "run", "-d", "--name", container, "--entrypoint", "sh", source_for_patch, "-c", "while :; do sleep 60; done"])
-                run(["docker", "cp", str(repo_file), f"{container}:/tmp/cats-repository"])
-                run(["docker", "exec", container, "sh", "-c", repository_overlay_script(
-                    manager, repository_policy["verify_tls"], repository_policy["verify_packages"], repository_marker
-                )])
-                run(runtime_commit_command(container, policy_image_ref, runtime_configuration))
-                run(["docker", "rm", "--force", container])
-                created_images.append(policy_image_ref)
-                log(f"Applied {os_id} {manager} repository policy in an isolated patch image.")
-                source_for_patch = policy_image_ref
-        elif os_id and not manager:
+        if os_id and not manager:
             log(f"Skipping repository policy: {capability_reason}")
-        if config.get("require_repository_policy") is True and manager and not policy_image_ref:
-            unsupported_reason = "No matching explicit package repository mirror is configured for the detected operating system"
 
         patched_ref, patched_tag = patched_reference(source_ref)
         state("running", "scanning_source", source_image=source_ref)
@@ -558,7 +570,7 @@ def execute() -> int:
                 copa_output = f"{policy_image_ref.rsplit(':', 1)[0]}:{patched_tag}"
                 clean_ref = f"cats-policy-{config['job_id']}:clean"
                 clean_container = f"cats-policy-clean-{config['job_id']}"
-                run(["docker", "run", "-d", "--name", clean_container, "--entrypoint", "sh", copa_output, "-c", "while :; do sleep 60; done"])
+                run(maintenance_container_command(clean_container, copa_output, network="none"))
                 cleanup = repository_cleanup_script(
                     repository_manager, repository_policy["verify_tls"], repository_policy["verify_packages"], repository_marker
                 )
@@ -573,7 +585,7 @@ def execute() -> int:
                 clean_ref = f"cats-trust-{config['job_id']}:clean"
                 clean_container = f"cats-trust-clean-{config['job_id']}"
                 copa_output = f"{trusted_image_ref.rsplit(':', 1)[0]}:{patched_tag}"
-                run(["docker", "run", "-d", "--name", clean_container, "--entrypoint", "sh", copa_output, "-c", "while :; do sleep 60; done"])
+                run(maintenance_container_command(clean_container, copa_output, network="none"))
                 run(["docker", "exec", clean_container, "sh", "-c", certificate_cleanup_script(manager, ca_marker)])
                 run(runtime_commit_command(clean_container, clean_ref, runtime_configuration))
                 run(["docker", "rm", "--force", clean_container])

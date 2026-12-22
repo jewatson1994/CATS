@@ -14,6 +14,17 @@ from test_portal import Base
 from app.durable_jobs import DurableJob, JobContext, LeaseLost, claim, now, recover, submit
 
 
+def assert_recovery_result(job, checkpoint, *, status, code="worker_lease_expired"):
+    diagnostic = job.result["diagnostic"]
+    assert job.result == {**checkpoint, "diagnostic": diagnostic}
+    assert diagnostic["code"] == code
+    assert diagnostic["status"] == status
+    assert diagnostic["retryable"] is (status == "queued")
+    assert diagnostic["correlation_id"] == job.correlation_id
+    assert diagnostic["resource"]["job_id"] == job.id
+    assert diagnostic["context"]["attempts"] == (1 if code == "worker_lease_expired" else 2)
+
+
 @pytest.mark.skipif(not os.getenv("CATS_TEST_POSTGRES_URL"), reason="Requires disposable PostgreSQL")
 def test_killed_claimant_restarts_with_checkpoint_and_fences_old_owner(tmp_path):
     url = os.environ["CATS_TEST_POSTGRES_URL"]
@@ -72,7 +83,7 @@ while True: time.sleep(1)
             db.commit()
         replacement = claim(("restart-test",), "replacement", sessions)
         assert replacement.attempts == 2
-        assert replacement.result == {"receipt": "retained-external-attempt"}
+        assert_recovery_result(replacement, {"receipt": "retained-external-attempt"}, status="queued")
         with pytest.raises(LeaseLost):
             stale.finish({"stale": True})
         JobContext(replacement, sessions).finish({"complete": True})
@@ -136,14 +147,15 @@ def test_postgres_production_worker_recovery(tmp_path, cancel_requested):
         if winners:
             replacement = JobContext(winners[0], sessions)
             assert winners[0].attempts == 2
-            assert winners[0].result == {"patch_job_id": "realworker"}
+            assert_recovery_result(winners[0], {"patch_job_id": "realworker"}, status="queued")
             replacement.finish(error="Retained patch worker stopped")
             with pytest.raises(LeaseLost):
                 replacement.finish({"duplicate_success": True})
         with sessions() as db:
             row = db.get(DurableJob, submitted.id)
             assert row.status == ("cancelled" if cancel_requested else "failed")
-            assert row.result == {"patch_job_id": "realworker"}
+            assert_recovery_result(row, {"patch_job_id": "realworker"}, status=row.status,
+                                   code="worker_lease_expired" if cancel_requested else "CAT-WORKER-LOST-001")
     finally:
         isolated.dispose()
         with engine.begin() as db:
@@ -156,7 +168,7 @@ def test_postgres_production_worker_recovery(tmp_path, cancel_requested):
 def test_actual_campaign_dispatch_interruption_postgres(tmp_path, monkeypatch, interruption):
     """Real campaign/dispatcher/patch subprocess; controlled Docker blocks pull."""
     from pathlib import Path
-    from types import SimpleNamespace
+    from test_patch_service_recovery import retained_scanner_snapshot
     from sqlalchemy import select, func
     from fastapi import HTTPException
     from app import patch_campaigns as campaign
@@ -175,6 +187,7 @@ def test_actual_campaign_dispatch_interruption_postgres(tmp_path, monkeypatch, i
     interpreter = getattr(sys, "_base_executable", sys.executable)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), RESTART_SCHEMA=schema,
                CATS_PATCH_JOB_ROOT=str(tmp_path / "jobs"), CATS_PATCH_WORKER_URL="",
+               CATS_PATCH_GRYPE_DB_SNAPSHOT=retained_scanner_snapshot(tmp_path),
                CATS_PATCH_CLEAN_IMAGES="false", PATH=str(commands) + os.pathsep + os.environ["PATH"],
                CATS_TEST_TOOL_PID=str(tmp_path / "tool.pid"), CATS_TEST_PUBLICATION=str(tmp_path / "late-publication"))
     def stop():

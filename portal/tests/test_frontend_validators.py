@@ -1,4 +1,4 @@
-from portal.app.frontend_validators import validators_data
+from app.frontend_validators import validators_data
 
 
 def test_validator_projection_strips_credentials_at_every_boundary():

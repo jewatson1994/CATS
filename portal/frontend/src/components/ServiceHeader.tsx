@@ -69,6 +69,10 @@ function ServiceExportMenu({root, includeBundle}: {root: string; includeBundle: 
   </details>;
 }
 
+export function serviceDeletionPhrase(name: string) {
+  return `delete ${name}`;
+}
+
 export function ServiceHeader({data, metadataControls}: {data: PageData; metadataControls?: ReactNode}) {
   const view = data.view;
   const service = view.service;
@@ -80,7 +84,7 @@ export function ServiceHeader({data, metadataControls}: {data: PageData; metadat
   const [confirmation, setConfirmation] = useState('');
   const replica = useServiceReadOnly(Boolean(data.imported_service || data.read_only));
   const deleteAllowed = !replica && can(data, 'service.delete', service.id);
-  const deletePhrase = `delete ${service.name}`;
+  const deletePhrase = serviceDeletionPhrase(service.name);
   const editAllowed = !replica && can(data, 'service.edit', service.id);
   const archiveAllowed = !replica && !view.archive && can(data, 'archive.request', service.id);
   const csrf = <input type="hidden" name="csrf_token" value={data.csrf_token || ''} />;

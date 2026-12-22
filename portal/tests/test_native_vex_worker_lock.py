@@ -4,13 +4,25 @@ from unittest.mock import Mock
 
 from psycopg import errors
 import pytest
-from sqlalchemy import select
+from sqlalchemy import bindparam, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app import database, durable_jobs as jobs, intelligence_generation as generation, native_vex_worker as worker
 from app.native_vex_models import VexDispositionEvaluation as Evaluation, VexDispositionService as State
 from test_native_vex import db, setup
+
+
+def test_unlocked_generation_never_reaches_an_exclusion_query(db, monkeypatch):
+    monkeypatch.setattr(generation, 'current_generation', lambda session: 'visible-but-unlocked')
+    guard = Mock(side_effect=generation.GenerationFenceBusy('import in progress'))
+    monkeypatch.setattr(generation, 'guard_generation', guard)
+    predicate = select(bindparam('_native_vex_intelligence_token'))
+    token = db.scalar(predicate)
+    guard.assert_called_once_with(db, 'visible-but-unlocked')
+    assert token == ''
+    guard.side_effect = None
+    assert db.scalar(predicate) == 'visible-but-unlocked'
 
 
 @pytest.fixture

@@ -117,22 +117,16 @@ def test_execution_summary_v4_architecture_metadata_and_background_backfill():
 
 
 def test_startup_indexes_drop_duplicate_observation_index():
-    import ast
-    from pathlib import Path
-    tree = ast.parse((Path(__file__).parents[1] / "app/main.py").read_text(encoding="utf-8-sig"))
-    loop = next(node for node in ast.walk(tree) if isinstance(node, ast.For)
-                and "CREATE INDEX IF NOT EXISTS ix_findings_service_active" in ast.unparse(node.iter))
-    STARTUP_INDEX_STATEMENTS = [node.value for node in loop.iter.elts]
-    local = create_engine("sqlite://")
     from app.database import Base
+    from app.schema_migrations import install_startup_indexes
+    local = create_engine("sqlite://")
     Base.metadata.create_all(local)
     with local.begin() as connection:
+        connection.execute(text("DROP INDEX IF EXISTS ix_obs_finding_execution_id"))
         connection.execute(text("CREATE INDEX ix_finding_observations_finding_execution_id "
                                 "ON finding_observations (finding_id, execution_id, id)"))
-        for statement in STARTUP_INDEX_STATEMENTS:
-            connection.execute(text(statement))
-        for statement in STARTUP_INDEX_STATEMENTS:  # idempotent on restart
-            connection.execute(text(statement))
+        install_startup_indexes(connection)
+        install_startup_indexes(connection)  # idempotent on restart
     names = {index["name"] for index in inspect(local).get_indexes("finding_observations")}
     assert "ix_obs_finding_execution_id" in names
     assert "ix_finding_observations_finding_execution_id" not in names

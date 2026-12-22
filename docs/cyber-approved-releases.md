@@ -2,6 +2,8 @@
 
 Cyber approval records a decision on a retained service snapshot. Registry publication is a separate operation. A release can be approved while publication is pending, publishing, or failed; consumers should retrieve artifacts only from a successfully published release.
 
+After you approve a snapshot, the review and **Approved Releases** pages update automatically. **Published** means the Cyber registry has received the release. **Done** means all requested destinations have received it. If publication fails, review the failed step and correct the cause. Authorized reviewers can choose **Retry publication** from either page. If only the additional delivery fails, open the approved release to retry that copy.
+
 For an automatically prepared Kubernetes candidate, open the application under Services and follow the [runtime release workflow](runtime-release-workflow.md).
 
 ## Request a review
@@ -16,7 +18,7 @@ To send an additional copy, select **Additional service destination (optional)**
 
 | Destination | Who configures it | What the choice applies to |
 | --- | --- | --- |
-| Cyber destination | An administrator under **Administration → Release Destinations** | The portal uses the designated default when it is enabled and the service meets its group restrictions. Otherwise it selects the eligible destination with the lowest ID. |
+| Cyber destination | An administrator under **Settings → OCI Registry → Release destination** | The portal uses the designated default when it is enabled and the service meets its group restrictions. Otherwise it selects the eligible destination with the lowest ID. |
 | Additional service destination | A service manager under **Service remediation → OCI destinations** | One optional recipient for this approval request. Selecting it sends the approved artifacts and their signed body of evidence. Each new request starts with **Cyber destination only**. |
 
 Open **Requested release destinations** on the review page to confirm the recorded registry and namespace before deciding. The approval retains the artifact and evidence snapshot, variant, version, and scan date. Later service edits and scheduled scans preserve this record.
@@ -122,7 +124,14 @@ The signed `release-manifest.json` maps source images and charts to their approv
 
 ## Configure destinations
 
-Administrators with release destination permission use **Administration → Release Destinations** to configure registry name, HTTPS endpoint, namespace, permitted group IDs, availability for new requests, default selection, registry credentials, optional custom CA, and pull/deployment instructions. Credentials are submitted to the server and never returned to the browser. When editing, leaving the password or custom CA blank preserves its existing value. Signing uses the global signing configuration under **Settings**.
+Administrators with `release.destination.manage` can open **Settings → OCI Registry → Release destination**. The same page is available under **Administration → OCI Registry**.
+
+1. Enter the registry name, HTTPS host and target namespace. Add publishing credentials if required. Choose any group restrictions, custom CA and deployment instructions. Leave the group list empty to allow all groups.
+2. To serve pulls through CATS, leave **Set up the upstream and project mapping in this save** checked. Select an existing enabled connection to that host or configure a new one. Use a separate read-only account for a private project. Anonymous reads require an upstream that accepts them. Explicitly reusing the publishing credentials stores a separate copy, so rotate both copies later.
+3. Review the mapping and choose **Save destination and pull route**. By default, the pull project matches the destination namespace. For example, mapping `approved/*` to `production/*` lets service 42 request `approved/42/team/api` for the upstream image `production/team/api`. A conflict or failed validation leaves the destination, upstream and mapping unchanged.
+4. For private service pulls, configure [machine account grants](oci-proxy.md#map-a-harbor-project) under **Advanced distribution**. Saving a pull route does not grant consumer access or deploy the gateway.
+
+For publication alone, uncheck pull setup. Use this option with nested namespaces and configure exact service mappings separately. Existing destinations open in publication-only mode to protect existing pull connections and grants. Leave saved publishing credentials and custom CA blank to keep them. Changing the registry host requires a replacement token if one was saved. A matching enabled upstream and active mapping can be reused without changing their credentials, policy or grants.
 
 Configure a reachable OCI registry and credentials permitted to publish into the selected namespace. Keep source-registry credentials and CA trust configured so the worker can retrieve all approved artifacts. Configure the global Cosign signing key before Cyber approves publication, and distribute its trusted public-key fingerprint independently to consumers. Restrict destination groups to the intended services and assign `approval.request`, `approval.decide`, and `release.destination.manage` separately; requesting a snapshot also requires service export access. Catalog reading uses service viewing access, while retained downloads require service export access.
 

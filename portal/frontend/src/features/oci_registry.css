@@ -1,0 +1,70 @@
+.registry-workspace :is(.registry-fields, .registry-purposes) {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+}
+.registry-workspace .registry-purposes {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 1250px) {
+  .registry-workspace .registry-purposes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 650px) {
+  .registry-workspace .registry-purposes { grid-template-columns: 1fr; }
+}
+.admin-workspace.registry-workspace .registry-purposes button.button-secondary {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  height: auto;
+  padding: 1rem !important;
+  justify-items: start;
+  align-content: start;
+  gap: .4rem;
+  text-align: left;
+  white-space: normal;
+  width: 100%;
+}
+.registry-purposes button span, .registry-form p {
+  color: var(--text-muted);
+  font-weight: 400;
+  line-height: 1.55;
+}
+.registry-form, .registry-form fieldset, .registry-form label, .registry-preview {
+  display: grid;
+  min-width: 0;
+  gap: .8rem;
+}
+.registry-form { max-width: 64rem; gap: 1.25rem; }
+.registry-form fieldset {
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.registry-form legend { font-weight: 600; padding-inline: .35rem; }
+.registry-form label { gap: .35rem; }
+.registry-form :is(input:not([type="checkbox"]), textarea, select) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.registry-form label.registry-check { display: flex; gap: .6rem; align-items: center; }
+.registry-form .registry-check input { flex: 0 0 1rem; width: 1rem; height: 1rem; min-height: 0; }
+.registry-form p { margin: 0; }
+.registry-form details > :not(summary) { margin-top: .8rem; }
+.registry-workspace summary { cursor: pointer; font-weight: 600; }
+.registry-workspace :is(code, .cell-note) { overflow-wrap: anywhere; }
+.registry-preview { background: var(--surface-subtle); padding: 1rem; border-radius: var(--radius-md); }
+.registry-workspace .registry-advanced > section { margin-top: 1rem; }
+.registry-workspace [hidden] { display: none !important; }
+@media (max-width: 850px) {
+  .registry-table thead { display: block; position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .registry-workspace .registry-table,
+  .registry-table :is(tbody, tr, td) { display: block; min-width: 0; }
+  .registry-table td:first-child { font-weight: 700; background: var(--surface-subtle); }
+  .registry-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: .25rem;
+    color: var(--text-muted);
+  }
+}

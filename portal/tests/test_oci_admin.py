@@ -63,7 +63,12 @@ def test_admin_auth_csrf_secret_lifecycle(context):
     assert 'secret' not in client.get('/api/oci/principals').json()[0]
     rotated = post(client, f'principals/{machine.id}/rotate', {})
     assert rotated.status_code == 200 and rotated.json()['secret'] != principal.json()['secret']
-    assert 'sensitive' not in str([row.detail for row in db.scalars(select(AuditEvent))])
+    audit = str([row.detail for row in db.scalars(select(AuditEvent))])
+    assert 'sensitive' not in audit
+    for issued in (principal, rotated):
+        assert issued.headers['cache-control'] == 'no-store'
+        assert issued.json()['secret'] not in audit
+        assert issued.json()['secret'] not in client.get('/api/oci/principals').text
     auth.user.role_assignments[0].service_id = 1
     assert client.get('/api/oci/upstreams').status_code == 403
 

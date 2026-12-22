@@ -98,6 +98,29 @@ def test_submission_freezes_evidence_and_destination_without_private_fields(db):
     assert read['evidence_url'].endswith('/download/evidence')
 
 
+def test_publication_status_is_scoped_and_excludes_snapshots_and_receipts(db):
+    identity = create(db)['id']
+    app = FastAPI()
+    app.include_router(approvals.router)
+    app.dependency_overrides[approvals.get_db] = lambda: db
+    app.dependency_overrides[approvals.require_user] = lambda: auth(permissions=['service.view'])
+    url = f'/api/approved-releases/publication-status?ids={identity}&ids=9876'
+    with TestClient(app) as client:
+        assert client.get(url).json() == {'items': []}
+        decide(db, identity)
+        response = client.get(url)
+        assert response.headers['cache-control'] == 'no-store'
+        assert response.json() == {'items': [{'id': identity, 'publish_status': 'queued', 'additional_deliveries': []}]}
+        db.get(approvals.CyberApproval, identity).publish_status = 'published'
+        db.add(approvals.additional.AdditionalReleaseDelivery(
+            approval_id=identity, kind='release', status='publishing', reference='private-reference'))
+        db.commit()
+        assert client.get(url).json() == {'items': [{'id': identity, 'publish_status': 'published',
+            'additional_deliveries': [{'kind': 'release', 'status': 'publishing'}]}]}
+        app.dependency_overrides[approvals.require_user] = lambda: auth(service=2)
+        assert client.get(url).json() == {'items': []}
+
+
 def test_approval_enqueues_once_and_repeated_decision_conflicts(db):
     identity = create(db)['id']
     decided = decide(db, identity)

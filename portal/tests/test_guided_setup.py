@@ -20,6 +20,21 @@ spec.loader.exec_module(setup)
 
 
 class SetupTests(unittest.TestCase):
+    def test_tls_preflight_checks_each_directory_as_the_container_user(self):
+        values = {"CATS_IMAGE": "local/cats:test", "CATS_PORTAL_CERT_DIR": "/tls/site",
+                  "CATS_OCI_CERT_DIR": "/tls/oci", "CATS_BOOTSTRAP_PASSWORD": "never-forward-this"}
+        with patch.object(setup, "run", side_effect=["", setup.SetupError("permission denied")]) as run:
+            with self.assertRaisesRegex(setup.SetupError, "OCI TLS check.*tls.key .*0600"):
+                setup.verify_tls_access(values, {})
+        for call, directory in zip(run.call_args_list, ("/tls/site", "/tls/oci"), strict=True):
+            args = call.args[0]
+            self.assertIn(directory + ":/certs:ro", args)
+            self.assertEqual(args[args.index("--cap-drop") + 1], "ALL")
+            self.assertEqual(args[args.index("--pull") + 1], "never")
+            self.assertEqual(args[args.index("--network") + 1], "none")
+            self.assertIn("local/cats:test", args)
+            self.assertNotIn(values["CATS_BOOTSTRAP_PASSWORD"], " ".join(args))
+
     def test_environment_round_trip_keeps_secrets_literal(self):
         values = {"DOLLARS": "$HOME ${INJECT} $$", "QUOTE": "back\\'quote", "END": "ends\\",
                   "HASH": "spaces # comments", "JSON": '{"x":"q"}'}
@@ -232,7 +247,7 @@ class SetupTests(unittest.TestCase):
     def test_active_remote_context_cannot_hide_behind_local_docker_host(self):
         replies = ["2.39.4", json.dumps([{"Endpoints": {"docker": {"Host": "ssh://remote.example"}}}])]
         with patch.object(setup.sys, "platform", "linux"), patch.object(setup.shutil, "which", return_value="tool"), \
-             patch.dict(os.environ, {"DOCKER_CONTEXT": "remote", "DOCKER_HOST": "unix:///var/run/docker.sock"}), \
+             patch.object(os, "environ", {**os.environ, "DOCKER_CONTEXT": "remote", "DOCKER_HOST": "unix:///var/run/docker.sock"}), \
              patch.object(setup, "run", side_effect=replies) as mocked:
             with self.assertRaisesRegex(setup.SetupError, "local Docker context"):
                 setup.docker_host()
@@ -251,7 +266,7 @@ class SetupTests(unittest.TestCase):
             self.assertNotIn(values["POSTGRES_PASSWORD"], text)
         result = Mock(returncode=0, stdout="ok")
         with patch.object(setup, "DOCKER_ENDPOINT", "unix:///var/run/docker.sock"), \
-             patch.dict(os.environ, {"DOCKER_CONTEXT": "remote"}), patch.object(setup.subprocess, "run", return_value=result) as invoked:
+             patch.object(os, "environ", {**os.environ, "DOCKER_CONTEXT": "remote"}), patch.object(setup.subprocess, "run", return_value=result) as invoked:
             setup.run(["docker", "image", "inspect", "cats:local"])
             self.assertEqual(invoked.call_args.args[0][:3], ["docker", "--host", "unix:///var/run/docker.sock"])
             self.assertNotIn("DOCKER_CONTEXT", invoked.call_args.kwargs["env"])

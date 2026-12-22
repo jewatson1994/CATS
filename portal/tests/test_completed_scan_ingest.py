@@ -31,6 +31,22 @@ def completed_scan(monkeypatch, tmp_path):
     client.close()
 
 
+def test_manual_ingest_rechecks_expiry_after_waiting_for_cleanup(completed_scan, monkeypatch):
+    client, url = completed_scan
+    authorize = main._authorized_public_job
+
+    def expire_after_authorization(job_id, auth, request):
+        job = authorize(job_id, auth, request)
+        main.PUBLIC_JOBS.update_job(job_id, {"files_expired": True})
+        return job
+
+    monkeypatch.setattr(main, "_authorized_public_job", expire_after_authorization)
+    response = client.post(url, params={"service_id": "payments-service"})
+    assert response.status_code == 409 and "expired" in response.json()["detail"]
+    with SessionLocal() as db:
+        assert len(list(db.scalars(select(Execution)))) == 1
+
+
 def test_completed_scan_uses_selected_version_and_scope_and_retries_without_duplicates(completed_scan):
     client, url = completed_scan
     params = {"service_id": "payments-service", "service_version": " 2.0 ", "scan_scope": "service"}

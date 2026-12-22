@@ -14,6 +14,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN_FILES = (
+    "docs/storage-retention.md",
+    "docs/storage-archive.md",
     "deploy/discovery-seccomp.json",
     "deploy/cats-worker-actions.apparmor",
     "deploy/compose.worker-apparmor.yaml",
@@ -64,12 +66,25 @@ def template_images(template, selected_image=None):
             for role in ("cats", "postgres", "nginx")]
 
 
+# The setup packager uses only the standard library. Accept the single-line
+# scalars used by the Compose templates, including quoted paths with spaces.
+MOUNT_VALUE = r'''("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s"']+)\s*(?:#.*)?$'''
+
+
+def _mount_value(value):
+    if value.startswith('"'):
+        return json.loads(value)
+    if value.startswith("'"):
+        return value[1:-1].replace("''", "'")
+    return value
+
+
 def runtime_bind_inventory(template):
     """Report long-form binds and path/variable short mounts from the template.
 
-    Named volumes are intentionally excluded: their contents belong to the
-    installation, never to an ingress package. Variable mounts are included even
-    when the default is a named volume (the optional staged validator release).
+    Exclude literal named volumes. Keep variable mounts as expressions because
+    an operator may replace a named-volume default with a host directory for
+    validator releases, retention archives or archive staging.
     """
     mounts = set()
     lines = template.splitlines()
@@ -80,14 +95,17 @@ def runtime_bind_inventory(template):
             for following in lines[index + 1:]:
                 if following.strip() and len(following) - len(following.lstrip()) <= indent:
                     break
-                field = re.match(r"^\s+(source|target):\s*(\S+)\s*$", following)
+                field = re.match(r"^\s+(source|target):\s*" + MOUNT_VALUE, following)
                 if field:
-                    fields[field[1]] = field[2]
+                    fields[field[1]] = _mount_value(field[2])
             if set(fields) != {"source", "target"}:
                 raise ValueError("Unrecognized bind declaration; update the packager")
             mounts.add((fields["source"], fields["target"]))
         else:
-            match = re.match(r"^\s+-\s+([^\s]+?):(/[^\s:]+)(?::(?:ro|rw))?\s*$", line)
+            entry = re.match(r"^\s+-\s+" + MOUNT_VALUE, line)
+            if not entry or ":/" not in entry[1]:
+                continue
+            match = re.fullmatch(r"(.+):(/[^:]+)(?::(?:ro|rw))?", _mount_value(entry[1]))
             if match and match[1].startswith(("/", "./", "../", "${")):
                 mounts.add((match[1], match[2]))
     return [{"source": source, "target": target} for source, target in sorted(mounts)]
@@ -127,6 +145,9 @@ def ingress_requirements(mode, template):
             "Deployment Validation only: separately preload the image configured by CATS_KIND_NODE_IMAGE" + (" (template default: " + node[1] + ")" if node else "") + "; or mount its approved archive and configure CATS_DEPLOYMENT_KIND_NODE_ARCHIVE",
             "Managed validator provisioning only: verified validator payload/OS packages/provider images for the selected target; a runtime-profile image does not include the optional offline host installer",
             "Legacy staged validator release directory only when CATS_MANAGED_VALIDATOR_RELEASE_SOURCE is explicitly configured",
+            "The archive and scratch paths use named volumes by default. Archiving requires a configured destination. "
+            "For mounted archives set CATS_ARCHIVE_SOURCE on the host and CATS_ARCHIVE_MOUNT inside the worker. "
+            "CATS_ARCHIVE_STAGING optionally sets a separate scratch directory. See docs/storage-archive.md.",
             "Existing release signing private/public keys and passphrase if importing; otherwise generate new signing material during setup",
         ]
     else:

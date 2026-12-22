@@ -3,12 +3,10 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 from sqlalchemy import select, union
-from sqlalchemy.orm import defer
 
 from .findings_query import _rows, load_page_support
 from .findings_sql import get_raw_finding_page
-from .models import (Execution, Finding, FindingObservation, Group, PolicyFinding,
-                     ServiceArchiveEvent, ServiceGroup, ServiceVersion)
+from .models import Finding, FindingObservation, PolicyFinding
 
 
 def excepted_selectors(db, service_id, configuration, now, classified):
@@ -44,7 +42,7 @@ def excepted_selectors(db, service_id, configuration, now, classified):
 
 def prepare_raw_page(db, service, now, configuration, service_view, summary_view,
                      *, state, finding_type, severities, query, resource, page, page_size, severity_query=None,
-                     policy_severity_query=None):
+                     policy_severity_query=None, header=None):
     """Hydrate only the selected page, and evaluate the header in SQL.
 
     Raw active and resolved visibility has no risk-policy membership filter.
@@ -59,25 +57,10 @@ def prepare_raw_page(db, service, now, configuration, service_view, summary_view
         finding_type=finding_type, severities=severities, query=query,
         resource=resource, page=page, page_size=page_size, raw_selector=state != "exceptions",
         classified=classified)
-    proxy = SimpleNamespace(**{c.key: getattr(service, c.key) for c in service.__table__.columns})
+    from .service_tab_queries import header_evidence, prepare_summary_header
+    proxy, current, latest = header_evidence(db, service, header=header)
     proxy.findings = result["findings"]
     proxy.policy_findings = result["policy_findings"]
-    proxy.groups = [SimpleNamespace(**dict(row)) for row in db.execute(
-        select(*Group.__table__.columns).join(ServiceGroup, ServiceGroup.group_id == Group.id)
-        .where(ServiceGroup.service_id == service.id).order_by(Group.id)).mappings()]
-    proxy.archive_events = _rows(db, ServiceArchiveEvent,
-        ServiceArchiveEvent.id == select(ServiceArchiveEvent.id)
-        .where(ServiceArchiveEvent.service_id == service.id)
-        .order_by(ServiceArchiveEvent.created_at.desc(), ServiceArchiveEvent.id.desc()).limit(1).scalar_subquery())
-    proxy.current_version = next(iter(_rows(db, ServiceVersion,
-        ServiceVersion.id == service.current_version_id)), None) if service.current_version_id else None
-    proxy.poam_entries = []
-    current = select(Execution).options(defer(Execution.raw_payload)).where(Execution.service_id == service.id)
-    if service.current_version_id is not None:
-        current = current.where(Execution.service_version_id == service.current_version_id)
-    current = db.scalar(current.order_by(Execution.scanned_at.desc(), Execution.id.desc()).limit(1))
-    latest = db.scalar(select(Execution).options(defer(Execution.raw_payload)).where(Execution.service_id == service.id)
-        .order_by(Execution.scanned_at.desc(), Execution.id.desc()).limit(1))
     proxy.executions = list({e.id: e for e in (current, latest) if e is not None}.values())
     images = load_page_support(db, service.id, proxy.findings, latest)
     # Policy/risk display uses latest-ever observation, independently of the
@@ -116,7 +99,6 @@ def prepare_raw_page(db, service, now, configuration, service_view, summary_view
         row.observations = [observations[row.id]] if row.id in observations else []
         page_findings.append(row)
     proxy.findings = page_findings
-    from .service_tab_queries import prepare_summary_header
     view = prepare_summary_header(db, proxy, current, latest, now, configuration, service_view)
     summary = summary_view(db, service, now, configuration)
     # Dashboard evidence describes the latest global execution; service headers

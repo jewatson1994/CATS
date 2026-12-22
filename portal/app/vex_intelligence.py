@@ -205,8 +205,13 @@ def ingest_document(db, source_id, raw, *, verification='unverified', source_url
     db.add(doc)
     db.flush()
     # Bulk insertion keeps full vendor corpora bounded without changing normalization.
+    statement = VexStatement.__table__.insert()
+    if db.get_bind().dialect.name == 'postgresql':
+        # With psycopg, RETURNING selects SQLAlchemy's multi-VALUES insert
+        # path. Plain executemany sends one statement per vendor product.
+        statement = statement.returning(VexStatement.__table__.c.id)
     for start in range(0, len(rows), 1000):
-        db.execute(VexStatement.__table__.insert(), [
+        db.execute(statement, [
             dict(document_id=doc.id, cve=cve, product_id=identity['product_id'], identity=identity,
                  status=status, justification=justification, impact=impact, action=action)
             for cve, identity, status, justification, impact, action in rows[start:start + 1000]])

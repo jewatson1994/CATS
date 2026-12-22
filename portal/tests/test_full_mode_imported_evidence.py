@@ -47,6 +47,31 @@ def test_mixed_correlated_scan_selection_never_falls_back_after_imported_state_l
     assert current_execution(f.db, f.local).id == f.local_execution.id
 
 
+def test_findings_header_and_export_policy_preserve_publisher_authority(mixed):
+    from app.poam_compliance import SETTING, service_policy_enabled
+    from app.service_tab_queries import findings_header, header_evidence
+
+    f = mixed
+    signed_id = f.db.get(ReplicaServiceState, f.imported.id).active_execution_id
+    f.db.add(m.PortalSetting(key=SETTING, value='true'))
+    f.db.add(m.Execution(service_id=f.imported.id, execution_key='newer-unsigned-scan',
+                         scanned_at=f.now + timedelta(days=2), complete=False, raw_payload={}))
+    f.db.commit()
+    query = select(m.Service).where(m.Service.id == f.imported.id)
+    row = findings_header(f.db, query)
+    assert row.imported
+    assert main.configuration_for_service(f.db, row.Service, row)['_replica_execution_id'] == signed_id
+    _, current, latest = header_evidence(f.db, row.Service, header=row)
+    assert current.id == latest.id == signed_id
+    approvals = select(m.Service.id, service_policy_enabled())
+    assert dict(f.db.execute(approvals).all()) == {f.local.id: True, f.imported.id: False}
+    f.db.delete(f.db.get(ReplicaServiceState, f.imported.id))
+    f.db.commit()
+    row = findings_header(f.db, query)
+    assert row.imported and header_evidence(f.db, row.Service, header=row)[1:] == (None, None)
+    assert dict(f.db.execute(approvals).all())[f.imported.id] is False
+
+
 def test_full_mode_keeps_imported_actor_labels_and_activity_separate(mixed):
     f = mixed
     imported = f.db.scalar(select(m.PoamEntry).where(m.PoamEntry.service_id == f.imported.id))

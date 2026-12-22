@@ -169,7 +169,7 @@ class RegistryWizardTests(unittest.TestCase):
                 return Mock(returncode=0)
             with patch.object(wizard.subprocess, "run", side_effect=run), patch.object(wizard.getpass, "getpass", return_value="private-passphrase"), \
                     patch.object(wizard.os, "getuid", return_value=1000, create=True), patch.object(wizard.os, "getgid", return_value=1000, create=True), patch("sys.stdout", io.StringIO()) as output, \
-                    patch.dict(os.environ, {"DOCKER_CONTEXT": "remote", "DOCKER_HOST": "tcp://remote:2376", "DOCKER_TLS": "1", "DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "remote-certs"}):
+                    patch.object(os, "environ", {**os.environ, "DOCKER_CONTEXT": "remote", "DOCKER_HOST": "tcp://remote:2376", "DOCKER_TLS": "1", "DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "remote-certs"}):
                 private, public, password = wizard.generate_signing_key("cats-main:local", directory, "unix:///run/docker.sock")
             args, environment = calls[0]
             self.assertEqual(args[:3], ["docker", "--host", "unix:///run/docker.sock"])

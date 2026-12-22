@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 from io import BytesIO
+import os
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -96,7 +97,7 @@ class TransferCoreTests(unittest.TestCase):
 
     def test_export_enforces_record_limit(self):
         self.db.add(m.ServiceMetadata(service_id=self.service.id, values={"manual": True})); self.db.flush()
-        with patch.dict("os.environ", {"CATS_BUNDLE_MAX_RECORDS": "1"}):
+        with patch.object(os, "environ", {**os.environ, "CATS_BUNDLE_MAX_RECORDS": "1"}):
             with self.assertRaisesRegex(ValueError, "record count"):
                 t.export_service(self.db, self.service, "tester")
 
@@ -120,7 +121,7 @@ class TransferCoreTests(unittest.TestCase):
         limit = sum(sizes) - 1
         self.assertGreater(limit, max(sizes))
         self.assertLess(len(data), limit)
-        with patch.dict("os.environ", {"CATS_BUNDLE_MAX_BYTES": str(limit)}):
+        with patch.object(os, "environ", {**os.environ, "CATS_BUNDLE_MAX_BYTES": str(limit)}):
             with self.assertRaisesRegex(ValueError, "expanded-byte limit"):
                 t.parse_service(data)
             with self.assertRaisesRegex(ValueError, "expanded-byte limit"):
@@ -137,7 +138,7 @@ class TransferCoreTests(unittest.TestCase):
             archive.writestr("service.json", body)
         with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
             t.parse_service(malformed.getvalue())
-        with patch.dict("os.environ", {"CATS_BUNDLE_MAX_JSON_NODES": "10"}):
+        with patch.object(os, "environ", {**os.environ, "CATS_BUNDLE_MAX_JSON_NODES": "10"}):
             with self.assertRaisesRegex(ValueError, "complexity"):
                 t.parse_service(data)
 

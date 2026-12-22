@@ -273,6 +273,14 @@ def test_manifest_metadata_preserves_cancellation():
         retained_manifest_metadata(cancelled, "registry/image@sha256:" + "a" * 64)
 
 
+def retained_scanner_snapshot(tmp_path):
+    """Supply the required scanner input before the controlled image pull."""
+    scanner = tmp_path / "scanner-db"
+    scanner.mkdir()
+    (scanner / "vulnerability.db").write_bytes(b"retained fixture database")
+    return str(scanner)
+
+
 def test_real_patch_worker_kill_and_supervisor_restart(tmp_path):
     """Run production patch_worker; only its external Docker command is controlled."""
     import os
@@ -304,12 +312,9 @@ def test_real_patch_worker_kill_and_supervisor_restart(tmp_path):
         docker = commands / "docker"
         docker.write_text("#!/bin/sh\nsleep 60\n")
         docker.chmod(0o755)
-    scanner = tmp_path / "scanner-db"
-    scanner.mkdir()
-    (scanner / "vulnerability.db").write_bytes(b"retained fixture database")
     env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
                PYTHONPATH=os.pathsep.join(sys.path), CATS_PATCH_JOB_ROOT=str(root.parent),
-               CATS_PATCH_GRYPE_DB_SNAPSHOT=str(scanner),
+               CATS_PATCH_GRYPE_DB_SNAPSHOT=retained_scanner_snapshot(tmp_path),
                CATS_PATCH_CLEAN_IMAGES="false", CATS_PATCH_WORKER_TOKEN="worker-secret")
     interpreter = getattr(sys, "_base_executable", sys.executable)
     process = subprocess.Popen([interpreter, "-m", "app.patch_worker", str(config), str(output)], env=env,

@@ -1,11 +1,27 @@
-import {cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react';
-import {afterEach, expect, it, vi} from 'vitest';
+import {cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
+import {afterEach, expect, it, onTestFinished, vi} from 'vitest';
 import {requestJson} from '../api';
 import {OCIDistribution} from './oci_distribution';
 import {OperatingMode} from '../operatingMode';
 vi.mock('../api', async original => ({...await original<any>(), requestJson: vi.fn()}));
 afterEach(() => {cleanup(); vi.resetAllMocks(); vi.restoreAllMocks();});
+function mockProperty(target: object, key: string, value: unknown) {
+  const previous = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, {value, configurable: true});
+  return () => {
+    if (previous) Object.defineProperty(target, key, previous);
+    else Reflect.deleteProperty(target, key);
+  };
+}
+function mockPasswordDialog() {
+  const restoreDialog = mockProperty(HTMLDialogElement.prototype, 'showModal', function(this: HTMLDialogElement) {this.open = true;});
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const restoreClipboard = mockProperty(navigator, 'clipboard', {writeText});
+  onTestFinished(() => {restoreDialog(); restoreClipboard();});
+  return writeText;
+}
 it('creates scoped expiring machine access with CSRF and dismisses the one-time password', async () => {
+  const writeText = mockPasswordDialog();
   vi.mocked(requestJson).mockImplementation(async (url, options) => {
     if (options?.method === 'POST') return {secret:'one-time-password'} as any;
     if (url === '/api/oci/repositories') return [{id:3,public_repository:'project/api',pull_repository:'project/1/api',upstream_repository:'team/api',service_id:1,enabled:true}] as any;
@@ -18,13 +34,42 @@ it('creates scoped expiring machine access with CSRF and dismisses the one-time 
   fireEvent.change(screen.getByLabelText('Machine account name'),{target:{value:'ci-reader'}});
   fireEvent.click(screen.getByLabelText('project/1/api'));
   fireEvent.click(screen.getByRole('button',{name:'Save'}));
-  await screen.findByText('one-time-password');
+  const dialog = within(await screen.findByRole('dialog', {name: 'Machine account password'}));
+  expect(dialog.getByText('one-time-password')).toBeVisible();
+  expect(dialog.getByText('ci-reader')).toBeVisible();
+  expect(dialog.getByRole('status')).not.toHaveTextContent('one-time-password');
+  expect(writeText).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByRole('button', {name: 'Copy password'}));
+  await dialog.findByText('Password copied.');
+  expect(writeText).toHaveBeenCalledWith('one-time-password');
   const call = vi.mocked(requestJson).mock.calls.find(([, options]) => options?.method === 'POST');
   expect(call?.[0]).toBe('/api/oci/principals');
   expect(call?.[1]?.headers).toMatchObject({'X-CSRF-Token':'csrf'});
   expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({name:'ci-reader',repository_ids:[3],enabled:true});
   fireEvent.click(screen.getByRole('button',{name:'Dismiss password'}));
   await waitFor(() => expect(screen.queryByText('one-time-password')).not.toBeInTheDocument());
+  expect(screen.getByRole('button', {name: 'Add machine account'})).toHaveFocus();
+});
+
+it('keeps rotated passwords in the dialog and handles denied clipboard access and Escape', async () => {
+  mockPasswordDialog().mockRejectedValue(new Error('Denied'));
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const account = {id: 5, name: 'robot', repository_ids: [], enabled: true};
+  vi.mocked(requestJson).mockImplementation(async url => {
+    if (url === '/api/oci/principals/5/rotate') return {...account, secret: 'new-password'} as any;
+    return url === '/api/oci/principals' ? [account] : [] as any;
+  });
+  render(<OCIDistribution data={{csrf_token: 'csrf'}}/>);
+  const trigger = await screen.findByRole('button', {name: 'Rotate password'});
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole('dialog', {name: 'Machine account password'});
+  expect(within(dialog).getByText('new-password')).toBeVisible();
+  expect(within(dialog).getByText('robot')).toBeVisible();
+  fireEvent.click(within(dialog).getByRole('button', {name: 'Copy password'}));
+  await within(dialog).findByText(/copy it manually/);
+  fireEvent(dialog, new Event('cancel'));
+  expect(screen.queryByText('new-password')).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
 });
 
 it('saves a project mapping without selecting a single service', async () => {

@@ -11,7 +11,7 @@ from .auth import AuthContext, record_audit, require_user
 from .database import get_db
 from .durable_jobs import DurableJob, aware, now
 from .models import ManagedValidator, RemediationExecution, Service, User, ValidatorProvisioningAttempt
-from .scan_coordination import ScanJob
+from .scan_coordination import ScanJob, TERMINAL
 from .diagnostics import public_diagnostic
 
 router = APIRouter(tags=["jobs"])
@@ -101,27 +101,46 @@ def _durable_filter(auth):
 
 
 def _scan_filter(db, auth):
+    from .main import may_run_setup
+
     ids = auth.accessible_service_ids("scan.ingest")
     keys = select(Service.service_key)
     if ids is not None:
         keys = keys.where(Service.id.in_(ids))
-    return or_(ScanJob.service_key.in_(keys),
-        (ScanJob.service_key == "") & (ScanJob.payload["owner_user_id"].as_integer() == auth.user.id))
+    owner = ScanJob.payload["owner_user_id"].as_integer()
+    standalone = owner == auth.user.id
+    if may_run_setup(auth):
+        # Only storage administrators see restored summaries without an owner.
+        # Live anonymous scans still require their original capability.
+        standalone = or_(standalone, owner.is_(None) & ScanJob.status.in_(TERMINAL)
+            & ScanJob.payload["history_only"].as_boolean().is_(True)
+            & ScanJob.payload["access_token_hash"].as_string().is_(None))
+    return or_(ScanJob.service_key.in_(keys), (ScanJob.service_key == "") & standalone)
 
 
 def scan_dto(db, job):
     payload = job.payload or {}
+    owner = payload.get("owner_user_id")
+    expired = bool(payload.get("files_expired") or payload.get("history_only"))
+    history_only = payload.get("history_only")
+    if history_only:
+        payload = {}
     status = {"complete": "completed", "incomplete": "completed", "error": "failed"}.get(job.status, job.status)
     if status not in {"completed", "failed", "cancelled", "queued"}:
         status = "running"
+    error = None
+    if status == "failed":
+        error = ("Scan failed. Result files have expired." if expired else
+                 "Scan did not finish successfully. Open the result for diagnostics.")
     return {"id": "scan:" + job.id, "kind": "scan", "service": job.service_key or "Standalone scan",
-        "version": job.service_version, "requested_by": _person(db, payload.get("owner_user_id")),
+        "version": job.service_version, "requested_by": "Unknown" if history_only and owner is None else _person(db, owner),
         "status": status, "stage": str(payload.get("phase") or job.status),
-        "created_at": _iso(job.created_at), "elapsed_seconds": _elapsed(job.created_at, job.finished_at),
-        "error": "Scan did not finish successfully; open its result for diagnostics." if status == "failed" else None,
+        "created_at": _iso(job.created_at), "completed_at": _iso(job.finished_at),
+        "elapsed_seconds": _elapsed(job.created_at, job.finished_at), "error": error,
         "diagnostic": public_diagnostic(payload.get("diagnostic")) or None,
         "correlation_id": payload.get("correlation_id") or job.id, "attempts": job.attempts, "worker_id": payload.get("worker_id"),
-        "result_url": f"/api/public/jobs/{job.id}/results/view", "can_cancel": False, "can_retry": False}
+        "files_expired": expired, "result_url": None if expired else f"/api/public/jobs/{job.id}/results/view",
+        "can_cancel": False, "can_retry": False}
 
 
 def validator_dto(db, attempt):

@@ -185,7 +185,16 @@ def verify_native_views(api, state):
     checked('service_artifact_revisions', len(expected_revisions), ['latest checksum', 'latest revision_number'])
 
     for version in sorted(set(versions.values())):
-        history = paged(path + '/history?' + urlencode({'version': version, 'page_size': 50}), 'snapshots')
+        # History pages carry selector metadata and only the selected scan's payload.
+        base = path + '/history?' + urlencode({'version': version, 'page_size': 50})
+        options = [row for row in paged(base, 'scan_options') if row['source'] == 'native']
+        history = []
+        for option in options:
+            selected = api.page(base + '&' + urlencode({'scan': option['scan_id']}))
+            snapshots = selected['snapshots']
+            _require(len(snapshots) == 1 and snapshots[0]['scan_id'] == option['scan_id'],
+                     'Native history did not open the requested scan')
+            history.extend(snapshots)
         expected = [row for row in records['executions'] if versions.get(row.get('service_version_id'),
                     row['raw_payload'].get('service', {}).get('version')) == version]
         _require(len(history) == len(expected), 'Native scan history count differs')

@@ -2,12 +2,11 @@
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from app import oci_proxy, oci_transport, replica_sync, service_oci
+from app import durable_jobs, oci_proxy, oci_transport, replica_sync, service_oci
 from app.models import PortalSetting
 from app.oci_models import OCIRepository, OCIUpstream
 from test_oci_admin import context, post
@@ -26,9 +25,14 @@ def test_replica_sync_inherits_current_global_ca_and_keeps_registry_additions(
     upstream.ca_pem = custom_ca if custom else ''
     f.db.commit()
     sessions = sessionmaker(f.db.get_bind(), expire_on_commit=False)
-    ctx = SimpleNamespace(session_factory=sessions, job=SimpleNamespace(correlation_id='ca-test'),
-                          checkpoint=lambda *args: None, stage=lambda *args: None,
-                          _owned=lambda db: None)
+    def sync_once():
+        submitted = replica_sync.enqueue(f.db, f.source)
+        f.db.commit()
+        job = durable_jobs.claim([replica_sync.KIND], 'ca-test', sessions)
+        assert job is not None and job.id == submitted.id
+        ctx = durable_jobs.JobContext(job, sessions)
+        ctx.finish(replica_sync.sync(ctx, job.payload))
+
     bundles, contents = [], []
     def discover(host, repository, env):
         bundle = Path(env['SSL_CERT_FILE'])
@@ -37,7 +41,7 @@ def test_replica_sync_inherits_current_global_ca_and_keeps_registry_additions(
         return iter(())
     monkeypatch.setattr(replica_sync.portable_release, 'discover_release_references', discover)
     environment_before = dict(os.environ)
-    replica_sync.sync(ctx, {'source_id': f.source.id})
+    sync_once()
     assert global_ca in contents[0]
     assert (custom_ca in contents[0]) is custom
     assert dict(os.environ) == environment_before
@@ -46,7 +50,7 @@ def test_replica_sync_inherits_current_global_ca_and_keeps_registry_additions(
     # Changes are picked up on the next sync, not retained in a process cache.
     setting.value = json.dumps([{'pem': authorities['system'][0]}])
     f.db.commit()
-    replica_sync.sync(ctx, {'source_id': f.source.id})
+    sync_once()
     assert authorities['system'][0] in contents[1] and global_ca not in contents[1]
     assert (custom_ca in contents[1]) is custom
     assert not bundles[1].exists()

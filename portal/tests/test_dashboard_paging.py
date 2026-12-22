@@ -82,15 +82,16 @@ def test_summary_startup_upgrade_and_indexes_are_idempotent_for_existing_sqlite(
     import ast
     from pathlib import Path
     from sqlalchemy import inspect, text
-    from app.schema_migrations import create_index_if_missing
+    from app.schema_migrations import STARTUP_INDEXES, install_startup_indexes
     tree = ast.parse((Path(__file__).parents[1] / "app/main.py").read_text(encoding="utf-8-sig"))
     migration = next(node for node in tree.body if isinstance(node, ast.With)
                      and isinstance(node.items[0].context_expr, ast.Call)
                      and getattr(node.items[0].context_expr.func, "id", None) == "migration_transaction")
     payload_upgrade = next(node for node in migration.body if isinstance(node, ast.If)
                            and "payload_digest" in ast.unparse(node.test))
-    indexes = next(node for node in migration.body if isinstance(node, ast.For)
-                   and "CREATE INDEX IF NOT EXISTS ix_findings_service_active" in ast.unparse(node))
+    indexes = next(node for node in migration.body if isinstance(node, ast.Expr)
+                   and isinstance(node.value, ast.Call)
+                   and getattr(node.value.func, "id", None) == "install_startup_indexes")
     module = ast.Module(body=[migration.body[0], payload_upgrade, indexes], type_ignores=[])
     code = compile(ast.fix_missing_locations(module), "startup_summary_upgrade", "exec")
     engine = create_engine("sqlite://")
@@ -99,15 +100,15 @@ def test_summary_startup_upgrade_and_indexes_are_idempotent_for_existing_sqlite(
         connection.execute(text("INSERT INTO executions (id, raw_payload) VALUES (7, :payload)"), {"payload": '{"evidence":42}'})
         for _ in range(2):
             exec(code, {"Base": Base, "connection": connection, "inspect": inspect, "text": text,
-                        "portal_tables": portal_tables, "create_index_if_missing": create_index_if_missing})
+                        "portal_tables": portal_tables, "install_startup_indexes": install_startup_indexes})
         columns = {column["name"]: column for column in inspect(connection).get_columns("executions")}
         assert columns["payload_digest"]["nullable"]
         assert "execution_summaries" in inspect(connection).get_table_names()
         assert connection.execute(text("SELECT id, raw_payload, payload_digest FROM executions")).one() == (7, '{"evidence":42}', None)
-        expected_indexes = [node.value for node in ast.walk(indexes) if isinstance(node, ast.Constant)
-                            and isinstance(node.value, str) and node.value.startswith("CREATE INDEX")]
         actual = {row[0] for row in connection.execute(text("SELECT name FROM sqlite_master WHERE type='index'"))}
-        assert all(statement.split()[5] in actual for statement in expected_indexes)
+        expected = {name for _, name, _ in STARTUP_INDEXES}
+        assert "ix_findings_service_active" in expected
+        assert expected <= actual
     engine.dispose()
 
 

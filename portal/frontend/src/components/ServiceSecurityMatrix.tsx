@@ -1,4 +1,4 @@
-import {useServiceReadOnly} from '../operatingMode';
+import {useReplica, useServiceReadOnly} from '../operatingMode';
 import {useMemo, type ReactNode} from 'react';
 import {DataGrid, type GridColumn} from './DataGrid';
 import {FilterChips, FilterDrawer, hrefWithout, QuickSearch, type ActiveFilter} from './FilterDrawer';
@@ -55,9 +55,12 @@ function activeFilters(data: any, base: {pathname: string; search: string}): Act
 /** Lifecycle switch for the Services page: it changes the whole page (title, totals and rows). */
 export function LifecycleTabs({data}: {data: any}) {
   const lifecycle = data.lifecycle || 'active';
+  const replica = useReplica();
   return <nav className="request-tabs lifecycle-tabs" aria-label="Service lifecycle">{['active', 'staged', 'archived'].map(value =>
     <a href={`/?lifecycle=${value}`} key={value} className={value === lifecycle ? 'selected' : ''} aria-current={value === lifecycle ? 'page' : undefined}>
-      {lifecycleLabels[value].label} <span className="tab-count">{data.lifecycle_counts?.[value] || 0}</span></a>)}</nav>;
+      {lifecycleLabels[value].label} <span className="tab-count">{data.lifecycle_counts?.[value] || 0}</span></a>)}
+    {!replica && data.may_view_unclaimed && <a href="/unclaimed-services">Unclaimed Services</a>}
+  </nav>;
 }
 
 export function ServiceSecurityMatrix({data}: {data: any}) {

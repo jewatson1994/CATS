@@ -106,14 +106,14 @@ describe('native administration workflows', () => {
     expect(container.querySelector('input[name="client_secret"]')).toHaveValue('');
     expect(container.querySelector('textarea[name="client_key"]')).toBeNull();
     expect(screen.queryByText('Deployment Validation Sandbox')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', {name: 'Edit'}));
-    expect(container.querySelector('input[name="registry_id"]')).toHaveValue('prod');
-    expect(container.querySelector('input[name="password"]')).toHaveValue('');
-    expect(container.querySelector('input[name="username"]')).toHaveValue('scanner');
-    fireEvent.change(container.querySelector('input[name="display_name"]')!, {target: {value: 'Unsaved name'}});
+    expect(container.querySelector('input[name="registry_id"]')).toBeNull();
+    expect(within(screen.getByRole('navigation', {name: 'Settings categories'})).getByRole('link', {name: 'OCI Registry'}))
+      .toHaveAttribute('href', '/admin/approved-release-destinations');
+    fireEvent.change(container.querySelector('input[name="provider_name"]')!, {target: {value: 'Unsaved name'}});
     fireEvent.change(screen.getByRole('searchbox'), {target: {value: 'registry'}});
-    expect(container.querySelector('input[name="display_name"]')).toHaveValue('Unsaved name');
-    expect(screen.getByRole('button', {name: 'Save registry'}).closest('form')?.querySelector('input[name="csrf_token"]')).toHaveValue('csrf');
+    expect(screen.getByRole('link', {name: 'Open OCI Registry'})).toHaveAttribute('href', '/admin/approved-release-destinations');
+    expect(container.querySelector('input[name="provider_name"]')).toHaveValue('Unsaved name');
+    expect(container.querySelector('form[action="/admin/configuration/oidc"] input[name="csrf_token"]')).toHaveValue('csrf');
     fireEvent.change(screen.getByRole('searchbox'), {target: {value: 'no-such-setting'}});
     expect(screen.getByText('No matching settings found.')).toBeInTheDocument();
     const signingForm = container.querySelector('form[action="/admin/configuration/signing"]');

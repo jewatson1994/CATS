@@ -1,34 +1,17 @@
 """Snapshot export keeps authorization/order while bounding evidence batches."""
-import ast
-from datetime import datetime, timezone
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from openpyxl import Workbook
 from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
+from app import export_jobs, main
 from app.database import Base
-from app.models import Service, Finding, PolicyFinding, PortalSetting, Group, Execution
+from app.models import Service, PortalSetting, Group
 
 
-def export_functions(namespace):
-    tree = ast.parse((Path(__file__).parents[1] / "app/main.py").read_text(encoding="utf-8-sig"))
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in {"export_services", "configurations_for_services"}]
-    for function in functions:
-        function.decorator_list = []
-        for argument in function.args.defaults:
-            if isinstance(argument, ast.Call) and getattr(argument.func, "id", None) == "Depends":
-                argument.func = ast.Name(id="unused_default", ctx=ast.Load())
-                argument.args = []
-    exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])), "export", "exec"), namespace)
-    return namespace["export_services"]
-
-
-def test_export_authorization_order_configuration_and_batch_residency():
+def test_export_authorization_order_configuration_and_batch_residency(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
@@ -56,14 +39,11 @@ def test_export_authorization_order_configuration_and_batch_residency():
             return dict(service=service, version="1", archive=False, compliant=True, evidence_state="No evidence",
                         active=[], policy_findings=[], noncompliant=[], policy_noncompliant=[], excepted=[],
                         policy_excepted=[], resolved=[], policy_resolved=[], oldest_age=0, last_execution=None)
-        namespace = dict(Session=ExportSession, select=select, selectinload=selectinload, Service=Service,
-                         Finding=Finding, PolicyFinding=PolicyFinding, PortalSetting=PortalSetting, Execution=Execution,
-                         AuthContext=object, Depends=None, unused_default=lambda: None, Workbook=Workbook,
-                         utcnow=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc), get_configuration=lambda db: {"overdue_days": "90"},
-                         GLOBAL_CONFIGURATION_KEYS=set(), service_view=view, excel_datetime=lambda value: value,
-                         format_sheet=lambda sheet: None, workbook_response=lambda workbook, name: workbook,
-                         HTTPException=HTTPException)
-        export = export_functions(namespace)
+        monkeypatch.setattr(main, "Session", ExportSession)
+        monkeypatch.setattr(main, "get_configuration", lambda db: {"overdue_days": "90"})
+        monkeypatch.setattr(main, "service_view", view)
+        monkeypatch.setattr(main, "workbook_response", lambda workbook, name: workbook)
+        export = export_jobs.BUILDERS["services"]
         event.listen(engine, "before_cursor_execute", lambda conn, cursor, sql, params, context, many: statements.append(sql))
         workbook = export(db, SimpleNamespace(accessible_service_ids=lambda permission: set(ids[:-1])))
         assert seen == list(reversed(ids[:-1]))

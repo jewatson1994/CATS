@@ -11,6 +11,7 @@ validator VM; image patching remains in the existing patch-worker.
 | --- | --- |
 | portal | Authorizes and persists requests; serves status and authorized downloads. No Docker socket. |
 | remediation-worker | Plans, expensive previews, source resolution, candidate orchestration, validation coordination and delivery. Calls patch-worker for image patching. |
+| cleanup-worker | [Job retention and archiving](storage-retention.md). Runs scheduled previews, cleanup and requested restores against the shared job volumes. |
 | export-worker | Spreadsheet, diagram, evidence and ZIP generation. Uses existing export builders; does not assemble remediation candidates a second time. |
 | settings-worker | Rebuilds dependency watchlist matches after an administrator updates the list on a full deployment. |
 | polling-worker | Synchronizes configured signed OCI sources in full and replica deployments. On full deployments a separate slot checks GitLab topic sources, stages encrypted snapshots for Discovery and admits eligible image scans. [GitLab topic setup](discovery-workflow.md#poll-projects-by-gitlab-topic) |
@@ -203,6 +204,8 @@ is optional; it is not part of the normal managed flow.
 
 ## Upgrade an existing installation
 
+Review the [job retention defaults](storage-retention.md) before starting the new cleanup worker. The first scheduled run previews the policy. Subsequent runs can remove eligible files from existing volumes.
+
 Back up PostgreSQL and the existing encryption key. Upgrade the image and Compose
 files together, preserving your environment values and existing volumes. Add the
 worker services and their named volumes from this revision. Remove the old
@@ -211,9 +214,9 @@ mandatory staged-release setting unless deliberately retaining that path.
 ```sh
 # Select the newly built/imported image in the existing .env first.
 docker compose --project-directory . --env-file .env -f templates/compose.local.yaml config --quiet
-docker compose --project-directory . --env-file .env -f templates/compose.local.yaml up -d --force-recreate --wait portal portal-control oci-proxy discovery-worker scan-worker patch-worker remediation-worker risk-worker security-data-worker settings-worker polling-worker export-worker provisioning-worker
+docker compose --project-directory . --env-file .env -f templates/compose.local.yaml up -d --force-recreate --wait portal portal-control oci-proxy discovery-worker scan-worker patch-worker remediation-worker risk-worker security-data-worker settings-worker polling-worker export-worker cleanup-worker provisioning-worker
 docker compose --project-directory . --env-file .env -f templates/compose.local.yaml ps
-docker compose --project-directory . --env-file .env -f templates/compose.local.yaml logs --tail=100 discovery-worker remediation-worker security-data-worker settings-worker polling-worker export-worker provisioning-worker
+docker compose --project-directory . --env-file .env -f templates/compose.local.yaml logs --tail=100 discovery-worker remediation-worker security-data-worker settings-worker polling-worker export-worker cleanup-worker provisioning-worker
 ```
 
 Discovery uses the same `CATS_IMAGE`. Its image must contain any newly enabled
@@ -230,6 +233,7 @@ volume before replacing that container.
 | Worker | Concurrent work | CPU | Memory | PIDs | Database pool |
 | --- | --- | --- | --- | --- | --- |
 | remediation-worker | `CATS_REMEDIATION_WORKERS` (default 1) | 1 | 2 GiB | 256 | 2 main + 2 background at one worker; otherwise `2*workers+2` background; no overflow |
+| cleanup-worker | 1 storage operation | 1 | 1 GiB | 96 | 2 main + 2 background, no overflow |
 | export-worker | 1 shared export slot | 1 | 1 GiB | 128 | 2 main + 2 background; no overflow |
 | settings-worker | 1 watchlist job | 1 | 1 GiB | 128 | 2 main + 2 background, no overflow |
 | polling-worker | 1 OCI sync plus 1 GitLab poll or intake on full deployments. Replicas run OCI only. | 1 | 4 GiB | 128 | 2 main + 4 background on full deployments, 2 + 2 on replicas, no overflow |

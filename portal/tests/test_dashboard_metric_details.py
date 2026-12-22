@@ -12,7 +12,10 @@ from app.models import DependencyWatchlistEntry, DependencyWatchlistMatch, Execu
 
 
 @pytest.fixture
-def metric_db():
+def metric_db(monkeypatch):
+    # The synthetic CVEs use the most recent scan's KEV evidence. A bundled
+    # catalog would supersede that evidence, including removals.
+    monkeypatch.setattr("app.main.kev_cves", lambda: frozenset())
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
@@ -64,6 +67,20 @@ def test_metric_scope_latest_observation_and_attention_weights(metric_db):
     with pytest.raises(HTTPException) as invalid:
         metric_details(db, scoped, "invalid")
     assert invalid.value.status_code == 422
+
+
+def test_attention_uses_current_catalog_over_scan_flags(metric_db, monkeypatch):
+    db = metric_db
+    service = Service(service_key="one", name="One")
+    db.add(service)
+    db.flush()
+    add_finding(db, service, 1, kev=True)
+    add_finding(db, service, 2, kev=False)
+    db.commit()
+    monkeypatch.setattr("app.main.kev_cves", lambda: frozenset({"CVE-002"}))
+    attention = metric_details(db, auth(), "attention")
+    assert attention["services"][0]["count"] == 3
+    assert attention["cves"] == [{"cve": "CVE-002", "count": 2}, {"cve": "CVE-001", "count": 1}]
 
 
 def test_top_ten_and_no_payload_reads_for_warm_projection(metric_db):

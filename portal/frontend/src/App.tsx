@@ -11,7 +11,6 @@ import {Page as Home} from './features/home';
 import {Page as Login} from './features/login';
 import {Page as Dashboard} from './features/dashboard';
 import {Page as Password} from './features/password';
-import {Page as Appearance} from './features/appearance';
 import {Page as Cybersecurity} from './features/cybersecurity';
 import {Page as Service} from './features/service';
 import {Page as Finding, Watchlist} from './features/finding';
@@ -22,6 +21,7 @@ import {Page as ServiceArtifacts} from './features/service-artifacts';
 
 /** Infrequent or administrative pages load as separate local chunks. */
 const loaders: Record<string, () => Promise<any>> = {
+  './features/appearance': () => import('./features/appearance'),
   './features/replica': () => import('./features/replica'),
   './features/patch_campaigns': () => import('./features/patch_campaigns'),
   './features/artifact_catalog': () => import('./features/artifact_catalog'),
@@ -41,6 +41,7 @@ const loaders: Record<string, () => Promise<any>> = {
   './features/general_policy': () => import('./features/general_policy'),
   './features/discovery': () => import('./features/discovery'),
   './features/runtime': () => import('./features/runtime'),
+  './features/storage': () => import('./features/storage'),
   './features/topic_polling': () => import('./features/topic_polling'),
   './features/unclaimed_services': () => import('./features/unclaimed_services'),
   './features/patch': () => import('./features/patch'),
@@ -78,6 +79,7 @@ export function lazyComponent<P extends object>(module: string, name: string,
 }
 const lazyModules = new Map<ComponentType<any>, () => Promise<unknown>>();
 const lazyPage = (module: string, name: string) => lazyComponent<{data: PageData}>(module, name);
+const Appearance = lazyPage('./features/appearance', 'Page');
 const ReplicaAdmin = lazyPage('./features/replica', 'Page');
 const ReplicaReleases = lazyPage('./features/replica', 'Releases');
 const CyberOverrides = lazyPage('./features/replica', 'Overrides');
@@ -121,6 +123,7 @@ const WorkflowPolicy = lazyPage('./features/workflow_policy', 'Page');
 const Compliance = lazyPage('./features/compliance', 'Page');
 const ComplianceFrameworks = lazyPage('./features/compliance_frameworks', 'Page');
 const DependencyWatchlist = lazyPage('./features/dependency_watchlist', 'Page');
+const StoragePage = lazyPage('./features/storage', 'Page');
 const TopicPolling = lazyPage('./features/topic_polling', 'Page');
 const UnclaimedServices = lazyPage('./features/unclaimed_services', 'Page');
 /** Fetch every lazy chunk once the browser is idle, so later navigation never waits on one. */
@@ -138,7 +141,7 @@ const routes = new Set(['/patch-campaigns', '/artifact-catalog', '/admin/risk-po
   '/cyber-approvals', '/approved-releases', '/imported-releases', '/admin/approved-release-destinations',
   '/jobs', '/poam', '/remediations', '/requests', '/admin', '/admin/staging', '/admin/audit', '/admin/initial-setup', '/admin/configuration', '/admin/diagnostics',
   '/admin/validators', '/admin/general-policy', '/admin/evidence-policy', '/admin/workflow-policy', '/admin/compliance',
-  '/admin/compliance-frameworks', '/admin/dependency-watchlist', '/admin/topic-polling', '/unclaimed-services']);
+  '/admin/compliance-frameworks', '/admin/dependency-watchlist', '/admin/topic-polling', '/admin/storage', '/unclaimed-services']);
 /** Only page routes are intercepted. Export, auth and artifact links remain native. */
 export const isPageRoute = (path: string) => routes.has(path) || [
   /^\/admin\/replica$/, /^\/services\/[^/]+\/cyber-overrides$/,
@@ -166,7 +169,7 @@ const pages: Record<string, ComponentType<{data: PageData}>> = {
   admin: Admin, staging: Staging, initial_setup: InitialSetup, configuration: Configuration, validators: Validators, audit: Audit, diagnostics: Diagnostics,
   general_policy: GeneralPolicy, evidence_policy: EvidencePolicy, workflow_policy: WorkflowPolicy,
   compliance: Compliance, compliance_frameworks: ComplianceFrameworks, dependency_watchlist: DependencyWatchlist,
-  topic_polling: TopicPolling, unclaimed_services: UnclaimedServices,
+  storage: StoragePage, topic_polling: TopicPolling, unclaimed_services: UnclaimedServices,
   request_error: ({data}) => <section className="panel padded" role="alert"><h1>{data.title || 'Request could not be completed'}</h1>
     <ErrorDetails diagnostic={data.diagnostic} message={typeof data.detail === 'string' ? data.detail : undefined} admin={data.may_view_diagnostics === true}/><a href={data.home_url || '/'}>Return to CATS</a></section>,
   boozled: ({data}) => <section className="panel padded" role="alert"><h1>Something went wrong</h1>
@@ -175,11 +178,11 @@ const pages: Record<string, ComponentType<{data: PageData}>> = {
 
 /** Readable browser tab titles: page name, then the service it concerns, then CATS. */
 const pageNames: Record<string, string> = {
-  topic_polling: 'GitLab topic polling', unclaimed_services: 'Unclaimed Services',
+  storage: 'Storage', topic_polling: 'GitLab topic polling', unclaimed_services: 'Unclaimed Services',
   replica: 'OCI monitoring', cyber_overrides: 'Cyber overrides', imported_releases: 'Imported approved releases',
   dashboard: 'Services', home: 'Overview', login: 'Sign in', password: 'Change password', appearance: 'Appearance',
   cybersecurity: 'Cybersecurity dashboard', cyber_approvals: 'Approvals', approved_releases: 'Approved Releases',
-  approved_release_destinations: 'Release Destinations', patch_campaigns: 'Patch campaigns', artifact_catalog: 'Artifact catalog',
+  approved_release_destinations: 'OCI Registry', patch_campaigns: 'Patch campaigns', artifact_catalog: 'Artifact catalog',
   artifact_recommendations: 'Recommendations', discovery: 'Discovery', runtime: 'Clusters & agents', patch: 'Patch', patch_results: 'Patch results',
   public_results: 'Scan results', service: 'Findings', service_simplified: 'Findings', finding: 'Finding', watchlist_match: 'Watchlist match',
   poam: 'POA&M', poam_service: 'POA&M', poam_entry: 'POA&M entry', service_overview: 'Overview', service_activity: 'Activity',
@@ -356,7 +359,12 @@ export function App({initial, store = pageStore}: {initial: PageEnvelope | null;
     const started = now();
     const pop = popped.current;
     popped.current = false;
-    const placeScroll = () => window.scrollTo(0, pop ? scrolls.current.get(location) || 0 : 0);
+    const placeScroll = () => {
+      // A second navigation can supersede this one before its paint callback.
+      if (controller.signal.aborted) return;
+      const top = pop ? scrolls.current.get(location) || 0 : 0;
+      if (window.scrollY !== top || window.scrollX !== 0) window.scrollTo(0, top);
+    };
     setError(null); setNotice(null);
     const valid = (envelope: PageEnvelope) => envelope.schemaVersion === 1 && envelope.page in pages;
     const cached = forced ? undefined : store.get(location);

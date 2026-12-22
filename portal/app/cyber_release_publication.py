@@ -619,7 +619,7 @@ def publish(db, approval, destination, checkpoint):
                             "approval": {"id": approval.id, "status": approval.status,
                                          **snapshot['approval_validity'],
                                          "decided_by_id": approval.decided_by_id,
-                                         "decided_at": approval.decided_at.isoformat(),
+                                         "decided_at": release_validity.utc(approval.decided_at).isoformat(),
                                          "decision_rationale": approval.decision_rationale},
                             "destination": deepcopy(snapshot["destination"]),
                             "snapshot": _public_snapshot(snapshot),

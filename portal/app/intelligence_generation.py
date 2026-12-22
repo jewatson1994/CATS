@@ -41,10 +41,25 @@ def install_generation_triggers(connection):
         connection.execute(text("""INSERT INTO intelligence_generation (id, token)
             VALUES (1, :token) ON CONFLICT (id) DO NOTHING"""), {"token": str(uuid.uuid4())})
     if dialect == "postgresql":
+        # The first write locks the singleton until the transaction ends. Rewriting
+        # it again for every statement creates an unvacuumable chain of versions
+        # during a large atomic import. Store the full transaction ID together
+        # with the database incarnation, so a restore cannot reuse a writer ID.
+        # Avoid taking a DDL lock at every startup, especially during an import.
+        if "last_writer" not in {c["name"] for c in inspect(connection).get_columns("intelligence_generation")}:
+            connection.execute(text("ALTER TABLE intelligence_generation ADD COLUMN IF NOT EXISTS last_writer text"))
         connection.execute(text("""CREATE OR REPLACE FUNCTION cats_intelligence_generation_touch()
-        RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-          UPDATE intelligence_generation SET token = gen_random_uuid()::text WHERE id = 1;
-          IF NOT FOUND THEN RAISE EXCEPTION 'intelligence generation missing'; END IF;
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+          writer text := pg_current_xact_id()::text || '/' ||
+              pg_relation_filenode('intelligence_generation'::regclass)::text || '/' ||
+              extract(epoch FROM pg_postmaster_start_time())::text;
+        BEGIN
+          UPDATE intelligence_generation SET token = gen_random_uuid()::text, last_writer = writer
+            WHERE id = 1 AND last_writer IS DISTINCT FROM writer;
+          IF NOT FOUND AND NOT EXISTS (SELECT 1 FROM intelligence_generation WHERE id = 1 AND last_writer = writer)
+            THEN RAISE EXCEPTION 'intelligence generation missing';
+          END IF;
           RETURN NULL;
         END $$"""))
     for name in sorted((database.INTELLIGENCE_TABLE_NAMES - {"intelligence_generation"}) & names):

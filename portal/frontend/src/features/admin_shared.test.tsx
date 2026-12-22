@@ -10,7 +10,7 @@ it('groups administration destinations and keeps every permission check', () => 
   expect(within(nav).getAllByRole('group').map(group => group.getAttribute('aria-label'))).toEqual(['Access', 'Platform', 'Policy', 'Delivery']);
   expect(within(nav).getByRole('link', {name: 'Vulnerability Policy'})).toHaveAttribute('aria-current', 'page');
   expect(within(nav).getByRole('link', {name: 'Vulnerability Policy'})).toHaveAttribute('href', '/admin/compliance?group_id=4');
-  expect(within(nav).getByRole('link', {name: 'Release Destinations'})).toHaveAttribute('href', '/admin/approved-release-destinations');
+  expect(within(nav).getByRole('link', {name: 'OCI Registry'})).toHaveAttribute('href', '/admin/approved-release-destinations');
   unmount();
   // Only audit permission: General Policy alone, no empty sections.
   render(<AdminTabs data={{can: {'audit.view': {'*': true}}}} selected="general"/>);

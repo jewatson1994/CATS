@@ -123,6 +123,9 @@ def cleanup_remediation_artifacts(db, root: Path, *, now=None, policy=None):
         published = str(row.delivery_status).lower() in {"published", "delivered"}
         expired = age >= (policy.published_days if published else policy.days)
         entries.append((not expired, not published, stamp, row, size, files, folders))
+    from .storage_policy import enabled
+    if enabled():
+        entries.clear()  # The central worker owns expiry. Admission still enforces the quota.
     for not_expired, _, _, row, size, files, folders in sorted(entries, key=lambda item: item[:3]):
         if not_expired and result["retained_bytes"] <= policy.max_bytes:
             continue

@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.dialects import postgresql
 import pytest
 
-from portal.app.database import Base
-from portal.app.findings_sql import get_raw_finding_page
-from portal.app.models import Finding, FindingObservation, ExceptionRecord, PolicyFinding, Service
+from app.database import Base
+from app.findings_sql import get_raw_finding_page
+from app.models import Finding, FindingObservation, ExceptionRecord, PolicyFinding, Service
 
 
 NOW = datetime(2026, 10, 2, tzinfo=timezone.utc)
@@ -39,6 +39,9 @@ def test_actual_raw_page_statements_compile_for_sqlite_and_postgresql():
 
 
 def database():
+    # Register the VEX and publisher tables used by the lazy findings predicates.
+    from app import native_vex
+
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     db = Session(engine)

@@ -37,13 +37,15 @@ class ServiceOCIDestination(Base):
 def validate_destination(data):
     name = str(data.get("name", "")).strip()
     endpoint = str(data.get("endpoint", "")).strip().rstrip("/")
-    parsed = urlsplit(endpoint)
     try:
+        parsed = urlsplit(endpoint)
         port = parsed.port
     except ValueError:
         raise HTTPException(422, "Invalid OCI endpoint") from None
     if (not name or len(name) > 160 or len(endpoint) > 500 or parsed.scheme != "https" or not parsed.hostname
-            or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+            or parsed.username is not None or parsed.path or "?" in endpoint or "#" in endpoint
+            or port == 0 or parsed.netloc.endswith(":") or not endpoint.isprintable()
+            or any(char.isspace() for char in endpoint)
             or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", parsed.hostname)):
         raise HTTPException(422, "Use a named, credential-free HTTPS registry endpoint")
     namespace = str(data.get("namespace", "")).strip().strip("/")

@@ -328,8 +328,11 @@ def test_complete_scan_imports_real_evidence_and_requests_cyber_review(db, monke
     service = db.get(Service, original.service_id)
     monkeypatch.setattr(lifecycle, '_actor', lambda *args: (actor, service))
     monkeypatch.setattr(main, 'PUBLIC_JOB_ROOT', tmp_path)
-    monkeypatch.setattr(main, 'PUBLIC_JOBS', {'complete-real': {'status':'complete', 'owner_user_id':1,
-        'ingest_service_id':'one', 'ingest_service_version':'1.0', 'ingest_scope':'service'}})
+    from sqlalchemy.orm import sessionmaker
+    from app import scan_coordination
+    monkeypatch.setattr(scan_coordination, 'SessionLocal', sessionmaker(bind=db.get_bind()))
+    main.PUBLIC_JOBS['complete-real'] = {'status':'complete', 'owner_user_id':1,
+        'ingest_service_id':'one', 'ingest_service_version':'1.0', 'ingest_scope':'service'}
     monkeypatch.setattr(approvals, 'root', lambda: tmp_path / 'approvals')
     monkeypatch.setattr(approvals, 'record_audit', lambda *args, **kwargs: None)
     def export(output, *args):

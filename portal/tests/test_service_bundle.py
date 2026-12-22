@@ -81,7 +81,11 @@ def test_bundle_transaction_rolls_back(monkeypatch):
         if len(calls) == 2:
             raise RuntimeError("test rollback")
     monkeypatch.setattr(service_transfer, "import_phase", failing)
-    with pytest.raises(RuntimeError, match="test rollback"):
-        client.post(f"/exchange/bundles/confirm/{token}", data={"csrf_token": csrf(client), "confirm": "true", "owning_group_id": owner_id})
+    failure = client.post(f"/exchange/bundles/confirm/{token}", data={
+        "csrf_token": csrf(client), "confirm": "true", "owning_group_id": owner_id})
+    assert len(calls) == 2
+    assert failure.status_code == 500
+    assert failure.headers["x-correlation-id"]
+    assert "test rollback" not in failure.text
     with SessionLocal() as db:
         assert db.scalar(select(Service).where(Service.service_key == "rollback-service")) is None

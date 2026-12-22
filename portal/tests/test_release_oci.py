@@ -64,7 +64,7 @@ def tls_registry(tmp_path):
     subject_digest = oci._digest(subject_bytes)
     state = SimpleNamespace(blobs={}, manifests={subject_digest: subject_bytes}, tags={}, referrers=True,
                             reject_subject=False, corrupt_blob=False, requests=[], bearer=False,
-                            token_realm=None, token_scope="repository:approved/release:pull,push",
+                            challenge=None, token_realm=None, token_scope="repository:approved/release:pull,push",
                             upload_location=None, corrupt_manifest=False,
                             fail_manifest=False, auth=auth, subject_digest=subject_digest,
                             redirects={}, same_origin_redirect=None, blob_redirect=False,
@@ -110,7 +110,9 @@ def tls_registry(tmp_path):
             required = "Bearer isolated-token" if state.bearer else auth
             if authorization != required:
                 realm = state.token_realm or state.base + "/token"
-                self.respond(401, WWW_Authenticate=f'Bearer realm="{realm}",service="test",scope="repository:unrelated:push"')
+                challenge = (state.challenge if state.challenge is not None else
+                             f'Bearer realm="{realm}",service="test",scope="repository:unrelated:push"')
+                self.respond(401, WWW_Authenticate=challenge)
                 return
             if "/blobs/uploads/" in path:
                 if self.command == "POST":
@@ -288,6 +290,17 @@ def test_compatibility_tag_is_deterministic_and_revisions_coexist(registry, file
     assert revised["revision"] != result["revision"]
     assert len(registry.tags) == 2
     assert oci.verify_documentation(result["reference"], registry.subject, registry.env)["status"] == "verified"
+
+
+@pytest.mark.parametrize("challenge", ['Basic realm="secret-realm"', 'Digest realm="secret-realm"', ""])
+def test_unsupported_authentication_challenge_preserves_only_http_status(registry, challenge):
+    registry.challenge = challenge
+    client = oci._Client(registry.host, "approved/release", {"SSL_CERT_FILE": registry.env["SSL_CERT_FILE"]})
+    with pytest.raises(oci._RegistryError) as caught:
+        client.manifest(registry.subject_digest)
+    assert caught.value.status == 401
+    assert "secret-realm" not in str(caught.value)
+    assert len(registry.requests) == 1
 
 
 def test_bearer_authentication_uses_only_approved_repository_scope(registry, files):

@@ -14,7 +14,9 @@ def completed_export(client, url, **kwargs):
         return response
     identifier = response.json()["job_id"]
     with TemporaryDirectory(prefix="cats-export-test-") as root:
-        with patch.dict(os.environ, {"CATS_EXPORT_JOB_ROOT": root}):
+        # Restoring the entire process environment with patch.dict drops
+        # empty Windows variables, including Git configuration values.
+        with patch.object(os, "environ", {**os.environ, "CATS_EXPORT_JOB_ROOT": root}):
             job = claim(("export",), "export-regression", SessionLocal)
             assert job and job.id == identifier
             execute(job, generate, SessionLocal)

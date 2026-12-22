@@ -146,7 +146,7 @@ def test_raw_helm_transport_and_existing_output_preserved(tmp_path):
     build_helm_archive(output, sources, ['second.yaml', 'first.yaml'], service={'id': 'app', 'version': '1.0.0'})
     prepared = prepare_helm_archive(output, tmp_path / 'extracted', file_digest(output))
     assert prepared['manifest']['validationType'] == 'helm-chart'
-    assert [p.rsplit('\\', 1)[-1] for p in prepared['values_files']] == ['second.yaml', 'first.yaml']
+    assert [Path(p).name for p in prepared['values_files']] == ['second.yaml', 'first.yaml']
     digest = file_digest(output)
     with pytest.raises(ValueError, match='already exists'):
         build_helm_archive(output, sources)

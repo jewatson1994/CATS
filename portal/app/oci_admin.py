@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -76,10 +76,14 @@ def _origins(data, key, previous):
         raise HTTPException(422, f'{key} must be a list of HTTPS origins')
     result = []
     for value in values:
-        if not isinstance(value, str):
+        if (not isinstance(value, str) or not value.isprintable() or any(char.isspace() for char in value)
+                or any(char in value for char in "?#\\")):
             raise HTTPException(422, f'Invalid {key}')
         # Token realms may include a path; redirects are origin-only.
-        parsed = urlsplit(value)
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            raise HTTPException(422, f'Invalid {key}') from None
         origin = f'{parsed.scheme}://{parsed.netloc}'
         validate_destination({'name': 'Origin', 'endpoint': origin})
         if parsed.query or parsed.fragment or (key == 'redirect_origins' and parsed.path not in ('', '/')):
@@ -141,6 +145,55 @@ def _save_repository(db, row, data):
     row.upstream_id = upstream_id
     row.service_id = service_id
     row.policy = policy
+
+
+def configure_release_pulls(db, auth, destination, settings):
+    """Create or reuse an explicit project route inside the destination transaction."""
+    if not isinstance(settings, dict) or set(settings) - {'project', 'upstream_id', 'upstream'}:
+        raise HTTPException(422, 'Invalid release pull configuration')
+    namespace = destination.namespace or 'cyber-approved'
+    project = settings.get('project', namespace)
+    if not is_project_pattern(namespace + '/*') or not isinstance(project, str) or not is_project_pattern(project + '/*'):
+        raise HTTPException(422, 'Use one project name on each side. For nested namespaces, save just the destination and add an exact mapping.')
+    if ('upstream_id' in settings) == ('upstream' in settings):
+        raise HTTPException(422, 'Choose an existing upstream or configure a new one')
+    if 'upstream_id' in settings:
+        identity = settings['upstream_id']
+        upstream = db.get(OCIUpstream, identity) if type(identity) is int and 0 < identity <= 2147483647 else None
+        if not upstream or not upstream.enabled or upstream.endpoint.lower() != destination.endpoint.lower():
+            raise HTTPException(422, 'Choose an enabled upstream at the destination endpoint')
+    else:
+        data = settings['upstream']
+        if not isinstance(data, dict) or set(data) - {'name', 'username', 'password', 'token_realms', 'redirect_origins'}:
+            raise HTTPException(422, 'Invalid upstream details')
+        name = _name(data.get('name', destination.name), 160)
+        if db.scalar(select(OCIUpstream.id).where(OCIUpstream.name == name)) is not None:
+            raise HTTPException(409, 'Upstream name already in use. Select an existing upstream or choose a different name.')
+        credentials = [data.get(key, '') for key in ('username', 'password')]
+        if any(not isinstance(value, str) or (value and not value.strip()) for value in credentials) or (
+                bool(credentials[0]) != bool(credentials[1])):
+            raise HTTPException(422, 'Provide both a pull username and password or leave both blank')
+        upstream = OCIUpstream(enabled=True)
+        _save_upstream(upstream, {**data, 'name': name, 'endpoint': destination.endpoint, 'ca_pem': destination.ca_pem})
+        db.add(upstream)
+        db.flush()
+        record_audit(db, auth, 'oci.configuration.save', 'upstreams', upstream.id)
+
+    public_name, upstream_name = project + '/*', namespace + '/*'
+    mapping = db.scalar(select(OCIRepository).where(OCIRepository.public_repository == public_name))
+    if mapping:
+        # Never retarget an existing grant or silently re-enable a disabled route.
+        if (not mapping.enabled or mapping.suspended or mapping.service_id is not None
+                or mapping.upstream_id != upstream.id or mapping.upstream_repository != upstream_name):
+            raise HTTPException(409, 'That pull project is already mapped or disabled. Choose another project or review the existing mapping.')
+    else:
+        mapping = OCIRepository(enabled=True)
+        _save_repository(db, mapping, {'public_repository': public_name, 'upstream_repository': upstream_name,
+                                       'upstream_id': upstream.id})
+        db.add(mapping)
+        db.flush()
+        record_audit(db, auth, 'oci.configuration.save', 'repositories', mapping.id)
+    return {'upstream_id': upstream.id, 'repository_id': mapping.id, 'pull_repository': service_repository(public_name)}
 
 
 def _save_principal(db, row, data):
@@ -264,7 +317,9 @@ async def save(kind, identity, request, db, auth):
 
 
 @router.post('/{kind}')
-async def create(kind: str, request: Request, db: Session = Depends(get_db), auth: AuthContext = Depends(admin)):
+async def create(kind: str, request: Request, response: Response, db: Session = Depends(get_db), auth: AuthContext = Depends(admin)):
+    if kind == 'principals':
+        response.headers['Cache-Control'] = 'no-store'
     return await save(kind, None, request, db, auth)
 
 
@@ -292,8 +347,9 @@ def delete(kind: str, identity: int, request: Request, db: Session = Depends(get
 
 
 @router.post('/principals/{identity}/rotate')
-def rotate(identity: int, request: Request, db: Session = Depends(get_db), auth: AuthContext = Depends(admin)):
+def rotate(identity: int, request: Request, response: Response, db: Session = Depends(get_db), auth: AuthContext = Depends(admin)):
     _csrf(request, auth)
+    response.headers['Cache-Control'] = 'no-store'
     row = _row(db, 'principals', identity)
     secret = secrets.token_urlsafe(32)
     row.secret_hash = hashlib.sha256(secret.encode()).hexdigest()

@@ -105,6 +105,8 @@ def test_files_only_uses_exact_mode_allowlist_and_never_docker(tmp_path, source_
     manifest = bundle.export_bundle(output, mode, "cats:release", files_only=True, root=source_tree)
     actual = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
     assert actual == set(bundle.source_files(mode)) | {"manifest.json", "INGRESS.txt"}
+    for guide in ("docs/storage-retention.md", "docs/storage-archive.md"):
+        assert (guide in actual) == (mode == "main")
     assert set(manifest["files"]) == actual - {"manifest.json"}
     assert manifest["mode"] == mode and manifest["schema_version"] == 1
     assert manifest["files_only"] and manifest["platform"] is None
@@ -384,7 +386,31 @@ def test_runtime_inventory_covers_actual_template_bind_mounts(mode):
                 expected.add((source, "/" + target.split(":", 1)[0]))
     actual = {(item["source"], item["target"]) for item in bundle.runtime_bind_inventory(template)}
     assert actual == expected
-    assert len(actual) == (8 if mode == "main" else 2)
+    assert len(actual) == (11 if mode == "main" else 3)
+    assert any(target == "/run/cats-log-input" for _, target in actual)
+    archive_mounts = {(source, target) for source, target in actual if source.startswith("${CATS_ARCHIVE_")}
+    assert archive_mounts == ({
+        ("${CATS_ARCHIVE_SOURCE:-storage_archive}", "/data/archive"),
+        ("${CATS_ARCHIVE_STAGING:-storage_staging}", "/data/archive-staging"),
+    } if mode == "main" else set())
+
+
+def test_inventory_decodes_quoted_bind_paths_and_excludes_literal_named_volumes():
+    template = """
+    volumes:
+      - type: bind
+        source: '/srv/operator''s archives'
+        target: "/data/archive"  # mounted backup
+      - "/srv/temp files:/data/archive-staging:rw"
+      - './input:/app/input:ro'
+      - storage_archive:/data/not-a-bind
+      - "storage_staging:/data/not-a-bind-either"
+    """
+    assert bundle.runtime_bind_inventory(template) == [
+        {"source": "./input", "target": "/app/input"},
+        {"source": "/srv/operator's archives", "target": "/data/archive"},
+        {"source": "/srv/temp files", "target": "/data/archive-staging"},
+    ]
 
 
 def test_main_ingress_reports_public_node_setting_and_exact_template_default():
@@ -395,6 +421,8 @@ def test_main_ingress_reports_public_node_setting_and_exact_template_default():
     instruction, = [item for item in ingress["optional_feature_inputs"] if item.startswith("Deployment Validation only:")]
     assert "CATS_KIND_NODE_IMAGE" in instruction
     assert "template default: " + node in instruction
+    archives, = [item for item in ingress["optional_feature_inputs"] if "CATS_ARCHIVE_SOURCE" in item]
+    assert "CATS_ARCHIVE_STAGING" in archives and "named volumes" in archives
     assert any("/opt/cats/certs/portal" in item for item in ingress["operator_provided"])
     assert any("/opt/cats/certs/oci-proxy" in item for item in ingress["operator_provided"])
 

@@ -20,3 +20,32 @@ def stub_packaged_intelligence_startup(monkeypatch):
     # their explicitly imported real installer with signed temporary packages.
     import app.embedded_intelligence as embedded
     monkeypatch.setattr(embedded, 'install_package', lambda *args, **kwargs: 'test_startup_stub')
+
+
+@pytest.fixture
+def scanner_process(monkeypatch, tmp_path):
+    """Model an exited runner without signaling any real process group."""
+    import signal
+    from app import scan_worker
+
+    for tool, relative in (("GRYPE", "6/vulnerability.db"), ("TRIVY", "db/trivy.db")):
+        source = tmp_path / tool
+        (source / relative).parent.mkdir(parents=True)
+        (source / relative).write_bytes(b"test intelligence")
+        monkeypatch.setenv(f"CATS_SCAN_{tool}_SOURCE", str(source))
+
+    class ExitedScanner:
+        pid = 12345
+        returncode = 0
+        stopped = False
+
+        def poll(self):
+            return self.returncode
+
+    if os.name != "nt":
+        def stop_group(pid, sig):
+            assert pid == ExitedScanner.pid and sig == signal.SIGKILL
+            ExitedScanner.stopped = True
+
+        monkeypatch.setattr(scan_worker.os, "killpg", stop_group)
+    return ExitedScanner

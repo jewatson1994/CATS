@@ -36,6 +36,16 @@ def document_variant(env, receipt, *, remove=None, changed_manifest=None):
     return host + '/' + repository + '@' + digest
 
 
+def test_sqlite_decision_time_round_trips_through_signed_release(environment):
+    # SQLite returns UTC DateTime columns without their timezone information.
+    decided_at = environment.approval.decided_at
+    environment.approval.decided_at = decided_at.replace(tzinfo=None)
+    receipt = publish(environment, [])
+    result = fetch(environment, receipt)
+    assert result['verified'] and result['complete']
+    assert result['manifest']['approval']['decided_at'] == decided_at.isoformat()
+
+
 def test_complete_mirror_uses_local_host_and_preserves_evidence(environment):
     receipt = publish(environment, [])
     for (host, repository), store in list(environment.stores.items()):

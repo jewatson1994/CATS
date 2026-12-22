@@ -626,7 +626,7 @@ def test_scan_and_sbom_are_separate_workspaces_with_multi_format_generation(monk
     assert "Select at least one SBOM format" in missing_format.text
 
 
-def test_sbom_worker_passes_one_inventory_configuration_to_runner(monkeypatch, tmp_path):
+def test_sbom_worker_passes_one_inventory_configuration_to_runner(monkeypatch, tmp_path, scanner_process):
     from app import scan_worker
     from app.scan_artifacts import pack, unpack, digest
 
@@ -641,13 +641,11 @@ def test_sbom_worker_passes_one_inventory_configuration_to_runner(monkeypatch, t
     archive = tmp_path / "input.tar"
     pack(inputs, archive, {"job_id": job_id})
 
-    class CompletedProcess:
-        returncode = 0
+    class CompletedProcess(scanner_process):
         def __init__(self, arguments, **kwargs):
             captured["environment"] = kwargs["env"]
             output = Path(arguments[-1])
             (output / "scan-summary.json").write_text(json.dumps({"status": "complete", "sboms": 1, "reports": 3}), encoding="utf-8")
-        def poll(self): return 0
 
     class Response:
         def __enter__(self): return self
@@ -670,6 +668,8 @@ def test_sbom_worker_passes_one_inventory_configuration_to_runner(monkeypatch, t
         "job": {"job_kind": "sbom", "credential_policy": "public",
                 "sbom_formats": ["cyclonedx-json", "cyclonedx-xml", "spdx-json"],
                 "cyclonedx_spec_version": "1.6"}}, None)
+    if os.name != "nt":
+        assert scanner_process.stopped
     assert captured["environment"]["CATS_JOB_MODE"] == "sbom"
     assert captured["environment"]["SBOM_FORMATS"] == "cyclonedx-json,cyclonedx-xml,spdx-json"
     assert captured["environment"]["SBOM_CYCLONEDX_SPEC_VERSION"] == "1.6"
@@ -2358,6 +2358,8 @@ def test_archive_requires_request_and_separate_approval():
     admin = new_client(); ingest(admin)
     requested = admin.post("/services/payments-service/archive", data={"csrf_token": csrf(admin), "reason": "Retired"}, follow_redirects=False)
     assert requested.status_code == 303
+    findings = "/services/payments-service?findings=true&findings_view=raw"
+    assert page_data(admin.get(findings))["view"]["archive"] is False
     with SessionLocal() as db:
         workflow_id = db.scalar(select(WorkflowRequest.id))
     assert admin.post(f"/requests/{workflow_id}/review", data={"csrf_token": csrf(admin), "decision": "approved"}).status_code == 409
@@ -2365,6 +2367,8 @@ def test_archive_requires_request_and_separate_approval():
     cyber = new_client("cyber")
     assert cyber.post(f"/requests/{workflow_id}/review", data={"csrf_token": csrf(cyber), "decision": "approved"}, follow_redirects=False).status_code == 303
     assert "Payments Service" in [view["service"]["name"] for view in page_data(cyber.get("/?archived=true"))["views"]]
+    assert page_data(admin.get(findings))["view"]["archive"] is True
+    assert page_data(admin.get("/services/payments-service"))["view"]["archive"] is True
 
 
 def test_admin_can_create_account_custom_role_and_assignment():

@@ -43,7 +43,13 @@ def error_response(request, error, *, status, detail, context=None, headers=None
     if not isinstance(summary, str):
         summary = None
     item = request_diagnostic(request, error, status=status, summary=summary, context=context)
-    return JSONResponse({"detail": safe, "diagnostic": public_diagnostic(item)}, status_code=status,
+    public = public_diagnostic(item)
+    if (status == 422 and request.scope.get("path") == "/api/public/compose/files"
+            and public.get("code") == "CAT-VALIDATION-001" and isinstance(safe, str)):
+        # Keep the public inspection response bounded. The specific correction
+        # is already in detail and the complete diagnostic remains on the server.
+        public.update(summary="Invalid input", resolution=["Edit and retry."])
+    return JSONResponse({"detail": safe, "diagnostic": public}, status_code=status,
         headers={**(headers or {}), "X-Correlation-ID": item["correlation_id"], "Cache-Control": "private, no-store"})
 
 

@@ -180,10 +180,16 @@ def _copy_action_tree(source: Path, target: Path):
     with os.scandir(source) as entries:
         for entry in entries:
             destination = target / entry.name
-            if entry.is_dir(follow_symlinks=False):
+            if entry.is_symlink():
+                # copy2 still stats the target before copying a link. An image's
+                # /dev/stdout link can then resolve to the broker's own pipe.
+                os.symlink(os.readlink(entry.path), destination)
+            elif entry.is_dir(follow_symlinks=False):
                 _copy_action_tree(Path(entry.path), destination)
-            else:
+            elif entry.is_file(follow_symlinks=False):
                 shutil.copy2(entry.path, destination, follow_symlinks=False)
+            else:
+                raise RendererError("Unsupported scanner input file type", reason="invalid_scanner_input")
     shutil.copystat(source, target)
 
 

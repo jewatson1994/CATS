@@ -1,4 +1,5 @@
-import {useEffect, useState, type FormEvent} from 'react';
+import {useCallback, useEffect, useRef, useState, type FormEvent} from 'react';
+import {MachinePasswordDialog} from './MachinePasswordDialog';
 import {requestJson, type PageData} from '../api';
 import {useReplica} from '../operatingMode';
 type Row = Record<string, any>;
@@ -23,29 +24,43 @@ function RepositoryFields({row, upstreams, services}: {row: Row; upstreams: Row[
   </>;
 }
 
-export function OCIDistribution({data}: {data: PageData}) {
+export function OCIDistribution({data, onUpstreams, revision = 0}: {
+  data: PageData; onUpstreams?: (rows: Row[]) => void; revision?: number;
+}) {
   const replica = useReplica();
   const [rows, setRows] = useState<Record<Kind, Row[]>>({upstreams: [], repositories: [], principals: []});
   const [status, setStatus] = useState<Row>({}), [error, setError] = useState(''), [notice, setNotice] = useState('');
-  const [editing, setEditing] = useState<{kind: Kind; row: Row} | null>(null), [busy, setBusy] = useState(false), [secret, setSecret] = useState('');
-  async function refresh() {
+  const [editing, setEditing] = useState<{kind: Kind; row: Row} | null>(null), [busy, setBusy] = useState(false);
+  const [credential, setCredential] = useState<{username: string; password: string} | null>(null);
+  const addAccount = useRef<HTMLButtonElement>(null), restoreFocus = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!busy && !credential && restoreFocus.current) {
+      restoreFocus.current.focus();
+      restoreFocus.current = null;
+    }
+  }, [busy, credential]);
+  const refresh = useCallback(async () => {
     try {const [upstreams, repositories, principals, overview] = await Promise.all([
       requestJson<Row[]>('/api/oci/upstreams'), requestJson<Row[]>('/api/oci/repositories'), requestJson<Row[]>('/api/oci/principals'), requestJson<Row>('/api/oci/status/overview')]);
+      onUpstreams?.(Array.isArray(upstreams) ? upstreams : []);
       setRows({upstreams: Array.isArray(upstreams) ? upstreams : [], repositories: Array.isArray(repositories) ? repositories : [], principals: Array.isArray(principals) ? principals : []}); setStatus(overview || {});
     } catch (e) {setError(e instanceof Error ? e.message : 'Could not load distribution settings.');}
-  }
-  useEffect(() => {void refresh();}, []);
-  async function action(path: string, method: string, body: Row = {}) {
+  }, [onUpstreams]);
+  useEffect(() => {void refresh();}, [refresh, revision]);
+  async function action(path: string, method: string, body: Row = {}, trigger?: HTMLButtonElement) {
     const testMapping = body.reference && rows.repositories.find(row => path === `repositories/${row.id}/test`);
     if (testMapping && isProjectMapping(testMapping.public_repository)) {
       const repository = window.prompt(`Service pull repository, for example ${testMapping.public_repository.split('/')[0]}/42/image`);
       if (!repository) return false;
       body = {...body, repository};
     }
-    setBusy(true); setError(''); setNotice(''); setSecret('');
+    setBusy(true); setError(''); setNotice('');
     try {const result = await requestJson<Row>('/api/oci/' + path, {method, headers: {'Content-Type': 'application/json', 'X-CSRF-Token': data.csrf_token || ''}, ...(method !== 'DELETE' ? {body: JSON.stringify(body)} : {})});
-      if (result.secret) setSecret(result.secret);
-      setNotice(result.message || 'Distribution settings saved.'); await refresh(); return true;
+      if (result.secret) {
+        restoreFocus.current = trigger || addAccount.current;
+        setCredential({username: result.name || body.name, password: result.secret});
+      } else setNotice(result.message || 'Distribution settings saved.');
+      await refresh(); return true;
     } catch (e) {setError(e instanceof Error ? e.message : 'Request failed.'); return false;} finally {setBusy(false);}
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -70,15 +85,15 @@ export function OCIDistribution({data}: {data: PageData}) {
     <p>{replica ? 'The service ID in each pull selects an active imported service. Its owning group chooses approved releases, compliance rules, or both. Imported content must retain verified publisher evidence.' : 'The service ID in each pull selects an active CATS service. Its owning group chooses approved releases, compliance rules, or both in General Policy. Approval-only mode preserves the Cyber decision when compliance changes.'}</p>
     <p>{status.available_repositories ?? '—'} available mappings · {status.active_principals ?? '—'} active machine accounts. {status.proxy_health}</p>
     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-    {secret && <div role="status"><p>Save this machine password now. It is shown once; use the machine account name as the registry login username.</p><code>{secret}</code><button type="button" onClick={() => setSecret('')}>Dismiss password</button></div>}
+    {credential && <MachinePasswordDialog {...credential} dismiss={() => setCredential(null)}/>}
     {(['upstreams', 'repositories', 'principals'] as Kind[]).map(kind => <section key={kind}><h3>{kind === 'upstreams' ? 'Upstream registries' : kind === 'repositories' ? 'Repository mappings' : 'Machine accounts'}</h3>
       <div className="table-wrap"><table><thead><tr><th>Name</th><th>Configuration</th><th>Status</th><th>Actions</th></tr></thead><tbody>{rows[kind].map(row => <tr key={row.id}>
         <td>{row.name || row.pull_repository || row.public_repository}</td><td>{kind === 'upstreams' ? row.endpoint : kind === 'repositories' ? `${row.upstream_repository} · ${isProjectMapping(row.public_repository) ? 'Service ID required in pull path' : 'Service ' + row.service_id}` : `${row.repository_ids.length} mapping grants · expires ${row.expires_at}`}</td>
         <td>{row.suspended ? 'Suspended' : row.enabled ? 'Enabled' : 'Disabled'}</td><td><button disabled={busy} type="button" onClick={() => setEditing({kind, row})}>Edit</button>
-        {kind === 'principals' && <button disabled={busy} type="button" onClick={() => {if (window.confirm('Replace this machine password? The current password will stop working immediately.')) void action(`principals/${row.id}/rotate`, 'POST');}}>Rotate password</button>}
+        {kind === 'principals' && <button disabled={busy} type="button" onClick={event => {if (window.confirm('Replace this machine password? The current password will stop working immediately.')) void action(`principals/${row.id}/rotate`, 'POST', {}, event.currentTarget);}}>Rotate password</button>}
         <button disabled={busy} type="button" onClick={() => {if (window.confirm(kind === 'repositories' ? 'Disable this mapping and remove machine grants?' : 'Delete this configuration?')) void action(`${kind}/${row.id}`, 'DELETE');}}>{kind === 'repositories' ? 'Disable and revoke grants' : 'Delete'}</button>
         {kind === 'repositories' && <button disabled={busy} type="button" onClick={() => {const reference = window.prompt('Manifest tag or digest to test (does not grant distribution approval)', 'latest'); if (reference) void action(`repositories/${row.id}/test`, 'POST', {reference});}}>Test connection</button>}</td></tr>)}{!rows[kind].length && <tr><td colSpan={4} className="empty table-empty">None configured yet.</td></tr>}</tbody></table></div>
-      <button type="button" disabled={busy} onClick={() => setEditing({kind, row: {}})}>Add {kind === 'principals' ? 'machine account' : kind === 'repositories' ? 'mapping' : 'upstream'}</button></section>)}
+      <button type="button" ref={kind === 'principals' ? addAccount : undefined} disabled={busy} onClick={() => setEditing({kind, row: {}})}>Add {kind === 'principals' ? 'machine account' : kind === 'repositories' ? 'mapping' : 'upstream'}</button></section>)}
     {editing && <form className="approval-form" key={editing.kind + (editing.row.id || 'new')} onSubmit={submit}><h3>{editing.row.id ? 'Edit' : 'Add'} {editing.kind}</h3>
       {editing.kind === 'upstreams' && <><label>Name<input name="name" required defaultValue={editing.row.name}/></label><label>HTTPS registry endpoint<input name="endpoint" type="url" required defaultValue={editing.row.endpoint}/></label><label>Username<input name="username" autoComplete="off"/></label><label>Password<input name="password" type="password" autoComplete="new-password"/></label><label>Additional CA certificates (PEM, optional)<textarea name="ca_pem"/></label><p>Connections use system roots and the trusted CA certificates configured in CATS. Additional certificates apply only to this registry. Leave credentials and additional CA blank to retain existing settings.</p>{['token_realms', 'redirect_origins'].map(key => <label key={key}>{key === 'token_realms' ? 'Allowed HTTPS token realms (one per line)' : 'Allowed HTTPS redirect origins (one per line)'}<textarea name={key} defaultValue={(editing.row[key] || []).join('\n')}/></label>)}</>}
       {editing.kind === 'repositories' && <RepositoryFields row={editing.row} upstreams={rows.upstreams} services={status.services || []}/>}

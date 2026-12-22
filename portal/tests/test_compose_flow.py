@@ -66,7 +66,7 @@ def compose_bundle():
 
 
 @pytest.fixture
-def compose_http(database, monkeypatch, tmp_path):
+def compose_http(database, monkeypatch, tmp_path, scanner_process):
     monkeypatch.setattr(main, "SessionLocal", database)
     monkeypatch.setattr(scan_protocol, "SessionLocal", database)
     monkeypatch.setattr(main, "PUBLIC_JOB_ROOT", tmp_path / "portal")
@@ -97,8 +97,7 @@ def compose_http(database, monkeypatch, tmp_path):
     calls = []
     submissions = []
 
-    class ScannerStandIn:
-        returncode = 0
+    class ScannerStandIn(scanner_process):
         def __init__(self, command, **kwargs):
             inputs, output = Path(command[-2]), Path(command[-1])
             artifacts = {str(p.relative_to(inputs)): p.read_bytes() for p in inputs.rglob("*") if p.is_file()}
@@ -116,7 +115,6 @@ def compose_http(database, monkeypatch, tmp_path):
                               "package": "openssl", "fixed_version": "9.9",
                               "evidence": {"description": "Scanner stand-in evidence"}}]}
             (output / "portal-result.json").write_text(json.dumps(result), encoding="utf-8")
-        def poll(self): return 0
 
     monkeypatch.setattr(scan_worker.subprocess, "Popen", ScannerStandIn)
     # No extra subprocess is needed to interpret submitted Compose files.

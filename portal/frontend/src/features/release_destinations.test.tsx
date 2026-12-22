@@ -84,6 +84,7 @@ it.each(['release', 'revocation'])('retries only the additional %s delivery and 
   vi.mocked(requestJson).mockImplementation(async (url, options) => {
     if (url.endsWith('/revision')) throw new ApiError('No governed revision', 404);
     if (options?.method === 'POST') return {...row, additional_deliveries: [{kind, status: 'queued', can_retry: false}]};
+    if (url.includes('/publication-status?')) return {items: [{...row, additional_deliveries: [{kind, status: 'queued'}]}]};
     return row;
   });
   render(<ReleaseDetail data={data} id="15"/>);

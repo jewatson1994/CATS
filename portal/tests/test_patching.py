@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -69,16 +71,20 @@ def grype_report(ids: list[tuple[str, str, list[str]]]) -> dict:
     }
 
 
-def make_image_tar(path: Path, *, oci: bool = False) -> None:
+def make_image_tar(path: Path, *, oci: bool = False, layers: tuple[bytes, ...] = ()) -> None:
     with tarfile.open(path, "w") as bundle:
         if oci:
             manifest_blob = b'{"schemaVersion":2,"config":{},"layers":[]}'
-            digest = __import__("hashlib").sha256(manifest_blob).hexdigest()
+            digest = hashlib.sha256(manifest_blob).hexdigest()
             files = {
                 "oci-layout": b'{"imageLayoutVersion":"1.0.0"}',
                 "index.json": json.dumps({"schemaVersion": 2, "manifests": [{"digest": f"sha256:{digest}"}]}).encode(),
                 f"blobs/sha256/{digest}": manifest_blob,
             }
+        elif layers:
+            blobs = {f"blobs/sha256/{hashlib.sha256(data).hexdigest()}": data for data in layers}
+            manifest = [{"Config": "config.json", "RepoTags": ["test:latest"], "Layers": list(blobs)}]
+            files = {"config.json": b"{}", "manifest.json": json.dumps(manifest).encode(), **blobs}
         else:
             files = {
                 "manifest.json": b'[{"Config":"config.json","RepoTags":["test:latest"],"Layers":["layer/layer.tar"]}]',
@@ -95,6 +101,43 @@ def _empty_layer_tar() -> bytes:
     with tarfile.open(fileobj=output, mode="w"):
         pass
     return output.getvalue()
+
+
+def test_docker_save_accepts_mixed_gzip_and_plain_layers(tmp_path: Path):
+    image = tmp_path / "docker.tar"
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as layer:
+        payload = b"a" * (2 * 1024 * 1024)
+        info = tarfile.TarInfo("opt/fixture")
+        info.size = len(payload)
+        layer.addfile(info, io.BytesIO(payload))
+    make_image_tar(image, layers=(gzip.compress(raw.getvalue()), _empty_layer_tar()))
+    assert validate_image_archive(image) == "docker"
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_docker_layer_probe_bounds_extended_headers(tmp_path: Path, compressed: bool):
+    image = tmp_path / "docker.tar"
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as layer:
+        info = tarfile.TarInfo("opt/fixture")
+        info.pax_headers = {"comment": "a" * (2 * 1024 * 1024)}
+        layer.addfile(info)
+    data = raw.getvalue()
+    make_image_tar(image, layers=(gzip.compress(data) if compressed else data,))
+    with pytest.raises(ValueError, match="layer is not a valid tar"):
+        validate_image_archive(image)
+
+
+@pytest.mark.parametrize("broken", [
+    b"not a tar", gzip.compress(b"not a tar"), gzip.compress(_empty_layer_tar())[:-4],
+    b"\x1f\x8b\x08\x00" + b"\x00" * 6 + b"\xff" * 16,
+])
+def test_docker_save_rejects_invalid_or_truncated_layer(tmp_path: Path, broken: bytes):
+    image = tmp_path / "docker.tar"
+    make_image_tar(image, layers=(_empty_layer_tar(), broken))
+    with pytest.raises(ValueError, match="layer is not a valid tar"):
+        validate_image_archive(image)
 
 
 def test_archive_validation_registry_and_safe_metadata(tmp_path: Path):
@@ -285,7 +328,10 @@ def run_worker(
     fail_on: str = "", source_credentials: tuple[str, str] = ("source-user", "super-secret"),
     destination_credentials: tuple[str, str] = ("destination-user", "destination-secret"),
     corrupt_archive: bool = False, push_digest: str = "", cancel_after: str = "",
+    runtime_configuration: dict | None = None,
 ):
+    if runtime_configuration is None:
+        runtime_configuration = {"Entrypoint": ["/application/start"], "Cmd": ["serve"]}
     output = tmp_path / "output"
     config_path = tmp_path / "job-config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -303,7 +349,7 @@ def run_worker(
         elif command[:2] == ["docker", "push"] and push_digest:
             stdout = f"patched: digest: {push_digest} size: 1234\n"
         elif command[:3] == ["docker", "image", "inspect"]:
-            stdout = json.dumps({"Entrypoint": ["/application/start"], "Cmd": ["serve"]}) if "{{json .Config}}" in command else "amd64\n"
+            stdout = json.dumps(runtime_configuration) if "{{json .Config}}" in command else "amd64\n"
         elif command[:3] == ["docker", "run", "--rm"] and "cat" in command and "/etc/os-release" in command and any("alpine" in part for part in command):
             stdout = "ID=alpine\nVERSION_ID=3.20\n"
         elif command[:3] == ["docker", "run", "--rm"] and any("for tool" in part for part in command) and any("alpine" in part for part in command):
@@ -413,6 +459,26 @@ def test_remediation_worker_uses_image_defined_default_repositories(monkeypatch,
     assert not any("cats-repository" in " ".join(command) for command, _ in calls)
 
 
+@pytest.mark.parametrize("policies", [{}, {"alpine": {"mode": "custom", "url": "https://mirror.internal/alpine"}}])
+def test_cmd_only_source_never_inherits_maintenance_entrypoint(monkeypatch, tmp_path, policies):
+    config = {"job_id": "cmd-only", "source_mode": "oci", "source_image": "alpine:3.20",
+              "output_mode": "download", "repository_policies": policies}
+    code, _, _, calls = run_worker(monkeypatch, tmp_path, config,
+        grype_report([("CVE-1", "openssl", ["2"])]), grype_report([]), runtime_configuration={"Cmd": ["/bin/sh"]})
+    assert code == 0
+    containers = [command for command, _ in calls if command[:3] == ["docker", "run", "-d"]]
+    commits = [command for command, _ in calls if command[:2] == ["docker", "commit"]]
+    assert len(containers) == len(commits) == 2
+    for start, commit in zip(containers, commits):
+        # An empty ENTRYPOINT change alone lets Docker inherit "sh" from
+        # the running container, which would try to parse /bin/sh as a script.
+        shell = start.index("--entrypoint=") + 2
+        assert start[shell:shell + 2] == ["sh", "-c"]
+        assert commit[-2] == start[start.index("--name") + 1]
+        assert commit[2:6] == ["--change", "ENTRYPOINT []", "--change", 'CMD ["/bin/sh"]']
+    assert containers[-1][containers[-1].index("--network") + 1] == "none"
+
+
 def test_remediation_worker_refuses_missing_os_mirror_without_public_fallback(monkeypatch, tmp_path: Path):
     config = {"job_id": "job-mirror-required", "source_mode": "oci",
               "source_image": "registry.internal/library/alpine:3.20", "output_mode": "download",
@@ -425,6 +491,31 @@ def test_remediation_worker_refuses_missing_os_mirror_without_public_fallback(mo
     assert result["patch_status"] == "UNSUPPORTED"
     assert "explicit package repository mirror" in result["reason"]
     assert not any(command and command[0] == "copa" for command, _ in calls)
+    probes = [command for command, _ in calls if command[:2] == ["docker", "run"]]
+    assert len(probes) == 2
+    assert all(command[command.index("--network") + 1] == "none" for command in probes)
+    assert not any(command[:2] == ["docker", "exec"] for command, _ in calls)
+
+
+@pytest.mark.parametrize("url", ["", "file:///tmp/list", "https://internal/\nhttps://other/"])
+def test_invalid_custom_repository_never_falls_back_to_default(monkeypatch, tmp_path, url):
+    config = {"job_id": "invalid-mirror", "source_mode": "oci", "source_image": "alpine:3.20",
+              "output_mode": "download", "repository_policies": {"alpine": {"mode": "custom", "url": url}}}
+    code, _, _, calls = run_worker(monkeypatch, tmp_path, config, grype_report([]), grype_report([]))
+    assert code == 1
+    assert not any(command[:3] == ["docker", "run", "-d"] or command[0] == "copa" for command, _ in calls)
+
+
+def test_failed_repository_overlay_stops_before_ca_installation(monkeypatch, tmp_path):
+    config = {"job_id": "overlay-failed", "source_mode": "oci", "source_image": "alpine:3.20",
+              "output_mode": "download", "repository_policies": {"alpine": {
+                  "mode": "custom", "url": "https://mirror.internal/alpine"}}}
+    code, _, _, calls = run_worker(monkeypatch, tmp_path, config, grype_report([]), grype_report([]),
+                                   fail_on="cp /tmp/cats-repository /etc/apk/repositories")
+    assert code == 1
+    assert any("original-apk" in " ".join(command) for command, _ in calls)
+    assert not any("apk add" in " ".join(command) or command[0] == "copa" for command, _ in calls)
+    assert any(command[:3] == ["docker", "rm", "--force"] for command, _ in calls)
 
 
 def test_remediation_worker_creates_fresh_full_grype_report(monkeypatch, tmp_path: Path):
@@ -461,10 +552,34 @@ def test_private_ca_and_internal_mirror_reach_target_before_copa(monkeypatch, tm
     custom_copy = next(index for index, command in enumerate(rendered) if "cats-custom-ca.pem" in command and "docker cp" in command)
     trust_install = next(index for index, command in enumerate(rendered) if "docker exec" in command and "cats-patch-ca-bundle.pem" in command)
     repository_copy = next(index for index, command in enumerate(rendered) if "docker cp" in command and "cats-repository" in command)
+    overlay = next(index for index, command in enumerate(rendered) if "docker exec" in command and "original-apk" in command)
     copa = next(index for index, command in enumerate(rendered) if command.startswith("copa patch"))
-    assert custom_copy < trust_install < repository_copy < copa
+    assert repository_copy < overlay < custom_copy < trust_install < copa
+    assert calls[overlay][0][2] == calls[trust_install][0][2]
+    assert "apk add --no-cache ca-certificates" in rendered[trust_install]
+    assert not any("--allow-untrusted" in command or "--no-check-certificate" in command for command in rendered)
+    assert any("rm -f /tmp/cats-repository" in command for command in rendered[trust_install:copa])
+    assert any("rm -f /etc/apk/repositories" in command and "original-bundle" in command
+               for command in rendered[copa + 1:])
     durable_text = (output / "patch-state.json").read_text(encoding="utf-8") + (output / "patch.log").read_text(encoding="utf-8")
     assert "BEGIN CERTIFICATE" not in durable_text and "MIIB" not in durable_text
+
+
+def test_repository_verification_exceptions_never_apply_to_ca_installation(monkeypatch, tmp_path):
+    config = {"job_id": "verify-bootstrap", "source_mode": "oci", "source_image": "alpine:3.20",
+              "output_mode": "download", "repository_policies": {"alpine": {
+                  "mode": "custom", "url": "https://retained.invalid/alpine",
+                  "verify_tls": False, "verify_packages": False}}}
+    code, _, _, calls = run_worker(monkeypatch, tmp_path, config,
+                                   grype_report([("CVE-1", "openssl", ["2"])]), grype_report([]))
+    assert code == 0
+    rendered = [" ".join(command) for command, _ in calls]
+    install = next(i for i, command in enumerate(rendered) if "apk add" in command)
+    copa = next(i for i, command in enumerate(rendered) if command.startswith("copa patch"))
+    assert any("cp /tmp/cats-repository /etc/apk/repositories" in command for command in rendered[:install])
+    for flag in ("--no-check-certificate", "--allow-untrusted"):
+        assert not any(flag in command for command in rendered[:install + 1])
+        assert any(flag in command for command in rendered[install + 1:copa])
 
 
 def test_uploaded_tar_to_independent_oci_destination(monkeypatch, tmp_path: Path):

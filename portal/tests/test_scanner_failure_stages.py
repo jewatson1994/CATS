@@ -1,6 +1,7 @@
 """Scanner failures identify their stage without disclosing input or cache paths."""
 import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,42 @@ def assert_safe_failure(error, reason, stage, tmp_path):
     assert SECRET not in detail
     assert str(tmp_path) not in detail
     assert "Scanner stderr" not in detail
+
+
+def test_image_log_link_is_copied_without_stat_of_its_target(tmp_path, monkeypatch):
+    image = tmp_path / "image"
+    image.mkdir()
+    log = image / "access.log"
+    try:
+        log.symlink_to("/dev/stdout")
+    except OSError:
+        pytest.skip("Creating file symlinks is unavailable")
+    original_stat = os.stat
+
+    def guarded_stat(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path) == log and kwargs.get("follow_symlinks", True):
+            pytest.fail("Image links must not resolve against the broker filesystem")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", guarded_stat)
+    target = tmp_path / "staged"
+    rendering._copy_action_tree(image, target)
+    assert os.readlink(target / log.name) == os.readlink(log)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX pipes")
+def test_image_link_to_pipe_preserved_but_real_pipe_rejected(tmp_path):
+    image = tmp_path / "image"
+    image.mkdir()
+    pipe = tmp_path / "broker-pipe"
+    os.mkfifo(pipe)
+    (image / "access.log").symlink_to(pipe)
+    target = tmp_path / "staged"
+    rendering._copy_action_tree(image, target)
+    assert (target / "access.log").readlink() == pipe
+    os.mkfifo(image / "pipe")
+    with pytest.raises(rendering.RendererError, match="Unsupported scanner input file type"):
+        rendering._copy_action_tree(image, tmp_path / "rejected")
 
 
 @pytest.mark.parametrize("failure_errno,reason", [

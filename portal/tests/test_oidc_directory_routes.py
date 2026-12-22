@@ -70,4 +70,6 @@ def test_directory_setup_failure_is_actionable_and_not_cached(client, monkeypatc
     response = client[0].post('/admin/configuration/oidc-mappings/discover', data={'csrf_token': 'csrf'})
     assert response.status_code == 422
     assert response.json()['detail'] == 'Enable service accounts in Keycloak.'
-    assert response.headers['cache-control'] == 'no-store'
+    directives = {item.strip().lower() for item in response.headers['cache-control'].split(',')}
+    assert {'private', 'no-store'} <= directives
+    assert 'private-client-secret' not in response.text

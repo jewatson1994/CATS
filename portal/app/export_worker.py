@@ -53,6 +53,9 @@ def _safe_root():
 
 
 def _cleanup(root, session_factory):
+    from .storage_policy import enabled
+    if enabled():
+        return
     cutoff = now() - timedelta(hours=limits()[2])
     with session_factory() as db:
         jobs = {row.id: row for row in db.scalars(select(DurableJob).where(DurableJob.kind == "export"))}

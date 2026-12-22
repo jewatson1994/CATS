@@ -18,6 +18,15 @@ describe('self service workspace', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
   beforeEach(() => { mocks.job = null; mocks.request.mockReset().mockResolvedValue({page: 'self_service', data}); mocks.retry.mockReset(); });
 
+  it('keeps the status visible after file expiry without offering downloads or starting ingest', () => {
+    mocks.job = {status: 'complete', phase: 'done', files_expired: true};
+    render(<Page data={{...data, job_id: 'expired-job'}}/>);
+    expect(screen.getByText(/These job files have expired/)).toBeInTheDocument();
+    expect(screen.queryByText('Download artifacts')).toBeNull();
+    expect(screen.queryByText('Detailed results')).toBeNull();
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
   it('forwards the clicked preview submitter and preserves selected Compose files after submission', async () => {
     const NativeFormData = globalThis.FormData;
     const formData = vi.spyOn(globalThis, 'FormData').mockImplementation(function(form?: HTMLFormElement, submitter?: HTMLElement | null) { return new NativeFormData(form, submitter); });

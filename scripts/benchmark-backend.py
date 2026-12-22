@@ -213,10 +213,12 @@ def measure(engine, main, name, size, *, route_kwargs=None, capture_plan=False):
     event.listen(Base, 'load', loaded, propagate=True)
     auth = SimpleNamespace(
         user=SimpleNamespace(
-            id=1, username='benchmark', display_name='Benchmark', role_assignments=[]
+            id=1, username='benchmark', display_name='Benchmark', role_assignments=[],
+            must_change_password=False,
         ),
         csrf_token='benchmark',
         effective_assignments=[],
+        can_manage_group=lambda group_id: True,
         has=lambda *a, **k: True,
         accessible_service_ids=lambda permission: None,
     )

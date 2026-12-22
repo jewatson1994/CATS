@@ -110,7 +110,16 @@ def test_missing_patchable_count_is_not_zero(tmp_path):
 
 
 def test_worker_records_both_full_reports_only_for_remediation(monkeypatch, tmp_path):
+    from app import patch_worker
     from test_patching import run_worker, grype_report
+    inventories = []
+    inventory = patch_worker.inventory
+
+    def capture_inventory(root, destination, **kwargs):
+        inventories.append((root.name, destination.name))
+        return inventory(root, destination, **kwargs)
+
+    monkeypatch.setattr(patch_worker, "inventory", capture_inventory)
     config = {"job_id": "full-pair", "source_mode": "oci", "source_image": "alpine:3.20",
               "output_mode": "download", "remediation_evidence": True}
     code, output, state, calls = run_worker(monkeypatch, tmp_path, config,
@@ -122,8 +131,9 @@ def test_worker_records_both_full_reports_only_for_remediation(monkeypatch, tmp_
     assert evidence["grype_full_before"] == evidence["grype_full"] == "complete"
     full_calls = [command for command, _ in calls if command[0] == "grype" and "--only-fixed" not in command]
     assert len(full_calls) == 2
-    assert full_calls[0][1].startswith("dir:") and full_calls[0][1].endswith("source-rootfs")
-    assert full_calls[1][1].startswith("dir:") and full_calls[1][1].endswith("patched-rootfs")
+    assert inventories == [("source-rootfs", "sbom-before.json"), ("patched-rootfs", "sbom-after.json")]
+    assert all("sbom:/source/inventory.json" in command for command in full_calls)
+    assert json.loads((output / "patch-result.json").read_text())["scan_evidence"]["status"] == "complete"
 
 
 def test_worker_invalid_full_before_evidence_is_unavailable(monkeypatch, tmp_path):
@@ -150,8 +160,12 @@ def test_unchanged_image_uses_same_scan_method_and_has_no_added_findings(monkeyp
     assert not any(command[0] == "copa" for command, _ in calls)
     scans = [command for command, _ in calls if command[0] == "grype"]
     assert len(scans) == 4
-    assert all(command[1].startswith("dir:") for command in scans)
-    assert scans[0][2:] == scans[2][2:] and scans[1][2:] == scans[3][2:]
+    inventories = [command for command, _ in calls if command[0] == "syft"]
+    assert len(inventories) == 2 and inventories[0] == inventories[1]
+    assert "dir:/inputs/rootfs" in inventories[0]
+    assert all("sbom:/source/inventory.json" in command for command in scans)
+    assert scans[:2] == scans[2:]
+    assert ["--only-fixed" in command for command in scans] == [True, False, True, False]
     for label in ("source", "patched"):
         name = f"cats-{label}-unchanged-pair"
         assert any(command[:4] == ["docker", "create", "--name", name] for command, _ in calls)

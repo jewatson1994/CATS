@@ -1,6 +1,7 @@
 import {Fragment, useRef, useState, type FormEvent} from 'react';
 import {PAGE_MEDIA_TYPE, requestJson, type PageData, type PageEnvelope} from '../api';
 import {PageHeader} from '../components/ui';
+import {Storage} from './storage';
 import '../styles/initial-setup.css';
 
 const setupPath = '/admin/initial-setup';
@@ -188,7 +189,9 @@ export function Page({data: initial}: {data: PageData}) {
           <p>Use groups to organize services and delegate access. Creating a group grants no permissions. Assign users and roles in Administration after setup.</p>
           {!!data.groups.length && <ul className="setup-saved">{data.groups.map(group => <li key={group.id}>{group.name}</li>)}</ul>}
         </>}
-        {step === 'review' && <Review data={data}/>}
+        {step === 'review' && <><Review data={data}/>
+          {initial.may_manage_storage === true && <details><summary>Job retention and optional archiving</summary>
+            <Storage data={initial} setup/></details>}</>}
         {add && (adding ?
           <form method="post" action={add[1]} encType="multipart/form-data" onSubmit={event => submit(event, add[2])}>
             {csrf}{fromSetup}

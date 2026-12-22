@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tarfile
+import tempfile
 from urllib.request import Request
 
 import pytest
@@ -69,9 +70,12 @@ def cached(tmp_path, builder, monkeypatch):
                'acquired_at': DATE, 'tls_verified': True} for name, url in urls.items()}}
     (cache/'acquisition-lock.json').write_bytes(builder.canonical(lock))
     key = Ed25519PrivateKey.generate()
-    keypath = tmp_path/'private.pem'
-    keypath.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    return cache, keypath, key, vex
+    # pytest's --basetemp can be in the checkout. Even synthetic signing keys
+    # must be outside that tree and should be removed after every test.
+    with tempfile.TemporaryDirectory(prefix='cats-test-signing-') as directory:
+        keypath = Path(directory) / 'private.pem'
+        keypath.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        yield cache, keypath, key, vex
 
 
 def run(builder, cached, output, monkeypatch, private_key=None):
@@ -137,7 +141,7 @@ def test_signing_key_rotation_requires_explicit_action_and_preserves_existing_re
     run(builder, cached, output, monkeypatch)
     before = {path.name: path.read_bytes() for path in output.iterdir()}
     other = Ed25519PrivateKey.generate()
-    otherpath = tmp_path/'other-private.pem'
+    otherpath = cached[1].with_name('other-private.pem')
     otherpath.write_bytes(other.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     with pytest.raises(ValueError, match='release pin'):
         run(builder, cached, output, monkeypatch, private_key=otherpath)

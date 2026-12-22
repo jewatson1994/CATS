@@ -10,6 +10,23 @@ from app.scan_protocol import authenticated
 from test_scan_worker_coordination import database, protocol, enqueue
 
 
+def test_scan_workspace_lock_excludes_cleanup_until_commit(database):
+    from sqlalchemy.exc import OperationalError
+
+    enqueue()
+    with database() as attach, database() as cleanup:
+        assert jobs.lock_scan_workspace(attach, "job").id == "job"
+        if cleanup.get_bind().dialect.name == "postgresql":
+            cleanup.execute(text("SET LOCAL lock_timeout = '100ms'"))
+        else:
+            cleanup.execute(text("PRAGMA busy_timeout = 100"))
+        with pytest.raises(OperationalError, match="lock timeout|database is locked"):
+            jobs.lock_scan_workspace(cleanup, "job")
+        cleanup.rollback()
+        attach.commit()
+        assert jobs.lock_scan_workspace(cleanup, "job").id == "job"
+
+
 @pytest.mark.parametrize("category,retry", [("registry_authorization", False), ("scanner_timeout", True), ("evidence_integrity", False)])
 def test_explicit_failure_policy_and_fencing(database, category, retry):
     enqueue()
@@ -156,7 +173,10 @@ def test_postgresql_additive_upgrade(database):
     if engine.dialect.name != "postgresql":
         pytest.skip("Set TEST_DATABASE_URL to run PostgreSQL additive migration")
     with engine.begin() as connection:
-        jobs.ScanJob.__table__.drop(connection)
+        # The fixture builds the modern schema, including topic foreign keys
+        # that did not exist at the time of the legacy migration.
+        assert connection.scalar(text("SELECT current_schema()")).startswith("scan_test_")
+        connection.execute(text("DROP TABLE scan_jobs CASCADE"))
         connection.execute(text("CREATE TABLE scan_jobs (id TEXT PRIMARY KEY, status TEXT, payload JSON, service_key TEXT)"))
         connection.execute(text("INSERT INTO scan_jobs VALUES ('old', 'cancelled', :payload, '')"),
                            {"payload": json.dumps({"definition_context": {"run_id": "run"}})})

@@ -10,9 +10,10 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, String, Text, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from .database import Base, get_db
 from .models import AuditEvent, Service, Group, User, PortalSetting, RemediationExecution, utcnow
@@ -746,6 +747,26 @@ def releases(service: str | None = None, db: Session = Depends(get_db), auth: Au
     return _list(db, auth, service, approved=True)
 
 
+@router.get('/api/approved-releases/publication-status')
+def publication_status(response: Response, ids: list[int] = Query(min_length=1, max_length=100),
+                       db: Session = Depends(get_db), auth: AuthContext = Depends(require_user)):
+    """Poll active releases without loading their snapshots, receipts or evidence."""
+    response.headers['Cache-Control'] = 'no-store'
+    delivery = additional.AdditionalReleaseDelivery
+    query = select(CyberApproval.id, CyberApproval.publish_status, delivery.kind, delivery.status).outerjoin(
+        delivery, delivery.approval_id == CyberApproval.id).where(
+            CyberApproval.status == 'approved', CyberApproval.id.in_(ids))
+    allowed = auth.accessible_service_ids('service.view')
+    if allowed is not None:
+        query = query.where(CyberApproval.service_id.in_(allowed))
+    items = {}
+    for identity, status, kind, delivery_status in db.execute(query.order_by(CyberApproval.id, delivery.kind)):
+        item = items.setdefault(identity, {'id': identity, 'publish_status': status, 'additional_deliveries': []})
+        if kind:
+            item['additional_deliveries'].append({'kind': kind, 'status': delivery_status})
+    return {'items': list(items.values())}
+
+
 @router.get('/api/approved-releases/{identity}')
 def release(identity: int, db: Session = Depends(get_db), auth: AuthContext = Depends(require_user)):
     row = _record(db, auth, identity)
@@ -882,15 +903,46 @@ def destinations(db: Session = Depends(get_db), auth: AuthContext = Depends(requ
 async def save_destination(request: Request, db: Session = Depends(get_db), auth: AuthContext = Depends(require_user)):
     _csrf(request, auth)
     _permission(auth, 'release.destination.manage')
-    data = await request.json()
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(422, 'JSON object required') from None
+    if not isinstance(data, dict) or (data.get('id') is not None and (
+            type(data['id']) is not int or not 0 < data['id'] <= 2147483647)):
+        raise HTTPException(422, 'Invalid destination')
+    try:
+        result = _configure_destination(data, db, auth)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, 'Upstream name or pull project already in use. Check the existing configuration.') from None
+    except Exception:
+        db.rollback()
+        raise
+    return result
+
+
+def _configure_destination(data, db, auth):
+    from .oci_admin import configure_release_pulls
+    if any(not isinstance(data[key], str) for key in (
+            'name', 'endpoint', 'namespace', 'ca_pem', 'username', 'password', 'pull_instructions') if key in data):
+        raise HTTPException(422, 'Enter text for destination details')
+    if any(type(data[key]) is not bool for key in ('enabled', 'is_default') if key in data):
+        raise HTTPException(422, 'Default and availability must be boolean values')
     row = db.get(ApprovedReleaseDestination, data['id']) if data.get('id') else ApprovedReleaseDestination()
     if not row:
         raise HTTPException(404, 'Destination not found')
     prior = {key: getattr(row, key) or '' for key in ('name', 'endpoint', 'namespace', 'ca_pem')}
     values = validate_destination({**prior, **data})
     groups = data.get('group_ids', row.group_ids or [])
-    if not isinstance(groups, list) or any(not isinstance(item, int) or not db.get(Group, item) for item in groups):
+    if not isinstance(groups, list) or any(type(item) is not int or not 0 < item <= 2147483647 or not db.get(Group, item) for item in groups):
         raise HTTPException(422, 'Choose valid service groups')
+    if row.password and row.endpoint.lower() != values['endpoint'].lower() and not data.get('password', '').strip():
+        raise HTTPException(422, 'Enter new publishing credentials before changing the registry endpoint')
+    username = data.get('username', '').strip() or row.username
+    password = data.get('password', '').strip() or row.password
+    if bool(username) != bool(password) or any(len(data.get(key, '')) > 16384 for key in ('username', 'password')):
+        raise HTTPException(422, 'Enter both a registry username and a password or token')
     for key, value in values.items():
         setattr(row, key, value)
     row.group_ids = groups
@@ -898,15 +950,17 @@ async def save_destination(request: Request, db: Session = Depends(get_db), auth
     row.is_default = bool(data.get('is_default', row.is_default or False))
     row.enabled = bool(data.get('enabled', row.enabled if row.id else True))
     for key in ('username', 'password'):
-        if data.get(key):
-            setattr(row, key, encrypt_secret(str(data[key])))
+        if data.get(key, '').strip():
+            setattr(row, key, encrypt_secret(data[key]))
     if row.is_default:
-        db.execute(update(ApprovedReleaseDestination).values(is_default=False))
+        db.execute(update(ApprovedReleaseDestination).where(ApprovedReleaseDestination.id != row.id).values(is_default=False))
     db.add(row)
     db.flush()
     record_audit(db, auth, 'cyber_release.destination.save', 'approved_release_destination', row.id)
-    db.commit()
-    return public_destination(row)
+    result = public_destination(row)
+    if 'distribution' in data:
+        result['distribution'] = configure_release_pulls(db, auth, row, data['distribution'])
+    return result
 
 
 def publish_job(ctx, payload):

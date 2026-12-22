@@ -414,8 +414,10 @@ def _orphan_batch(root, limit):
 
 
 def retention_once():
-    with _cleanup_lock:
-        _retention_once()
+    from .storage_policy import enabled
+    if not enabled():
+        with _cleanup_lock:
+            _retention_once()
 
 
 def _retention_once():

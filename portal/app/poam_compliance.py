@@ -1,11 +1,34 @@
 """Time-bound compliance treatment for individually reviewed POA&M items."""
-from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy import String, and_, cast, false, func, or_, select
 
 from .models import Finding, PolicyFinding, PoamEntry, Service, ServiceVersion, WorkflowRequest
 from .sql_sets import member_of
 
 SETTING = "approved_poams_compliant"
 _CURRENT_VERSION = object()
+
+
+def service_policy_enabled():
+    """Select the effective local POA&M switch alongside a Service row.
+
+    Exports need only this setting. Loading the entire configuration would
+    materialize all of an imported service's finding decisions.
+    """
+    from .imported_services import imported_service_predicate
+    from .models import PortalSetting, ServiceGroup
+    from .operating_mode import is_replica
+
+    if is_replica():
+        return false()
+    # As in configuration_for_service, legacy multiple owners inherit global.
+    owner = (select(func.min(ServiceGroup.group_id)).where(ServiceGroup.service_id == Service.id)
+             .having(func.count() == 1).correlate(Service).scalar_subquery())
+    scoped_key = "group:" + cast(PortalSetting.group_id, String) + ":" + SETTING
+    policy = (select(PortalSetting.value).where(or_(
+        and_(PortalSetting.group_id.is_(None), PortalSetting.key == SETTING),
+        and_(PortalSetting.group_id == owner, or_(PortalSetting.key == scoped_key, PortalSetting.key == SETTING)),
+    )).order_by(PortalSetting.group_id.is_(None)).limit(1).correlate(Service).scalar_subquery())
+    return and_(~imported_service_predicate(Service.id), func.coalesce(policy, "false") == "true")
 
 
 def _current_version():

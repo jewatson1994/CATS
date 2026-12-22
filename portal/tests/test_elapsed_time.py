@@ -24,7 +24,10 @@ def isolated_scan_history(tmp_path, monkeypatch):
     scan_coordination.ScanJob.__table__.create(engine)
     scan_coordination.ScanAttempt.__table__.create(engine)
     from app.models import ServiceImage
-    ServiceImage.__table__.create(engine)
+    from app.replica_models import ReplicaRecordMap, ReplicaRelease, ReplicaServiceState
+    # Terminal status updates exclude images managed by a service publisher.
+    for model in (ServiceImage, ReplicaRecordMap, ReplicaRelease, ReplicaServiceState):
+        model.__table__.create(engine)
     monkeypatch.setattr(scan_coordination, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
     monkeypatch.setattr(portal_main, "PUBLIC_JOBS", scan_coordination.DurableJobs())
     yield

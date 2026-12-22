@@ -51,6 +51,16 @@ class ScanJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
 
 
+def lock_scan_workspace(db, job_id):
+    """Serialize manual attachment and final cleanup until their transaction ends."""
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. Reserve its writer before reading
+        # evidence or deciding that there are no new execution references.
+        db.execute(update(ScanJob).where(ScanJob.id == job_id).values(status=ScanJob.status)
+                   .execution_options(synchronize_session=False))
+    return db.get(ScanJob, job_id, with_for_update=True, populate_existing=True)
+
+
 class ScanAttempt(Base):
     __tablename__ = "scan_attempts"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -115,6 +125,8 @@ def _reserve_distribution(db, key, payload):
 
 def enqueue_job(db, key, payload):
     """Reserve normal worker capacity and stage a job in the caller's transaction."""
+    from .storage_policy import guard_admission
+    guard_admission(db)
     payload = {**payload, "correlation_id": payload.get("correlation_id") or correlation.get() or key}
     if imported_scan_target(db, payload.get("ingest_service_id")):
         raise HTTPException(409, "Imported service evidence is managed by its OCI publisher")

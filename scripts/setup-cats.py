@@ -408,6 +408,25 @@ def image_ready(reference, info, allow_pull, expected_id=None):
         raise SetupError("Loaded image identity differs from the bundle: " + reference)
 
 
+def verify_tls_access(values, env):
+    """Host root can read keys that a container without DAC override cannot."""
+    for kind in ("PORTAL", "OCI"):
+        directory = values["CATS_" + kind + "_CERT_DIR"]
+        try:
+            run(["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                 "--volume", directory + ":/certs:ro", "--entrypoint", "python", values["CATS_IMAGE"],
+                 "-c", "import ssl; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("
+                 "'/certs/tls.crt', '/certs/tls.key', password=lambda: '')"], env=env)
+        except SetupError as exc:
+            raise SetupError(
+                f"The {kind} TLS check in the CATS container failed for {directory}. Check the image, "
+                "bind mount and file permissions. For standard rootful Docker, use a dedicated directory "
+                "owned by root, mode 0700, with root-owned tls.crt (0644) and tls.key (0600). "
+                "Do not make the private key world-readable."
+            ) from exc
+
+
 def verify_workers(command, env, apparmor):
     for worker in WORKERS:
         print("Checking isolated actions: " + worker)
@@ -485,9 +504,11 @@ def main(argv=None):
                 for row in manifest.get("images", []) if row.get("archive_reference")}
     for reference in dict.fromkeys(references):
         image_ready(reference, info, allow_pull, expected.get(reference))
+    if args.mode == "main":
+        verify_tls_access(values, env)
     if apparmor:
         load_apparmor()
-    print("Starting services and waiting for their health checks. Initial intelligence loading can take several minutes.")
+    print("Starting services and waiting for health checks. The initial intelligence import runs separately and can take hours.")
     run(command + ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "900"], env=env)
     if args.mode == "main":
         verify_workers(command, env, apparmor)

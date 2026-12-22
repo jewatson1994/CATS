@@ -48,7 +48,7 @@ These moves preserve `cats` / `cats-replica` project names and existing volume n
 
 ## Main CATS
 
-The main template runs the portal, private portal-control listener, OCI proxy, Nginx, PostgreSQL with backups, intelligence storage and import services, and the discovery, scan, patch, remediation, security-data, risk, settings, polling, export, and provisioning workers under the project name `cats`. All CATS services use the same already-built application image; Nginx uses a pinned official image. This template does not build either image. Local accounts are enabled by default; configure an external OIDC provider only when needed. No identity provider is deployed by this stack.
+The main template runs the portal, private portal-control listener, OCI proxy, Nginx, PostgreSQL with backups, intelligence storage and import services, and the discovery, scan, patch, remediation, security-data, risk, settings, polling, export, cleanup, and provisioning workers under the project name `cats`. All CATS services use the same already-built application image; Nginx uses a pinned official image. This template does not build either image. Local accounts are enabled by default; configure an external OIDC provider only when needed. No identity provider is deployed by this stack.
 
 Use Docker Compose v2 (`docker compose`). Set the required, distinct `CATS_PORTAL_HOSTNAME` and `CATS_OCI_HOSTNAME` values, configure their DNS, and provide matching `tls.crt` and `tls.key` files in `/opt/cats/certs/portal` and `/opt/cats/certs/oci-proxy` (or your configured certificate directories). See [HTTPS setup and migration](../docs/nginx-ingress.md) before startup. Nginx and its configuration are included in this one Compose file; no `compose.nginx.yml` or separate Nginx configuration files are needed.
 
@@ -82,11 +82,15 @@ Generate the encryption key with the portal Python environment:
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Nginx serves the portal and OCI proxy on their separate HTTPS hostnames through host port 443. TLS terminates in the backends on private ports 8000 and 5000; neither backend publishes a host port. Secure session cookies are enabled. Keep `CATS_DEV_AUTH_BYPASS=false`. Upgrade the image and Compose file together; retain database volumes and the encryption key. For an existing installation, merge template changes into your current Compose file while preserving credentials, customizations, unrelated overrides and the existing project name. Follow the [migration sequence](../docs/nginx-ingress.md#apply-when-certificates-and-dns-are-ready) to release port 443 before starting Nginx. Once that migration is complete, after selecting a new application image in your existing environment file, recreate the CATS application services:
+Nginx serves the portal and OCI proxy on their separate HTTPS hostnames through host port 443. TLS terminates in the backends on private ports 8000 and 5000; neither backend publishes a host port. Secure session cookies are enabled. Keep `CATS_DEV_AUTH_BYPASS=false`. Upgrade the image and Compose file together; retain database volumes and the encryption key. For an existing installation, merge template changes into your current Compose file while preserving credentials, customizations, unrelated overrides and the existing project name. Follow the [migration sequence](../docs/nginx-ingress.md#apply-when-certificates-and-dns-are-ready) to release port 443 before starting Nginx.
+
+Review [job retention and archiving](../docs/storage-retention.md) before upgrading. The cleanup worker previews once, then automatically applies its rules to eligible existing jobs. If you need time to configure retention or verify archive storage, leave the cleanup worker stopped until the policy is ready.
+
+After the migration, select the new application image in your existing environment file and recreate the CATS application services.
 
 ```sh
 docker compose --env-file /secure/cats.env -f templates/compose.main.yaml config --quiet
-docker compose --env-file /secure/cats.env -f templates/compose.main.yaml up -d --force-recreate --wait portal portal-control oci-proxy discovery-worker scan-worker patch-worker remediation-worker risk-worker security-data-worker settings-worker polling-worker export-worker provisioning-worker
+docker compose --env-file /secure/cats.env -f templates/compose.main.yaml up -d --force-recreate --wait portal portal-control oci-proxy discovery-worker scan-worker patch-worker remediation-worker risk-worker security-data-worker settings-worker polling-worker export-worker cleanup-worker provisioning-worker
 ```
 
 Discovery uses the same `CATS_IMAGE`. Its image must contain any newly enabled feature, and changes to its environment settings require recreating `discovery-worker`.

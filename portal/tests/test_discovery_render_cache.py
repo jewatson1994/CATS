@@ -78,6 +78,33 @@ def test_generated_values_paths_do_not_invalidate_same_content(tmp_path, monkeyp
         values.unlink()
     assert len(calls)==1
 
+
+def test_cache_reuses_render_with_noncanonical_temp_root(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from pathlib import Path
+    from app import discovery_render_inputs
+
+    monkeypatch.setenv('CATS_CONFIG_ENCRYPTION_KEY', base64.urlsafe_b64encode(b'x' * 32).decode())
+    temporary_directory = discovery_render_inputs.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def aliased_temp_root(**kwargs):
+        with temporary_directory(dir=tmp_path, **kwargs) as directory:
+            # Model a temp path whose spelling changes on resolution on any OS.
+            yield str(Path(directory) / '..' / Path(directory).name)
+
+    monkeypatch.setattr(discovery_render_inputs.tempfile, 'TemporaryDirectory', aliased_temp_root)
+    chart = tmp_path / 'chart'
+    chart.mkdir()
+    (chart / 'Chart.yaml').write_text('name: a')
+    calls = []
+    cache = RenderCache(lambda *args: calls.append(1) or {'stdout': 'ok'},
+                        tmp_path / 'cache', 'scope', lambda _: 'v1')
+    for _ in range(2):
+        cache('helm', ['template', 'release', str(chart)], tmp_path)
+    assert len(calls) == 1 and cache.hits == 1
+
+
 def test_kustomize_scope_tracks_shared_base_not_other_root(tmp_path, monkeypatch):
     monkeypatch.setenv('CATS_CONFIG_ENCRYPTION_KEY', base64.urlsafe_b64encode(b'x'*32).decode())
     source=tmp_path/'repo'; source.mkdir()

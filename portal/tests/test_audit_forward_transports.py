@@ -54,6 +54,7 @@ def test_syslog_wire_format(monkeypatch, transport):
         connect = MagicMock(return_value=sock)
         monkeypatch.setattr(socket, "create_connection", connect)
         monkeypatch.setattr(tx, "_tls_context", lambda ca: context)
+        secure.unwrap.side_effect = TimeoutError("one-way receiver")
     tx.send_event("syslog", {"host": "collector.example", "port": 8888, "transport": transport}, "", EVENT)
     if transport == "udp":
         message, address = sock.sendto.call_args.args
@@ -63,6 +64,8 @@ def test_syslog_wire_format(monkeypatch, transport):
         if transport == "tls":
             context.wrap_socket.assert_called_once_with(sock, server_hostname="collector.example")
             sock.sendall.assert_not_called()
+            secure.unwrap.assert_called_once_with()
+            assert 0 < secure.settimeout.call_args.args[0] < tx.TIMEOUT
         sender = secure if transport == "tls" else sock
         count, message = sender.sendall.call_args.args[0].split(b" ", 1)
         assert int(count) == len(message)

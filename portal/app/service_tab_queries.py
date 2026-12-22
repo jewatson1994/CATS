@@ -7,35 +7,47 @@ and bounded metadata without projecting any finding or observation rows.
 from .findings_query import prepare_findings_view
 
 
+def findings_header(db, service_query):
+    """Read the service and its bounded header metadata once per findings page."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import defer, joinedload
+    from .imported_services import imported_service_predicate
+    from .models import Execution, Service, ServiceArchiveEvent, WorkflowRequest
+
+    def latest(model, timestamp):
+        return (select(model.id).where(model.service_id == Service.id)
+            .order_by(timestamp.desc(), model.id.desc()).limit(1).correlate(Service).scalar_subquery())
+
+    pending = select(WorkflowRequest.id).where(WorkflowRequest.service_id == Service.id,
+        WorkflowRequest.request_type == "archive", WorkflowRequest.status == "pending").exists()
+    query = (service_query.add_columns(Execution, ServiceArchiveEvent,
+        imported_service_predicate(Service.id).label("imported"), pending.label("archive_pending"))
+        .outerjoin_from(Service, Execution, Execution.id == latest(Execution, Execution.scanned_at))
+        .outerjoin_from(Service, ServiceArchiveEvent,
+            ServiceArchiveEvent.id == latest(ServiceArchiveEvent, ServiceArchiveEvent.created_at))
+        .options(joinedload(Service.groups), defer(Execution.raw_payload)))
+    return db.execute(query).unique().one_or_none()
+
+
 def prepare_service_tab_view(db, service, now, configuration, service_view_callback, *, include_global_latest=True,
-                             header_only=False):
+                             header_only=False, header=None):
     if header_only:
         return _prepare_header(db, service, now, configuration, service_view_callback,
-                               include_global_latest=include_global_latest)
+                               include_global_latest=include_global_latest, header=header)
     return prepare_findings_view(db, service, now, configuration, service_view_callback,
                                  include_global_latest=include_global_latest)
 
 
-def _prepare_header(db, service, now, configuration, service_view_callback, *, include_global_latest):
-    """Architecture/validation's explicit frontend header, without finding rows.
-
-    These pages consume only service metadata, version, archive, scan time,
-    skipped evidence and compliance. Other tabs retain the full finding view.
-    Evaluate evidence against the current version with the canonical callback;
-    test vulnerability and hardening compliance with the shared SQL policy.
-    """
+def header_evidence(db, service, *, include_global_latest=True, header=None):
+    """Build the same detached header for raw findings, simplified findings and service tabs."""
     from types import SimpleNamespace
-    from sqlalchemy import func, select
+    from sqlalchemy import select
     from sqlalchemy.orm import defer
-    from .execution_summaries import load_execution_summaries
     from .findings_query import _rows
-    from .main import _risk_finding_expressions, _hardening_overdue_expression
-    from .models import (Execution, Finding, FindingObservation, ExceptionRecord,
-                         PolicyFinding, PolicyExceptionRecord, Group, ServiceGroup,
-                         ServiceArchiveEvent, ServiceVersion)
+    from .models import Execution, Group, ServiceGroup, ServiceArchiveEvent, ServiceVersion
 
-    from .replica_findings import evidence_time
-    now = evidence_time(configuration, now)
+    if header is not None and header.Service is not service:
+        raise ValueError("Findings header belongs to a different service")
     proxy = SimpleNamespace(**{column.key: getattr(service, column.key)
                                for column in service.__table__.columns})
     proxy.findings, proxy.policy_findings, proxy.poam_entries = [], [], []
@@ -50,22 +62,44 @@ def _prepare_header(db, service, now, configuration, service_view_callback, *, i
         proxy.groups = [SimpleNamespace(**dict(row)) for row in db.execute(
             select(*Group.__table__.columns).join(ServiceGroup, ServiceGroup.group_id == Group.id)
             .where(ServiceGroup.service_id == service.id).order_by(Group.id)).mappings()]
-    proxy.archive_events = [SimpleNamespace(**dict(row)) for row in db.execute(
-        select(*ServiceArchiveEvent.__table__.columns).where(ServiceArchiveEvent.service_id == service.id)
-        .order_by(ServiceArchiveEvent.created_at.desc(), ServiceArchiveEvent.id.desc()).limit(1)).mappings()]
+    if header is None:
+        proxy.archive_events = [SimpleNamespace(**dict(row)) for row in db.execute(
+            select(*ServiceArchiveEvent.__table__.columns).where(ServiceArchiveEvent.service_id == service.id)
+            .order_by(ServiceArchiveEvent.created_at.desc(), ServiceArchiveEvent.id.desc()).limit(1)).mappings()]
+    else:
+        event = header.ServiceArchiveEvent
+        proxy.archive_events = [] if event is None else [SimpleNamespace(**{
+            column.key: getattr(event, column.key) for column in ServiceArchiveEvent.__table__.columns})]
     proxy.current_version = next(iter(_rows(db, ServiceVersion,
         ServiceVersion.id == service.current_version_id)), None) if service.current_version_id else None
     from .imported_services import uses_imported_evidence
-    if uses_imported_evidence(db, service.id):
+    from .operating_mode import is_replica
+    imported = uses_imported_evidence(db, service.id) if header is None else is_replica() or header.imported
+    if imported:
         from .service_evidence import current_execution
         current = latest = current_execution(db, service, defer_payload=True)
     else:
-        scan_query = select(Execution).options(defer(Execution.raw_payload)).where(Execution.service_id == service.id)
+        scan_query = (select(Execution).options(defer(Execution.raw_payload)).where(Execution.service_id == service.id)
+            .order_by(Execution.scanned_at.desc(), Execution.id.desc()).limit(1))
+        latest = header.Execution if header is not None else None
+        if header is None and (include_global_latest or service.current_version_id is None):
+            latest = db.scalar(scan_query)
+        current = latest
         if service.current_version_id is not None:
-            scan_query = scan_query.where(Execution.service_version_id == service.current_version_id)
-        current = db.scalar(scan_query.order_by(Execution.scanned_at.desc(), Execution.id.desc()).limit(1))
-        latest = db.scalar(select(Execution).options(defer(Execution.raw_payload)).where(Execution.service_id == service.id)
-            .order_by(Execution.scanned_at.desc(), Execution.id.desc()).limit(1)) if include_global_latest else current
+            current = db.scalar(scan_query.where(Execution.service_version_id == service.current_version_id))
+        if not include_global_latest:
+            latest = current
+    return proxy, current, latest
+
+
+def _prepare_header(db, service, now, configuration, service_view_callback, *, include_global_latest, header):
+    """Evaluate current-version evidence, vulnerability and hardening compliance without findings rows."""
+    from sqlalchemy import func, select
+    from .main import _risk_finding_expressions, _hardening_overdue_expression
+    from .models import Finding, FindingObservation, ExceptionRecord, PolicyFinding, PolicyExceptionRecord
+    from .replica_findings import evidence_time
+    now = evidence_time(configuration, now)
+    proxy, current, latest = header_evidence(db, service, include_global_latest=include_global_latest, header=header)
     view = prepare_summary_header(db, proxy, current, latest, now, configuration, service_view_callback)
     configs = {service.id: configuration}
     from . import finding_classification as classification

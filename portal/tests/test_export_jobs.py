@@ -28,6 +28,55 @@ def run_one():
         return db.get(DurableJob, job.id)
 
 
+@pytest.mark.parametrize("url", [
+    "/exports/services.xlsx",
+    "/poam/export.xlsx",
+    "/poam/export.xlsx?service=&status_filter=all&due_overdue=false",
+])
+def test_empty_portfolio_explained_before_export_submission(url):
+    client = new_client()
+    for accept in ("text/html", "application/json"):
+        response = client.get(url, headers={"Accept": accept}, follow_redirects=False)
+        assert response.status_code == 409
+        assert "No services are available to export" in response.text
+    with SessionLocal() as db:
+        assert db.scalar(select(DurableJob.id).where(DurableJob.kind == "export")) is None
+
+
+def test_empty_portfolio_still_requires_export_access():
+    from app.models import Role
+    add_user("no-export", "Assessor")
+    with SessionLocal() as db:
+        db.scalar(select(Role).where(Role.name == "Assessor")).permissions = ["service.view"]
+        db.commit()
+    client = new_client("no-export")
+    for url in ("/exports/services.xlsx", "/poam/export.xlsx"):
+        response = client.get(url, headers={"Accept": "application/json"})
+        assert response.status_code == 403
+        assert "No services" not in response.text
+
+
+def test_poam_export_only_freezes_matching_authorized_services():
+    with SessionLocal() as db:
+        db.add_all([Service(service_key=key, name=key.title()) for key in ("alpha", "bravo", "hidden")])
+        db.commit()
+        alpha_id = db.scalar(select(Service.id).where(Service.service_key == "alpha"))
+    add_user("scoped-export", "Assessor", alpha_id)
+    limited = new_client("scoped-export")
+    for term in ("missing", "hidden"):
+        response = limited.get("/poam/export.xlsx", params={"service": term}, headers={"Accept": "application/json"})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "No services match this export. Change the service filter and try again."
+    with SessionLocal() as db:
+        assert db.scalar(select(DurableJob.id).where(DurableJob.kind == "export")) is None
+    response = new_client().get("/poam/export.xlsx?service=ALPH")
+    assert response.status_code == 202
+    job = run_one()
+    assert job.status == "completed", job.error
+    assert job.payload["scopes"] == {str(alpha_id): ["service.export"]}
+    assert [row["service_id"] for row in job.payload["snapshot"]] == [alpha_id]
+
+
 def test_all_returns_job_before_builder_and_downloads_real_archive(monkeypatch):
     _service()
     client = new_client()
@@ -130,6 +179,38 @@ def test_disk_budget_and_expiry_cleanup(monkeypatch):
     assert client.get(job.result["download_url"]).status_code == 410
     export_worker.cleanup(SessionLocal)
     assert not (export_jobs.output_root() / job.id).exists()
+
+
+def test_managed_archive_restore_reopens_download_for_authorized_owner_only(monkeypatch, tmp_path):
+    from app import storage_cleanup, storage_policy
+    monkeypatch.setenv("CATS_STORAGE_WORKER_ENABLED", "true")
+    for name, (variable, _) in storage_policy.ROOTS.items():
+        if name != "export":
+            monkeypatch.setenv(variable, str(tmp_path / name))
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    monkeypatch.setenv("CATS_ARCHIVE_MOUNT", str(archive))
+    _service()
+    add_user("retained-export-assessor", "Assessor")
+    client = new_client("retained-export-assessor")
+    assert client.get("/services/export-test/exports/all.zip").status_code == 202
+    job = run_one()
+    url = job.result["download_url"]
+    content = client.get(url).content
+    with SessionLocal() as db:
+        state = storage_policy.get_state(db)
+        rules = storage_policy.Policy()
+        rules.rules["downloads"].action = "archive"
+        state.policy = rules.model_dump()
+        db.get(DurableJob, job.id).completed_at = utcnow() - timedelta(days=3)
+        db.commit()
+        assert client.get(url).status_code == 410
+        report = storage_cleanup.sweep(db, preview=False, now=utcnow() + timedelta(days=2))
+        assert report["archived"] == 1
+        receipt = db.scalar(select(storage_policy.StorageArchive.id))
+        storage_cleanup.restore(db, receipt)
+    assert client.get(url).content == content and content.startswith(b"PK")
+    assert new_client().get(url).status_code == 404
 
 
 def test_browser_is_sent_to_persisted_jobs_page():

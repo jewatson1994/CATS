@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import json
+import gzip
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
 import signal
-import time
 import subprocess
 import tarfile
+import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -155,6 +157,22 @@ def _safe_archive_name(name: str) -> str:
     return normalized
 
 
+def _validate_docker_layer(stream, name: str) -> None:
+    # Docker's containerd image store can preserve gzip-compressed OCI blobs.
+    # Bound both reads while probing the first tar entry (including PAX
+    # metadata). Docker load validates the remaining contents.
+    header_limit = 1024 * 1024
+    try:
+        prefix = stream.read(header_limit + 64 * 1024)
+        if prefix.startswith(b"\x1f\x8b"):
+            with gzip.GzipFile(fileobj=io.BytesIO(prefix), mode="rb") as compressed:
+                prefix = compressed.read(header_limit)
+        with tarfile.open(fileobj=io.BytesIO(prefix), mode="r:"):
+            pass
+    except (OSError, EOFError, zlib.error, tarfile.TarError, OverflowError) as exc:
+        raise ValueError(f"Docker image archive layer is not a valid tar: {name}") from exc
+
+
 def validate_image_archive(
     path: Path,
     expected_format: str | None = None,
@@ -194,11 +212,8 @@ def validate_image_archive(
                             layer_stream = bundle.extractfile(layer_member)
                             if layer_stream is None:
                                 raise ValueError("Docker image archive layer data could not be read")
-                            try:
-                                with tarfile.open(fileobj=io.BytesIO(layer_stream.read()), mode="r:"):
-                                    pass
-                            except (OSError, tarfile.TarError) as exc:
-                                raise ValueError(f"Docker image archive layer is not a valid tar: {layer_name}") from exc
+                            with layer_stream:
+                                _validate_docker_layer(layer_stream, layer_name)
                     detected = "docker"
             elif "index.json" in names and "oci-layout" in names:
                 layout = json.loads(bundle.extractfile(members["oci-layout"]).read())

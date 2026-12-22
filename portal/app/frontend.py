@@ -31,7 +31,7 @@ MIGRATED_PAGES = frozenset({"artifact_catalog.html", "artifact_recommendations.h
 
 
 MIGRATED_PAGES |= {"replica.html", "cyber_overrides.html", "runtime.html", "imported_releases.html"}
-MIGRATED_PAGES |= {"diagnostics.html", "topic_polling.html", "unclaimed_services.html"}
+MIGRATED_PAGES |= {"diagnostics.html", "storage.html", "topic_polling.html", "unclaimed_services.html"}
 
 
 def _field(value, name, default=None):
@@ -99,7 +99,9 @@ def _service_data(data, context, can, formatters):
     for permission in ("service.edit", "service.delete", "archive.request", "exception.request",
                        "exception.revoke", "poam.request", "remediation.execute", "scan.ingest", "service.export", "bundle.export", "approval.request", "approval.decide"):
         data["can"][permission] = {str(service_id): bool(can(permission, service_id)) if callable(can) else False}
-    data["view"] = _fields(view, ("version", "compliant", "archive"))
+    data["view"] = _fields(view, ("version", "compliant"))
+    # The view holds the latest archive event. Expose its presence, never the event itself.
+    data["view"]["archive"] = bool(_field(view, "archive"))
     data["view"]["service"] = service_data
     data["view"]["last_execution"] = _formatted(_field(view, "last_execution"), formatters.get("cats_datetime"))
     for key in ("skipped_images", "skipped_charts"):
@@ -174,6 +176,7 @@ def page_data(request, name, context, deployed_version=None, formatters=None):
         "read_only": bool(context.get("read_only")),
         "may_claim_accounts": bool(context.get("may_claim_accounts")),
         "may_manage_accounts": bool(context.get("may_manage_accounts")),
+        "may_manage_storage": bool(context.get("may_manage_storage")),
         "may_view_diagnostics": bool(context.get("may_view_diagnostics")),
         "may_manage_topic_sources": bool(context.get("may_manage_topic_sources")),
         "may_view_unclaimed": bool(context.get("may_view_unclaimed")),

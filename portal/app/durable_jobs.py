@@ -137,6 +137,9 @@ def submit(db, *, kind, payload, service_id=None, requested_by_id=None,
             existing = db.scalar(select(DurableJob).where(DurableJob.dedupe_key == dedupe_key))
             if existing:
                 return existing
+    if kind in {"discovery", "topic_intake_process", "remediation_execute", "remediation_deliver", "export", "patch_campaign_item"}:
+        from .storage_policy import guard_admission
+        guard_admission(db)
     count = db.scalar(select(func.count()).select_from(DurableJob).where(
         DurableJob.status.in_(("queued", "running"))))
     if count >= setting("CATS_JOB_QUEUE_CAPACITY", 200):

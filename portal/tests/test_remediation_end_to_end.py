@@ -166,7 +166,7 @@ def remediation_portal(monkeypatch, tmp_path):
                       "sbom_digest": "sha256:" + "b" * 64}}
         (out / "patch-result.json").write_text(json.dumps(result))
     monkeypatch.setattr(main, "_run_patch_job", patch_job)
-    from app import candidate_worker
+    from app import candidate_worker, rendering
     def configuration(source, report_path, **kwargs):
         report = {"SchemaVersion": 2, "Results": []}
         report_path.write_text(json.dumps(report))
@@ -179,18 +179,10 @@ def remediation_portal(monkeypatch, tmp_path):
         if completed.returncode:
             raise candidate_worker.RendererError('Fixture render failed')
         return {'stdout': completed.stdout}
-    def template(chart, **kwargs):
-        args = ['template', kwargs['release'], str(chart), '--namespace', kwargs['namespace']]
-        if kwargs['include_crds']:
-            args.append('--include-crds')
-        for value in kwargs.get('values', []):
-            args.extend(['--values', str(value)])
-        for value in kwargs.get('set_values', []):
-            args.extend(['--set-string', value])
-        return render('helm', args, kwargs['source_root'])
     monkeypatch.setattr(candidate_worker, 'scan_configuration', configuration)
     monkeypatch.setattr(candidate_worker, 'isolated_runner', render)
-    monkeypatch.setattr(candidate_worker, 'helm_template', template)
+    # Exercise real template staging for both the candidate and final bundle.
+    monkeypatch.setattr(rendering, 'isolated_runner', render)
     def worker_verification(directory, payload, plan, validation):
         checked = candidate_worker.validate_candidate(directory, payload, plan, validation)
         rendered = directory / ".cats-rendered.yaml"

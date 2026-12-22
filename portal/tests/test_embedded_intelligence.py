@@ -69,6 +69,47 @@ def test_install_skip_upgrade_and_history(env):
         assert status['sources'][0]['health'] == 'disabled'
         assert status['counts']['vex_statements'] == 1
 
+def test_postgres_retry_updates_planner_counts_before_vex_summary(env):
+    import os
+    import uuid
+    from sqlalchemy import event, text
+
+    url = os.environ.get('CATS_TEST_POSTGRES_URL')
+    if not url:
+        pytest.skip('Set CATS_TEST_POSTGRES_URL for the PostgreSQL import retry check')
+    engine = create_engine(url)
+    schema = 'vex_retry_' + uuid.uuid4().hex
+    estimates = []
+
+    def before_summary(connection, cursor, statement, parameters, context, executemany):
+        if 'count(distinct(vex_statements.product_id))' in statement.lower():
+            estimates.append(connection.execute(text("""
+                SELECT reltuples FROM pg_class
+                WHERE oid IN ('vex_statements'::regclass, 'cats_intelligence_import_docs'::regclass)
+                ORDER BY reltuples
+            """)).scalars().all())
+
+    try:
+        with engine.connect() as connection:
+            # Keep the schema and both attempts inside a rolled back transaction.
+            connection.execute(text(f'CREATE SCHEMA {schema}'))
+            connection.execute(text(f'SET LOCAL search_path TO {schema}'))
+            Base.metadata.create_all(connection)
+            factory = sessionmaker(connection, join_transaction_mode='create_savepoint')
+            directory = package(env)
+            attempt = connection.begin_nested()
+            assert install_package(factory, directory, key_path=env[3]) == 'installed'
+            attempt.rollback()
+            connection.execute(text('ANALYZE vex_statements'))
+            assert connection.scalar(text("SELECT reltuples FROM pg_class WHERE oid='vex_statements'::regclass")) == 0
+            event.listen(connection, 'before_cursor_execute', before_summary)
+            assert install_package(factory, directory, key_path=env[3]) == 'installed'
+            assert estimates == [[1, 1]]
+            assert connection.scalar(select(IntelligencePackageInstall.counts))['vex_statements'] == 1
+    finally:
+        engine.dispose()
+
+
 def test_signature_and_payload_tamper(env):
     directory = package(env)
     (directory/'manifest.sig').write_bytes(base64.b64encode(b'x'*64))

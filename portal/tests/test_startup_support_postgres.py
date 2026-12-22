@@ -120,6 +120,44 @@ def test_intelligence_restart_keeps_trigger_with_live_reader_and_fences_mutation
             previous = current
 
 
+def test_bulk_writes_share_one_generation_and_rollback_preserves_fence(postgres_engine):
+    token = text("SELECT token FROM intelligence_generation WHERE id = 1")
+    with postgres_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE intelligence_generation (id INTEGER PRIMARY KEY, token VARCHAR(36) NOT NULL)"))
+        connection.execute(text("CREATE TABLE vex_sources (id INTEGER PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE vex_statements (id INTEGER PRIMARY KEY)"))
+        install_generation_triggers(connection)
+        original = connection.scalar(token)
+
+    with postgres_engine.connect() as writer:
+        with writer.begin_nested() as nested:
+            writer.execute(text("INSERT INTO vex_sources VALUES (1)"))
+            assert writer.scalar(token) != original
+            nested.rollback()
+        assert writer.scalar(token) == original
+        writer.execute(text("INSERT INTO vex_sources VALUES (2)"))
+        pending = writer.scalar(token)
+        assert pending != original
+        writer.execute(text("INSERT INTO vex_statements VALUES (:n)"), [{"n": n} for n in range(100)])
+        assert writer.scalar(token) == pending
+        with postgres_engine.connect() as reader:
+            assert reader.scalar(token) == original
+            reader.execute(text("SET LOCAL lock_timeout = '150ms'"))
+            from sqlalchemy.exc import OperationalError
+            with pytest.raises(OperationalError) as held:
+                reader.execute(text("SELECT token FROM intelligence_generation WHERE id = 1 FOR SHARE"))
+            assert held.value.orig.sqlstate == "55P03"
+        writer.rollback()
+
+    with postgres_engine.begin() as writer:
+        assert writer.scalar(token) == original
+        writer.execute(text("INSERT INTO vex_statements VALUES (1)"))
+        committed = writer.scalar(token)
+        assert committed not in (original, pending)
+    with postgres_engine.connect() as reader:
+        assert reader.scalar(token) == committed
+
+
 def test_schema_only_restart_during_uncommitted_feed_import(postgres_engine, monkeypatch):
     from app import intelligence_importer as worker
     from app.vex_models import VexSource

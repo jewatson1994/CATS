@@ -66,12 +66,19 @@ def test_offline_verified_requires_every_measured_check():
     assert SchrodingerValidator._result(request("offline-bundle"), changed, True)["offlineVerified"] is False
 
 
-def test_oci_trust_and_destination_fail_closed(tmp_path):
-    validator = SchrodingerValidator(allowed_registries=["registry.test"])
+def test_oci_trust_and_destination_fail_closed(monkeypatch):
+    for name in ("CATS_VALIDATOR_OCI_CA_FILE", "SSL_CERT_FILE", "CATS_VALIDATOR_OCI_REGISTRY_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An untrusted registry must never reach Helm")
+
+    config = ValidationConfig(allow_network_egress=False)
+    validator = SchrodingerValidator(config, runner=forbidden, allowed_registries=["registry.test"])
     result = validator.validate(request("oci"))
     assert result["status"] == "COULD_NOT_VALIDATE"
     assert "configured registry CA" in result["reason"]
-    validator = SchrodingerValidator(allowed_registries=[])
+    validator = SchrodingerValidator(config, runner=forbidden, allowed_registries=[])
     assert "trusted destination" in validator.validate(request("oci"))["reason"]
 
 @pytest.mark.parametrize("field,value", [("request_id", None), ("request_id", "bad"), ("schema_version", "cats.validation/v1")])

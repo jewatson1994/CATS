@@ -80,7 +80,9 @@ def render_inputs(tool, args, cwd):
         yield args, cwd, False
         return
     with tempfile.TemporaryDirectory(prefix='cats-render-inputs-') as directory:
-        target = Path(directory)
+        # Use the same spelling as the cache and renderer when replacing the
+        # temporary root. Windows can return a differently cased temp path.
+        target = Path(directory).resolve(strict=True)
         for path, relative in files:
             output = target / relative
             output.parent.mkdir(parents=True, exist_ok=True)

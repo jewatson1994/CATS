@@ -7,6 +7,7 @@ from test_portal import Base, SessionLocal, csrf, new_client, setup_function
 from test_startup_support_postgres import postgres_engine
 from app import settings_worker as worker
 from app.durable_jobs import DurableJob, claim, execute
+from app.frontend import PAGE_MEDIA_TYPE
 from app.models import DependencyWatchlistEntry as Entry, DependencyWatchlistMatch as Match
 from app.models import Execution, PendingWatchlistDeletion, Service, utcnow
 from app.replica_models import ReplicaRecordMap
@@ -55,9 +56,13 @@ def test_navigation_during_watchlist_refresh_and_concurrent_edit(monkeypatch):
         task = executor.submit(execute, job, worker.handler, SessionLocal)
         try:
             assert started.wait(10)
-            # These requests must finish while the worker is deliberately stalled.
-            assert client.get("/").status_code == 200
-            assert client.get("/admin/dependency-watchlist").status_code == 200
+            # Request the same page data as client-side navigation while the worker is stalled.
+            headers = {"Accept": PAGE_MEDIA_TYPE}
+            dashboard = client.get("/", headers=headers)
+            assert dashboard.status_code == 200 and dashboard.json()["page"] == "dashboard"
+            watchlist = client.get("/admin/dependency-watchlist", headers=headers)
+            assert watchlist.status_code == 200 and watchlist.json()["page"] == "dependency_watchlist"
+            assert watchlist.json()["data"]["refresh_job"]["id"] == job.id
             assert save(client, entry_id=entry_id, name="other").status_code == 303
         finally:
             resume.set()

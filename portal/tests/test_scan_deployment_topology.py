@@ -28,7 +28,12 @@ def test_internal_control_listener_and_network_connectivity(deployment):
     assert worker["environment"]["CATS_SCAN_PORTAL_URL"] == "http://portal-control:8001"
     assert worker["depends_on"]["portal-control"]["condition"] == "service_healthy"
     public_only = {"CATS_DISCOVERY_GITLAB_SOURCES", "CATS_DISCOVERY_GITLAB_CA_FILE",
-                   "CATS_PUBLIC_URL", "SESSION_COOKIE_SECURE"}
+                   "CATS_PUBLIC_URL", "SESSION_COOKIE_SECURE",
+                   "CATS_DISCOVERY_UPLOAD_WRITER_GID", "CATS_IMAGE"}
+    assert portal["environment"]["CATS_DISCOVERY_UPLOAD_WRITER_GID"] == "10003"
+    assert portal["environment"]["CATS_IMAGE"] == portal["image"]
+    assert "CATS_DISCOVERY_UPLOAD_WRITER_GID" not in control["environment"]
+    assert "CATS_IMAGE" not in control["environment"]
     assert {key: value for key, value in control["environment"].items() if key not in public_only} == {
         key: value for key, value in portal["environment"].items() if key not in public_only}
     if "nginx" in services:

@@ -186,6 +186,15 @@ def _syslog(config, event):
         if transport == "tls":
             with _tls_context(config.get("ca_pem")).wrap_socket(sock, server_hostname=config["host"]) as secure:
                 secure.sendall(frame)
+                # Closing immediately can reset the connection while the TLS 1.3
+                # peer is still writing session tickets, discarding our frame.
+                # Send close_notify and allow a brief reply. One-way collectors
+                # may simply close or never reply after reading the whole frame.
+                try:
+                    secure.settimeout(0.25)
+                    secure.unwrap()
+                except OSError:
+                    pass
         else:
             sock.sendall(frame)
 

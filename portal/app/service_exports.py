@@ -66,14 +66,15 @@ def _service_mitigations_book(service_key: str, db: Session):
 
 
 def _service_findings_book(service_key: str, db: Session):
-    from .main import configuration_for_service
     from . import poam_compliance
-    service = db.scalar(select(Service).where(Service.service_key == service_key))
-    if service is None:
+    row = db.execute(select(Service, poam_compliance.service_policy_enabled())
+                     .where(Service.service_key == service_key)).one_or_none()
+    if row is None:
         raise HTTPException(404)
+    service, approved_poams = row
     latest_id = current_execution_id(db, service)
     now = utcnow()
-    configurations = {service.id: configuration_for_service(db, service)}
+    configurations = {service.id: {poam_compliance.SETTING: "true"}} if approved_poams else {}
     def export_rows():
         observations = db.execute(select(Finding.cve, Finding.severity, Finding.active,
             FindingObservation.image, FindingObservation.package, FindingObservation.installed_version,

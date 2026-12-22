@@ -374,6 +374,7 @@ function mockLegacyRelease(row: Record<string, any> = legacyRelease, mutation?: 
   vi.mocked(requestJson).mockImplementation(async (url, options) => {
     if (options?.method === 'POST') return mutation ? mutation(url, options) : {...row, revoked:true, can_revoke:false, revocation_reason:'Exposure found', revoked_at:'2026-11-14T12:00:00Z'};
     if (url.endsWith('/revision')) throw new ApiError('This approval has no governed revision', 404);
+    if (url.includes('/publication-status?')) return {items: [row]};
     return row;
   });
 }
@@ -382,6 +383,7 @@ it('pulls the image by its frozen artifact slot before publication completes', a
   vi.mocked(requestJson).mockImplementation(async url => {
     if (url.endsWith('/revision')) throw new ApiError('No governed revision', 404);
     if (url.endsWith('/pull')) return {status:'unavailable', reason:'Mapping unavailable.', routes:[]};
+    if (url.includes('/publication-status?')) return {items: [{id: 5, publish_status: 'queued'}]};
     return {...legacyRelease, publish_status:'queued', snapshot:{artifacts:[
       {kind:'chart', reference:'chart'}, {kind:'image', reference:image}]}};
   });

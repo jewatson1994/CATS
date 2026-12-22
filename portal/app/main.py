@@ -66,7 +66,7 @@ install_sqlalchemy_diagnostics(engine, SessionLocal.class_)
 install_sqlalchemy_diagnostics(background_engine, SessionLocal.class_)
 install_execution_summary_hooks(SessionLocal.class_)
 from .simplified_queries import upgrade_projection
-from .schema_migrations import create_index_if_missing
+from .schema_migrations import install_startup_indexes
 from . import dependency_queries
 from .helm_sources import normalize_chart_reference, oci_pull_arguments
 from .definition_acquisition import _collect_helm_source_files
@@ -112,7 +112,7 @@ from .overview import normalize_overview, overview_image_references
 from .helm_assessment_values import archive_digest, checked_values, open_values, sealed_values, submitted_values, save_job_values
 from .scan_artifacts import pack_scan_input, prepare_scan_input, public_job_root
 from .service_export import build_service_workbook, service_export_filename
-from .export_jobs import queued_export
+from .export_jobs import portfolio_service_ids, queued_export
 from .purpose_exports import CATALOG as PURPOSE_CATALOG, NAMES as PURPOSE_NAMES, default_template as purpose_default_template, template_for as purpose_template_for, template_policy as purpose_template_policy, template_for_service as purpose_template_for_service, policy_key as purpose_policy_key, validate_template as validate_purpose_template, setting_key as purpose_setting_key, workbook_for as purpose_workbook_for
 from .helm_diagram import build_helm_diagram
 from .architecture import build_architecture_graph
@@ -158,6 +158,7 @@ from .deployment_validation import (
 from .managed_validator_migrations import upgrade_connection as upgrade_validators
 from .exchange_migrations import migration_transaction, upgrade_connection
 from .preview_cleanup import preview_cleanup_lifespan
+from . import storage_policy
 # Lightweight additive upgrade for deployments created before service POC
 # metadata existed. This keeps the existing create_all-based deployment model
 # upgrade-safe without touching or deleting evidence.
@@ -359,27 +360,7 @@ with migration_transaction(engine) as connection:
         if revision_id:
             connection.execute(text("UPDATE deployment_validation_runs SET artifact_revision_id = :revision_id WHERE id = :run_id"),
                                {"revision_id": revision_id, "run_id": legacy["id"]})
-    # Composite indexes match the summary dashboard's bulk filters and latest-
-    # execution lookup. They are idempotent and safe for existing deployments.
-    for table, name, statement in (
-        ("findings", "ix_findings_service_active", "CREATE INDEX IF NOT EXISTS ix_findings_service_active ON findings (service_id, active)"),
-        ("policy_findings", "ix_policy_findings_service_active", "CREATE INDEX IF NOT EXISTS ix_policy_findings_service_active ON policy_findings (service_id, active)"),
-        ("executions", "ix_executions_service_scanned", "CREATE INDEX IF NOT EXISTS ix_executions_service_scanned ON executions (service_id, scanned_at)"),
-        ("oci_reassessment_events", "ix_oci_reassessment_events_scan_id", "CREATE INDEX IF NOT EXISTS ix_oci_reassessment_events_scan_id ON oci_reassessment_events (scan_id)"),
-        ("poam_entries", "ix_poam_service_status_due", "CREATE INDEX IF NOT EXISTS ix_poam_service_status_due ON poam_entries (service_id, status, due_date)"),
-        ("finding_observations", "ix_finding_observations_finding_id_id", "CREATE INDEX IF NOT EXISTS ix_finding_observations_finding_id_id ON finding_observations (finding_id, id)"),
-        # One (finding_id, execution_id, id) index is sufficient: keep the model's
-        # ix_obs_finding_execution_id and drop the identical legacy duplicate,
-        # which only doubled observation write and storage cost.
-        ("finding_observations", "ix_obs_finding_execution_id", "CREATE INDEX IF NOT EXISTS ix_obs_finding_execution_id ON finding_observations (finding_id, execution_id, id)"),
-        ("findings", "ix_findings_service_active_order", "CREATE INDEX IF NOT EXISTS ix_findings_service_active_order ON findings (service_id, active, episode_started, cve, id)"),
-        ("policy_findings", "ix_policy_findings_service_active_order", "CREATE INDEX IF NOT EXISTS ix_policy_findings_service_active_order ON policy_findings (service_id, active, episode_started, finding, id)"),
-        ("deployment_validation_runs", "ix_deployment_validation_artifact_revision", "CREATE INDEX IF NOT EXISTS ix_deployment_validation_artifact_revision ON deployment_validation_runs (artifact_revision_id)"),
-        ("exceptions", "ix_exceptions_finding_active", "CREATE INDEX IF NOT EXISTS ix_exceptions_finding_active ON exceptions (finding_id, revoked_at, starts_at, expires_at)"),
-        ("policy_exceptions", "ix_policy_exceptions_finding_active", "CREATE INDEX IF NOT EXISTS ix_policy_exceptions_finding_active ON policy_exceptions (policy_finding_id, revoked_at, starts_at, expires_at)"),
-    ):
-        create_index_if_missing(connection, table, name, statement)
-    connection.execute(text("DROP INDEX IF EXISTS ix_finding_observations_finding_execution_id"))
+    install_startup_indexes(connection)
 seed_auth()
 
 
@@ -1456,7 +1437,10 @@ def page_context(auth: AuthContext, **values):
     service = values.get("service") or (view.get("service") if isinstance(view, dict) else getattr(view, "service", None))
     imported = False
     service_id = service.get("id") if isinstance(service, dict) else getattr(service, "id", None)
-    if service_id is not None:
+    header = values.pop("_findings_header", None)
+    if header is not None and service_id == header.Service.id:
+        imported = header.imported
+    elif service_id is not None:
         service_db = next((object_session(item) for item in (service, auth.user)
                            if getattr(item, "_sa_instance_state", None) is not None
                            and object_session(item) is not None), None)
@@ -1535,6 +1519,7 @@ def page_context(auth: AuthContext, **values):
     return {
         "may_claim_accounts": access_requests.is_cybersecurity(auth),
         "may_view_unclaimed": may_view_unclaimed(auth),
+        "may_manage_storage": may_run_setup(auth),
         "may_manage_topic_sources": not is_replica() and auth.can_manage_group(None),
         "may_manage_accounts": auth.has("user.manage") or access_requests.is_cybersecurity(auth),
         "may_manage_risk_policy": any(a.service_id is None and "config.manage" in (a.role.permissions or []) for a in auth.effective_assignments),
@@ -1664,10 +1649,14 @@ def remediation_enabled(db: Session) -> bool:
     return get_global_configuration(db).get("remediation_enabled") == "true"
 
 
-def configuration_for_service(db: Session, service: Service) -> dict[str, str]:
+def configuration_for_service(db: Session, service: Service, header=None) -> dict[str, str]:
     """Apply the sole owning group's policies; legacy conflicts remain readable."""
     from .imported_services import uses_imported_evidence
-    if uses_imported_evidence(db, service.id):
+    if header is not None and header.Service is service:
+        imported = is_replica() or header.imported
+    else:
+        imported = uses_imported_evidence(db, service.id)
+    if imported:
         from .replica_findings import configuration
         return configuration(db, service.id, CONFIG_DEFAULTS)
     configuration = get_configuration(db, None)
@@ -4498,12 +4487,12 @@ def _parse_compose_variables(raw: Any) -> dict[str, str]:
     from .compose_ingestion import ComposeInputError, MAX_VARIABLE_BYTES, validate_variables
     try:
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_VARIABLE_BYTES:
-            raise ComposeInputError("Compose variable values exceed the allowed input size.")
+            raise ComposeInputError("Limit total size to 64 KiB.")
         return validate_variables(json.loads(raw))
     except ComposeInputError as exc:
         raise HTTPException(422, str(exc)) from None
     except (ValueError, UnicodeError, RecursionError):
-        raise HTTPException(422, "Compose variable values must be a valid JSON object of names and text values.") from None
+        raise HTTPException(422, "Use a JSON object of text values.") from None
 
 
 async def _compose_inspection_files(request: Request) -> str | None:
@@ -5127,11 +5116,19 @@ def ingest_public_scan(
     """
     if auth.accessible_service_ids("scan.ingest") == set():
         raise HTTPException(status_code=403, detail="Scan ingest permission is required")
-    _authorized_public_job(job_id, auth, request)
-    with PUBLIC_JOB_LOCK:
-        if job_id not in PUBLIC_JOBS:
+    job = _authorized_public_job(job_id, auth, request)
+    if request is not None:
+        # The automatic coordinator already holds the row lock. For a manual
+        # attachment, re-read after any concurrent cleanup and keep the lock
+        # through the commit that makes the execution reference visible.
+        row = scan_coordination.lock_scan_workspace(db, job_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Job not found or expired")
-        job = PUBLIC_JOBS[job_id]
+        if job != row.payload:
+            job = dict(row.payload)
+            _check_public_job_access(job, auth, request)
+        if job.get("files_expired") or job.get("history_only"):
+            raise HTTPException(409, "The scan files have expired. Restore the workspace or run another scan.")
     from .oci_lifecycle import guard_reassessment_ingest
     guard_reassessment_ingest(db, job_id, job=job, service_key=service_id,
                               service_version=service_version, scan_scope=scan_scope)
@@ -5849,6 +5846,7 @@ def public_patch_submit(
     db: Session = Depends(get_db),
     auth: AuthContext | None = Depends(optional_user),
 ):
+    storage_policy.guard_admission(db)
     source_mode = source_mode.strip().lower()
     output_mode = output_mode.strip().lower()
     # Registry credentials are administrator-managed. Ignore legacy form
@@ -8403,7 +8401,13 @@ def service_detail(
             selectinload(Service.groups),
             selectinload(Service.images),
         )
-    service = db.scalar(service_query)
+    header = None
+    if narrow_findings and (simplified or findings_view == "raw"):
+        from .service_tab_queries import findings_header
+        header = findings_header(db, service_query)
+        service = header.Service if header is not None else None
+    else:
+        service = db.scalar(service_query)
     if not service:
         raise HTTPException(404)
     now = utcnow()
@@ -8419,7 +8423,8 @@ def service_detail(
     elif findings_view == "raw":
         simplified = False
         overview = False
-    configuration = configuration_for_service(db, service)
+    configuration = (configuration_for_service(db, service, header) if header is not None
+                     else configuration_for_service(db, service))
     from .replica_findings import evidence_time
     now = evidence_time(configuration, now)
     if narrow_findings and simplified:
@@ -8429,7 +8434,7 @@ def service_detail(
         from .simplified_queries import group_page
         from .exchange_routes import history_version_choices
         view, service, _ = prepare_service_tab_view(db, service, now, configuration, service_view,
-                                                   header_only=True)
+                                                   header_only=True, header=header)
         latest_execution = max(view_executions(service.executions, configuration),
             key=lambda item: (aware(item.scanned_at), item.id), default=None)
         severity = [part.strip() for value in severity for part in value.split(',') if part.strip()]
@@ -8439,9 +8444,7 @@ def service_detail(
                 state=finding_state, finding_type=finding_type, severities=severity, query=q, resource=resource)
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
-        archive_pending = bool(db.scalar(select(WorkflowRequest.id).where(
-            WorkflowRequest.request_type == "archive", WorkflowRequest.service_id == service.id,
-            WorkflowRequest.status == "pending")))
+        archive_pending = header.archive_pending
         params = [("overview", "false"), ("finding_state", finding_state),
                   ("finding_type", finding_type), ("page_size", page_size)]
         if findings or findings_view:
@@ -8454,7 +8457,7 @@ def service_detail(
         selector = 'findings_view=simplified&' if findings or findings_view else ''
         clear_filters_url = f"/services/{urllib.parse.quote(service_key, safe='')}?overview=false&{selector}finding_state={urllib.parse.quote(finding_state)}&finding_type={urllib.parse.quote(finding_type)}&page_size={page_size}"
         return templates.TemplateResponse(request, "service_simplified.html", page_context(auth,
-            _date_configuration=configuration, view=view,
+            _date_configuration=configuration, view=view, _findings_header=header,
             finding_state=finding_state,
             history_versions=history_version_choices(db, service), simplified_findings=simplified_findings,
             now=now, finding_type=finding_type, archive_pending=archive_pending,
@@ -8476,7 +8479,8 @@ def service_detail(
         from .service_tab_queries import prepare_service_tab_view
         from .validation_queries import latest_run
         severity = [part.strip() for value in severity for part in value.split(",") if part.strip()]
-        view, service, current_scan = prepare_service_tab_view(db, service, now, configuration, service_view, header_only=True)
+        view, service, current_scan = prepare_service_tab_view(db, service, now, configuration, service_view,
+                                                              header_only=True, header=header)
         latest_execution = max(view_executions(service.executions, configuration), key=lambda item: (aware(item.scanned_at), item.id), default=None)
         if finding_state == "warnings":
             other_items = [item for item in view["warning_items"] if item.get("type") not in {"CVE", "Exception"}]
@@ -8507,9 +8511,7 @@ def service_detail(
         from .finding_classification import is_current
         severity_options = raw_states.severity_options(db, service.id, configuration, now, classified=is_current(
             db, service.id, configuration, now, latest_execution.id if latest_execution else None))
-        archive_pending = bool(db.scalar(select(WorkflowRequest.id).where(
-            WorkflowRequest.request_type == "archive", WorkflowRequest.service_id == service.id,
-            WorkflowRequest.status == "pending")))
+        archive_pending = header.archive_pending
         pagination_params = [("overview", "false"), ("findings_view", "raw"),
             ("finding_state", finding_state), ("finding_type", finding_type), ("page_size", page_size)]
         if q.strip(): pagination_params.append(("q", q.strip()))
@@ -8529,7 +8531,7 @@ def service_detail(
                 else:
                     item["images"] = [item["evidence_image"]] if item.get("evidence_image") else []
         return templates.TemplateResponse(request, "service.html", page_context(auth,
-            _date_configuration=configuration, remediation_enabled=remediation_enabled(db),
+            _date_configuration=configuration, remediation_enabled=remediation_enabled(db), _findings_header=header,
             view=view, history_versions=history_version_choices(db, service), findings=[], affected_images=affected_images,
             policy_findings=[], noncompliance_items=noncompliance_items, warning_items=warning_items, now=now,
             active_exception=active_exception, finding_state=finding_state,
@@ -8578,10 +8580,8 @@ def service_detail(
             db, service, now, configuration, service_view, raw_summary,
             state=finding_state, finding_type=finding_type, severities=severity,
             query=q, resource=resource, page=page, page_size=page_size, severity_query=severity_query,
-            policy_severity_query=policy_severity_query)
-        archive_pending = bool(db.scalar(select(WorkflowRequest.id).where(
-            WorkflowRequest.request_type == "archive", WorkflowRequest.service_id == service.id,
-            WorkflowRequest.status == "pending")))
+            policy_severity_query=policy_severity_query, header=header)
+        archive_pending = header.archive_pending
         pagination_params = [("overview", "false"), ("findings_view", "raw"),
             ("finding_state", finding_state), ("finding_type", finding_type), ("page_size", page_size)]
         if q.strip(): pagination_params.append(("q", q.strip()))
@@ -8593,7 +8593,7 @@ def service_detail(
         # Untracked copy, read only when configuration rows need remediation classes.
         latest_payload = execution_payload(db, latest_execution.id) if result["policy_findings"] and latest_execution else {}
         return templates.TemplateResponse(request, "service.html", page_context(auth,
-            _date_configuration=configuration, remediation_enabled=remediation_enabled(db),
+            _date_configuration=configuration, remediation_enabled=remediation_enabled(db), _findings_header=header,
             view=view, history_versions=history_version_choices(db, service),
             findings=result["findings"], policy_findings=result["policy_findings"],
             affected_images=affected_images, noncompliance_items=[], now=now,
@@ -10373,8 +10373,7 @@ def scoped_poam_export_entries(db: Session, auth: AuthContext, service_id: int |
     if service_id is not None:
         service_ids = {service_id} if service_ids is None else service_ids & {service_id}
     if service_term:
-        matching = set(db.scalars(select(Service.id).where(or_(Service.name.ilike(f"%{service_term}%"), Service.service_key.ilike(f"%{service_term}%")))).all())
-        service_ids = matching if service_ids is None else service_ids & matching
+        service_ids = set(portfolio_service_ids(db, service_ids, service_term))
     return poam_export_entries(db, service_ids, status_filter=status_filter, due_overdue=due_overdue)
 
 
@@ -11581,6 +11580,60 @@ def create_group(
     return RedirectResponse("/admin?saved=1", status_code=303)
 
 
+def storage_admin(auth: AuthContext = Depends(require_global_config_scope)):
+    if not may_run_setup(auth):
+        raise HTTPException(403, "Storage requires a global administrator on the main deployment.")
+    return auth
+
+
+@app.get("/admin/storage", response_class=HTMLResponse)
+def storage_page(request: Request, auth: AuthContext = Depends(storage_admin)):
+    return templates.TemplateResponse(request, "storage.html", page_context(auth))
+
+
+@app.get("/api/admin/storage")
+def storage_overview(offset: int = 0, db: Session = Depends(get_db), auth: AuthContext = Depends(storage_admin)):
+    return storage_policy.snapshot(db, max(0, offset))
+
+
+@app.post("/api/admin/storage")
+def storage_action(action: str = Form(), csrf_token: str = Form(), policy: str = Form(""),
+                   revision: int = Form(), archive_id: str = Form(""),
+                   db: Session = Depends(get_db), auth: AuthContext = Depends(storage_admin)):
+    check_csrf(auth, csrf_token)
+    state = storage_policy.get_state(db, lock=True)
+    if revision != state.revision:
+        raise HTTPException(409, "Storage settings changed. Reload this page before continuing.")
+    if action == "save":
+        try:
+            parsed = storage_policy.Policy.model_validate_json(policy)
+        except ValueError:
+            raise HTTPException(422, "Check the category rules, archive prefix and increasing disk thresholds.") from None
+        if any(r.action == "archive" for r in parsed.rules.values()):
+            if not state.destinations.get(parsed.backend, {}).get("configured"):
+                raise HTTPException(409, "Configure archive storage on the cleanup worker first.")
+        state.policy = parsed.model_dump()
+        state.revision += 1
+    elif action in ("preview", "cleanup", "restore"):
+        if not storage_policy.enabled():
+            raise HTTPException(409, "Enable the cleanup worker before requesting a run.")
+        if not state.heartbeat or utcnow() - aware(state.heartbeat) > timedelta(seconds=90):
+            raise HTTPException(409, "Wait for the cleanup worker to check in before starting a run.")
+        runs = storage_policy.StorageRun
+        if db.scalar(select(runs.id).where(runs.status.in_(("running", "queued"))).limit(1)):
+            raise HTTPException(409, "A storage operation is already in progress.")
+        if action == "restore":
+            receipt = db.get(storage_policy.StorageArchive, archive_id)
+            if not receipt or receipt.restored_at:
+                raise HTTPException(409, "This archive cannot be restored.")
+        db.add(runs(action=action, archive_id=archive_id if action == "restore" else None, actor=auth.user.username))
+    else:
+        raise HTTPException(422, "Unknown storage operation")
+    record_audit(db, auth, "storage." + action, "portal", archive_id if action == "restore" else "global")
+    db.commit()
+    return {"ok": True}
+
+
 @app.get("/admin/initial-setup", response_class=HTMLResponse)
 def initial_setup(request: Request, step: str = "", db: Session = Depends(get_db),
                   auth: AuthContext = Depends(require_initial_setup)):
@@ -12338,12 +12391,20 @@ def test_oidc_configuration(csrf_token: str = Form(), db: Session = Depends(get_
     return RedirectResponse(f"/admin/configuration?saved=1&oidc_result={urllib.parse.quote(result)}", status_code=303)
 
 
+@app.get("/admin/configuration/registries")
+def registry_settings(db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope)):
+    if is_replica():
+        raise HTTPException(403, detail="Scanning and patching are unavailable in replica mode")
+    return {"items": configured_registries(get_global_configuration(db))}
+
+
 @app.post("/admin/configuration/registries")
 def save_registry_configuration(
     csrf_token: str = Form(), from_setup: bool = Form(False), registry_id: str = Form(default=""), display_name: str = Form(default=""),
     endpoint: str = Form(default=""), namespace: str = Form(default=""), auth_mode: str = Form(default="none"),
     use_for_remediation: bool = Form(default=False),
     username: str = Form(default=""), password: str = Form(default=""), action: str = Form(default="save"),
+    from_registry: bool = Form(False),
     db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope),
 ):
     check_csrf(auth, csrf_token)
@@ -12353,6 +12414,14 @@ def save_registry_configuration(
     registries = parse_json(configuration.get("oci_registries"), [])
     if not isinstance(registries, list): registries = []
     registry_id = registry_id.strip() or uuid.uuid4().hex[:12]
+    existing = next((item for item in registries if str(item.get("id")) == registry_id), None)
+    if action == "create":
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", registry_id):
+            raise HTTPException(422, detail="Start the registry ID with a letter or number and use only letters, numbers, periods, underscores or hyphens")
+        if existing is not None:
+            raise HTTPException(409, detail="This registry ID is already in use. Choose another ID or edit the existing registry.")
+    elif action == "update" and existing is None:
+        raise HTTPException(404, detail="This registry was removed. Refresh the page before making more changes.")
     if action == "delete":
         registries = [item for item in registries if str(item.get("id")) != registry_id]
     else:
@@ -12365,7 +12434,19 @@ def save_registry_configuration(
                 raise HTTPException(422, detail="Enter both a registry username and a password or token")
         if auth_mode not in {"none", "credentials"}:
             raise HTTPException(422, detail="Unsupported registry authentication mode")
-        existing = next((item for item in registries if str(item.get("id")) == registry_id), None)
+        if from_registry:
+            if not display_name.strip() or len(display_name.strip()) > 120:
+                raise HTTPException(422, detail="Enter a registry name of up to 120 characters")
+            parsed = urllib.parse.urlsplit(endpoint)
+            if parsed.path or (auth_mode == "credentials" and parsed.scheme != "https"):
+                raise HTTPException(422, detail="Enter a registry host, put the project in the prefix and use HTTPS for credentials")
+            namespace = namespace.strip().strip("/")
+            if len(namespace) > 240 or (namespace and not re.fullmatch(r"[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*", namespace)):
+                raise HTTPException(422, detail="Enter a lowercase repository or project prefix without a tag or digest")
+        if auth_mode == "credentials":
+            retained = existing and existing.get("password") and existing.get("endpoint") == endpoint
+            if not username.strip() or (not password.strip() and not retained):
+                raise HTTPException(422, detail="Enter a username and password or token for this registry endpoint")
         if existing is None:
             existing = {"id": registry_id}
             registries.append(existing)
@@ -12376,12 +12457,17 @@ def save_registry_configuration(
             for item in registries:
                 if item is not existing:
                     item["use_for_remediation"] = False
-        if password.strip(): existing["password"] = encrypt_secret(password.strip())
+        if auth_mode == "none":
+            existing.update(username="", password="")
+        elif password.strip():
+            existing["password"] = encrypt_secret(password.strip())
         existing.setdefault("password", "")
-        existing.setdefault("status", "Not tested")
+        existing.update(status="Not tested", status_detail="")
     _set_config_value(db, auth, "oci_registries", json.dumps(registries), None)
     record_audit(db, auth, "configuration.oci_registry_updated", "portal", "global", registry_id=registry_id, registry_action=action)
     db.commit()
+    if from_registry:
+        return {"items": configured_registries({"oci_registries": json.dumps(registries)})}
     if from_setup:
         return RedirectResponse("/admin/initial-setup?step=registries", status_code=303)
     return RedirectResponse("/admin/configuration?saved=1", status_code=303)
@@ -12390,6 +12476,7 @@ def save_registry_configuration(
 @app.post("/admin/configuration/registry-test")
 def test_registry_configuration(
     registry_id: str = Form(), csrf_token: str = Form(), from_setup: bool = Form(False),
+    from_registry: bool = Form(False),
     db: Session = Depends(get_db), auth: AuthContext = Depends(require_global_config_scope),
 ):
     check_csrf(auth, csrf_token)
@@ -12427,6 +12514,8 @@ def test_registry_configuration(
     _set_config_value(db, auth, "oci_registries", json.dumps(registries), None)
     record_audit(db, auth, "configuration.oci_registry_tested", "portal", "global", registry_id=registry_id, status=status_text)
     db.commit()
+    if from_registry:
+        return {"items": configured_registries({"oci_registries": json.dumps(registries)}), "message": detail}
     if from_setup:
         return RedirectResponse("/admin/initial-setup?step=registries", status_code=303)
     return RedirectResponse("/admin/configuration?saved=1", status_code=303)
@@ -13121,7 +13210,8 @@ def approved_releases_page(request: Request, auth: AuthContext = Depends(require
 
 @app.get("/admin/approved-release-destinations")
 def approved_release_destinations_page(request: Request, auth: AuthContext = Depends(require_user)):
-    cyber_approvals._permission(auth, "release.destination.manage")
+    if is_replica() or not auth.can_manage_group(None):
+        cyber_approvals._permission(auth, "release.destination.manage")
     return templates.TemplateResponse(request, "approved_release_destinations.html", page_context(auth))
 
 

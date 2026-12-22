@@ -315,8 +315,9 @@ source "$1"
 
 
 def test_tracked_runtime_shell_scripts_have_lf_and_valid_syntax(bash):
-    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True,
-                             check=True).stdout.decode().split("\0")
+    listing = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True)
+    assert listing.returncode == 0, listing.stderr.decode(errors="replace")
+    tracked = listing.stdout.decode().split("\0")
     checked = []
     for name in filter(None, tracked):
         path = ROOT / name

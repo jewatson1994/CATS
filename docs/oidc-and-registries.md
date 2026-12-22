@@ -1,6 +1,6 @@
 # OIDC and OCI registry configuration
 
-CATS keeps identity-provider settings and reusable OCI registry profiles in the global **Administration → Configuration** page. Only global configuration administrators can change them. Secrets are encrypted at rest with Fernet and are never rendered back into forms, reports, logs, or patch job metadata.
+Global configuration administrators manage identity providers under **Administration → Settings** and reusable registry profiles under **Settings → OCI Registry**. Release administrators can also open **Administration → OCI Registry** directly. Saved passwords and tokens are encrypted at rest and never sent back to the form.
 
 ## Encryption key
 
@@ -55,6 +55,12 @@ Linking preserves local password recovery and account enablement. A disabled acc
 
 ## Reusable OCI registries
 
-Add a registry profile with an HTTPS endpoint, optional namespace, and either anonymous or credential authentication. Patch input pages expose saved profiles as optional source/destination selectors. Selecting a profile supplies its username/token to that job without copying the secret into the job configuration. Source and destination profiles are independent, so a public source can be patched and pushed to a private destination.
+Choose **Private registry** for authenticated scanning or **Public registry** for anonymous scanning. Enter the HTTPS host separately from any repository prefix. A private connection requires a username and password or token. Leave the token blank during an edit to retain it for the same host. Switching to public access removes both credentials. Scanners configured with mounted Docker credentials still require that mount.
+
+Leave **Advanced registry ID** blank to generate an ID, or enter a unique ID if an integration needs one. Saved connections keep their original IDs.
+
+Choose **Patching** to preselect remediation staging. You can also mark an existing connection for staging when you edit it. Only one profile can be the staging registry, so check which connection will be replaced. Give the staging account push and pull access. Patch jobs can use separate saved profiles for source and destination without copying passwords into the job configuration.
+
+Choose **[Release destination](cyber-approved-releases.md#configure-destinations)** to publish approved releases and set up pulls in one save. Use **Advanced distribution** to manage upstream connections, mappings and machine accounts individually. **OCI monitoring** links to signed release sources and synchronization for authorized operators.
 
 Use **Test** on a profile to perform a short `/v2/` reachability check. The result stores only `Reachable`/`Unavailable` and a sanitized detail. Delete a profile when it is no longer needed.

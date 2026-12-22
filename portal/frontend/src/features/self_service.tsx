@@ -10,6 +10,7 @@ import {ErrorDetails} from '../components/ErrorDetails';
 import type {Diagnostic} from '../diagnostics';
 
 interface ScanJob extends JobState {
+  files_expired?: boolean;
   status: string; started_at?: string | null; finished_at?: string | null; phase?: string;
   skipped_charts?: string[]; compose_preview?: boolean;
   intelligence?: { status: string; databases: Record<string, { version?: string; built?: string; status?: string }> };
@@ -92,7 +93,8 @@ function Workspace({ initial }: { initial: SelfServiceData }) {
   const status = job?.status || 'queued';
   const phase = job?.phase || 'queued';
   const terminal = ['complete', 'incomplete', 'error', 'cancelled'].includes(status);
-  const resultsReady = ['complete', 'incomplete'].includes(status);
+  const expired = Boolean(job?.files_expired);
+  const resultsReady = !expired && ['complete', 'incomplete'].includes(status);
   const selectedIngest = manualIngest?.scope === scope ? manualIngest : null;
   const ingestTarget = selectedIngest?.service || data.ingest_service_id;
   const ingestVersion = selectedIngest?.version || data.ingest_service_version;
@@ -111,7 +113,7 @@ function Workspace({ initial }: { initial: SelfServiceData }) {
     setIngestRetry(value => value + 1);
   }
   useEffect(() => {
-    if (sbom || !base || !terminal || submitting) return;
+    if (sbom || !base || !terminal || expired || submitting) return;
     const controller = new AbortController();
     requestJson<PageEnvelope>('/scan', {signal: controller.signal, headers: {Accept: PAGE_MEDIA_TYPE}})
       .then(response => {
@@ -123,7 +125,7 @@ function Workspace({ initial }: { initial: SelfServiceData }) {
         }));
       }).catch(() => { /* Retain the last known targets if refresh is unavailable. */ });
     return () => controller.abort();
-  }, [sbom, base, terminal, submitting]);
+  }, [sbom, base, terminal, expired, submitting]);
   useEffect(() => {
     if (sbom || preview || !base || !resultsReady || !ingestTarget) return;
     let active = true;
@@ -211,7 +213,8 @@ function Workspace({ initial }: { initial: SelfServiceData }) {
         {error && <div role="alert">Unable to read scan status.<ErrorDetails diagnostic={pollingDiagnostic} message={errorMessage(error)} admin={data.may_view_diagnostics === true}/><button type="button" onClick={retry}>Retry status</button></div>}
         {ingestState === 'error' && <div role="alert">Ingest failed.<ErrorDetails diagnostic={ingestDiagnostic} message={ingestError} admin={data.may_view_diagnostics === true}/><button type="button" onClick={() => { ingestRequests.delete(ingestKey); setIngestRetry(value => value + 1); }}>Retry ingestion</button></div>}
         {!sbom && !!job?.skipped_charts?.length && <details><summary>Charts not acquired</summary><ul>{job.skipped_charts.map((entry, index) => <li key={index}>{entry}</li>)}</ul></details>}
-        {terminal && status !== 'cancelled' && <div className="scan-result-actions">{!sbom && !preview && <>{download('overview.html', 'Open HTML overview', resultsReady)}{download('results/view', 'Detailed results', resultsReady)}{download('export.xlsx', 'Download Excel', resultsReady)}</>}{download(sbom ? 'sboms' : 'artifacts', sbom ? 'Download SBOMs' : 'Download artifacts')}{download('logs', 'View debug log')}</div>}
+        {terminal && expired && <p role="status">These job files have expired. Run a new scan or ask an administrator to check for an archive.</p>}
+        {terminal && !expired && status !== 'cancelled' && <div className="scan-result-actions">{!sbom && !preview && <>{download('overview.html', 'Open HTML overview', resultsReady)}{download('results/view', 'Detailed results', resultsReady)}{download('export.xlsx', 'Download Excel', resultsReady)}</>}{download(sbom ? 'sboms' : 'artifacts', sbom ? 'Download SBOMs' : 'Download artifacts')}{download('logs', 'View debug log')}</div>}
         {['preparing', 'queued', 'running'].includes(status) && <div className="scan-result-actions"><button type="button" className="secondary-button" disabled={cancelling} onClick={cancel}>{cancelling ? 'Cancelling…' : preview ? 'Cancel preview' : 'Cancel scan'}</button></div>}
         {cancelError && <p role="alert">Unable to cancel scan. {cancelError}</p>}
       </div> : <p className="muted self-service-status">{data.status_message || (sbom ? 'Generated documents are temporary and are not attached to a portal service.' : 'Results are temporary and are not attached to a portal service.')}</p>}

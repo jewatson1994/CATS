@@ -157,6 +157,13 @@ body > #root > header, header:has(> .brand) {
   background: var(--surface) !important; color: var(--text) !important; box-shadow: 0 0 0 1px var(--border);
 }
 .panel-actions > .request-tabs, .heading-actions > .request-tabs { margin: 0 !important; }
+.heading-actions:has(> .lifecycle-tabs) { min-width: 0; max-width: 100%; }
+.lifecycle-tabs { flex-wrap: wrap; }
+@media (max-width: 480px) {
+  .lifecycle-tabs { width: 100%; }
+  .lifecycle-tabs a { flex: 1 1 auto; justify-content: center; }
+  .lifecycle-tabs:has(> :nth-child(4)) a { flex-basis: calc(50% - 1px); white-space: normal; text-align: center; }
+}
 .settings-nav a { border-radius: var(--radius-md) !important; font-size: var(--text-sm); }
 .settings-nav a[aria-current="page"] { background: color-mix(in srgb, var(--accent) 14%, transparent) !important; border-color: transparent !important; color: var(--text) !important; }
 

@@ -15,7 +15,7 @@ from app.models import Execution, Finding, Group, Role, Service, ServiceImage, U
 
 
 @pytest.mark.parametrize("source", ["portal", "scheduled", "project", "project-partial", "project-transferred"])
-def test_http_claim_transfer_worker_execution_and_real_service_ingest(database, monkeypatch, tmp_path, source):
+def test_http_claim_transfer_worker_execution_and_real_service_ingest(database, monkeypatch, tmp_path, source, scanner_process):
     scheduled = source == "scheduled"
     project = source.startswith("project")
     partial = source == "project-partial"
@@ -87,8 +87,7 @@ def test_http_claim_transfer_worker_execution_and_real_service_ingest(database, 
         assert claim['job']['credential_policy'] == "public"
         assert 'project_credential_id' not in claim['job']
 
-    class ScannerStandIn:
-        returncode = 0
+    class ScannerStandIn(scanner_process):
         def __init__(self, command, **kwargs):
             output = Path(command[-1])
             (output / 'scan-summary.json').write_text(json.dumps({'status': 'incomplete' if partial else 'complete',
@@ -103,7 +102,7 @@ def test_http_claim_transfer_worker_execution_and_real_service_ingest(database, 
                                      'description': 'Wrong', 'version': 'v100', 'groups': ['Incorrect']}
                 result['scan_scope'] = 'service'
             (output / 'portal-result.json').write_text(json.dumps(result), encoding='utf-8')
-        def poll(self): return 0
+
     monkeypatch.setattr(scan_worker.subprocess, 'Popen', ScannerStandIn)
 
     class ResponseAdapter:

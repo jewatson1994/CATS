@@ -1,4 +1,5 @@
-import {act, fireEvent, render, screen} from '@testing-library/react';
+import {act, fireEvent, render, screen, within} from '@testing-library/react';
+import {OperatingMode} from '../operatingMode';
 import {afterEach, expect, it, vi} from 'vitest';
 import {Page} from './dashboard';
 
@@ -9,6 +10,18 @@ const pending = {posture_preparing: 1, posture_assessed: 0, total_count: 1,
 const loaded = {posture_preparing: 0, total_count: 1,
   rows: [{service: {service_key: 'demo', name: 'Demo'}, status: 'GREEN', kind: 'VERIFIED'}], compliant_count: 1};
 const shell = {dashboard_url: '/api/dashboard/services?lifecycle=active'};
+it('groups the claim queue with service lifecycle navigation only for permitted full-mode users', () => {
+  const view = (mode: 'full' | 'replica', allowed: boolean) =>
+    <OperatingMode.Provider value={mode}><Page data={{...loaded, lifecycle: 'staged', may_view_unclaimed: allowed}}/></OperatingMode.Provider>;
+  const {rerender} = render(view('full', true));
+  expect(screen.queryByText(/^As of\s*$/)).not.toBeInTheDocument();
+  const nav = within(screen.getByRole('navigation', {name: 'Service lifecycle'}));
+  expect(nav.getByRole('link', {name: 'Unclaimed Services'})).toHaveAttribute('href', '/unclaimed-services');
+  rerender(view('replica', true));
+  expect(screen.queryByText('Unclaimed Services')).not.toBeInTheDocument();
+  rerender(view('full', false));
+  expect(screen.queryByText('Unclaimed Services')).not.toBeInTheDocument();
+});
 it('loads the Services dashboard asynchronously after rendering its heading', async () => {
   vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response(JSON.stringify({views:[], compliant_count:4, noncompliant_count:2}), {headers:{'content-type':'application/json'}})));
   render(<Page data={{dashboard_url:'/api/dashboard/services?lifecycle=active'}}/>);

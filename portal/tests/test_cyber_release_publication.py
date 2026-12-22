@@ -29,6 +29,25 @@ def environment(tmp_path, monkeypatch):
     return publication_environment(tmp_path, monkeypatch, in_memory_registry=True)
 
 
+def write_service_evidence(path, service_id, service_key):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import main, portable_release_capture
+    from app.database import Base
+    from app.models import Service
+    engine = create_engine('sqlite://')
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        service = Service(id=service_id, service_key=service_key, name='Demo')
+        db.add(service)
+        db.flush()
+        state = portable_release_capture.capture(db, service, {})
+    engine.dispose()
+    with ZipFile(path, "w") as archive:
+        archive.writestr("findings.json", '{"findings":[]}')
+        archive.writestr('replica-service.json', publication.canonical(state))
+
+
 def publication_environment(tmp_path, monkeypatch, *, in_memory_registry):
     stores = {}
 
@@ -137,22 +156,7 @@ def publication_environment(tmp_path, monkeypatch, *, in_memory_registry):
     digest = release_oci._digest(content)
     source.data["manifests"][digest] = content
     evidence = tmp_path / "evidence.zip"
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import Session
-    from app import main, portable_release_capture
-    from app.database import Base
-    from app.models import Service
-    engine = create_engine('sqlite://')
-    Base.metadata.create_all(engine)
-    with Session(engine) as db:
-        service = Service(id=12, service_key='demo', name='Demo')
-        db.add(service)
-        db.flush()
-        state = portable_release_capture.capture(db, service, {})
-    engine.dispose()
-    with ZipFile(evidence, "w") as archive:
-        archive.writestr("findings.json", '{"findings":[]}')
-        archive.writestr('replica-service.json', publication.canonical(state))
+    write_service_evidence(evidence, 12, "demo")
     chart = tmp_path / "chart.tgz"
     with tarfile.open(chart, "w:gz") as archive:
         data = b"apiVersion: v2\nname: sample\nversion: 1.0.0\n"
@@ -554,6 +558,7 @@ def test_publication_rejects_legacy_approval_without_registry_writes(environment
     assert not any(host == 'approved.example' for host, _ in environment.stores)
 
 @pytest.mark.parametrize('exception,expected', [
+    (release_oci._RegistryError(401), 'Check the saved registry credentials'),
     (release_oci._RegistryError(403), 'Registry access was denied'),
     (release_oci._RegistryError(307), 'redirect that could not be followed'),
     (release_oci._RedirectError(307, 'unapproved_blob_origin',
