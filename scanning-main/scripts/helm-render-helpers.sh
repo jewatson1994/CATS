@@ -35,6 +35,10 @@ helm_render() {
   if [ "${HELM_STATIC_ONLY:-false}" = true ]; then assessment_args+=(--static-only); fi
   if python3 "${SCRIPT_DIRECTORY}/render-helm.py" "${assessment_args[@]}" "$@" > "$rendered" 2> "$error_file"; then
     rm -f "$error_file"
+    # A successful assessment can include a failed attempt or only static evidence.
+    if [ -s "${rendered%.yaml}.assessment.json" ]; then
+      HELM_RENDER_LAST_ERROR="$(jq -r '.render_error // empty' "${rendered%.yaml}.assessment.json")"
+    fi
     return 0
   fi
   HELM_RENDER_LAST_ERROR="$(helm_render_sanitize_error "$(cat "$error_file")")"

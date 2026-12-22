@@ -191,6 +191,50 @@ def validation_rules(text):
     return rules
 
 
+def helper_validation(call, helpers, prefix, before):
+    """Follow simple root-context includes when Helm points at the caller.
+
+    Only accept a single required operand or a single empty-value guard.
+    A helper accepting a dict, changing scope or checking multiple conditions
+    cannot tell us which root value to supply.
+    """
+    # A dot passed from inside a loop or with block is not the chart root.
+    # A named template may also have received an entirely different context.
+    scopes = []
+    for token in ACTION.finditer(before):
+        code = token[1].strip("- \t\n\r")
+        if re.match(r"\$\s*:?=", code):
+            return None
+        block = re.match(r"(if|with|range|define|block)\s", code)
+        if block:
+            scopes.append(block[1])
+        elif code == "end" and scopes:
+            scopes.pop()
+        elif code.startswith("else with ") and scopes:
+            scopes[-1] = "with"
+        if len(scopes) > 128:
+            return None
+    if any(scope != "if" for scope in scopes):
+        return None
+    for _ in range(6):
+        include = re.fullmatch(r'(?:include|template)\s+"([\w.-]+)"\s+[.$]', call)
+        helper = helpers.get(include[1]) if include else None
+        if not helper or not helper[0].startswith(prefix + "templates/"):
+            return None
+        body = helper[1]
+        actions = [token[1].strip("- \t\n\r") for token in ACTION.finditer(body)]
+        if len(actions) == 1:
+            call = actions[0]
+            if not re.fullmatch(rf'required\s+"[^"]*"\s+\$?\.Values\.{PATH}', call):
+                continue
+        elif not (len(actions) == 3 and re.fullmatch(rf"if\s+(?:not|empty)\s+\$?\.Values\.{PATH}", actions[0])
+                  and actions[1].startswith("fail ") and actions[2] == "end"):
+            return None
+        rules = validation_rules(body)
+        return rules[0] if len(rules) == 1 else None
+    return None
+
+
 def property_schema(schema, path):
     for key in path.split("."):
         props = schema.get("properties") if isinstance(schema, dict) else None

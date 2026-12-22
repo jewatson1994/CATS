@@ -757,6 +757,22 @@ def test_failed_chart_offers_values_without_claiming_complete(tmp_path):
     assert 'SECRET_ERROR_BODY' not in json.dumps(result)
 
 
+def test_helm_failure_displays_only_verified_template_and_value_paths(tmp_path):
+    from app.rendering import _helm_failure
+    write(tmp_path, 'Chart.yaml', 'apiVersion: v2\nname: test\nversion: 1.0.0\n')
+    write(tmp_path, 'templates/pod.yaml', 'kind: Pod\nname: {{ .Values.db.host }}\n')
+
+    def failing(*args, **kwargs):
+        raise _helm_failure('Error: template: test/templates/pod.yaml:2:10: executing "test/templates/pod.yaml" '
+                            'at <.Values.db.host>: nil pointer evaluating interface {}.host\nprivate body')
+
+    result = run_discovery(tmp_path, runner=failing)
+    diagnostic = next(item for item in result['diagnostics'] if item['code'] == 'native_render_failed')
+    assert diagnostic['value_paths'] == ['db.host']
+    assert 'templates/pod.yaml:2:' in diagnostic['message'] and 'nil pointer' in diagnostic['message']
+    assert 'private body' not in json.dumps(result)
+
+
 def test_native_parent_generated_sibling_values_and_scoped_overrides(tmp_path):
     import shutil
     import subprocess

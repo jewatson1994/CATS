@@ -28,13 +28,15 @@ from .scanner_errors import (ScannerDiagnostic, scanner_failure_message, scanner
 
 
 class RendererError(RuntimeError):
-    def __init__(self, message, *, value_paths=(), infrastructure=False, reason=None, scanner_diagnostic=None, template_location=None):
+    def __init__(self, message, *, value_paths=(), infrastructure=False, reason=None, scanner_diagnostic=None,
+                 template_location=None, helm_message=None):
         super().__init__(message)
         self.value_paths = list(value_paths)
         self.infrastructure = infrastructure
         self.reason = reason
         self.scanner_diagnostic = scanner_diagnostic
         self.template_location = template_location
+        self.helm_message = helm_message if isinstance(helm_message, str) and helm_message in HELM_MESSAGES else None
 
 
 def renderer_failure_reason(stderr):
@@ -70,6 +72,131 @@ def missing_value_paths(stderr):
     # Helm required() messages also use unquoted dotted configuration keys.
     paths += re.findall(r"(?i)please set (" + identifier + r")", stderr)
     return sorted({path for path in paths if len(path) <= 160})[:50]
+
+
+# A chart can put an arbitrary secret into fail/required, including text that
+# looks like another Helm error. Publish only known literals and fixed diagnoses.
+_HELM_VALIDATIONS = frozenset({
+    "A Cluster name is required!",
+    "At least one collector should be enabled",
+    "No destinations found that can accept metrics from the Kubernetes Cluster metrics feature.",
+    "The kube-state-metrics configuration requires a connection to kube-state-metrics",
+    "The metrics collector is enabled, but there are no enabled features that will use it.",
+})
+_HELM_REASONS = {
+    "required_values": "A required Helm value is missing. Supply it in a values file.",
+    "invalid_values_or_yaml": "Helm rejected the YAML or chart values. Check syntax and value types.",
+    "missing_resource": "Helm could not find a required file or dependency. Check the chart contents.",
+    "artifact_retrieval_failed": "Helm could not retrieve a chart. Supply its dependencies locally.",
+    "template_error": "Helm template execution failed. Check the template and its input values.",
+    "render_failed": "Helm could not render this chart. Check the chart metadata and supplied values.",
+}
+_HELM_DETAILS = {
+    "unexpected eof": "Helm template parse error (unexpected EOF). Check for an unclosed block.",
+    "parse error at (": "Helm could not parse the template. Check the Go template syntax.",
+    "nil pointer evaluating": "Helm encountered a nil pointer. Check that the parent values are defined.",
+    "can't evaluate field": "Helm could not read a field. Check the type and structure of its parent value.",
+    "missing in charts/ directory": "Helm dependencies are missing. Include them in the charts/ directory.",
+    "meet the specifications": "Helm values failed schema validation. Check required fields and types in values.schema.json.",
+    "mapping values are not allowed": "Helm YAML parse error (mapping values are not allowed). Check indentation and quoting.",
+    "yaml parse error on ": "Helm produced invalid YAML. Check indentation and quoting in the rendered manifest.",
+    "requires kubeversion": "The chart requires a different Kubernetes version. Check kubeVersion in Chart.yaml.",
+}
+HELM_MESSAGES = _HELM_VALIDATIONS.union(_HELM_REASONS.values(), _HELM_DETAILS.values())
+
+
+def _helm_failure(stderr):
+    """Decode Helm 3 and 4 error headers. Never forward the free-form message."""
+    # Helm may print warnings before the error and a --debug suggestion after it.
+    header = re.search(r"(?m)^Error: ", stderr)
+    start = header.end() if header else 0
+    body = stderr[start:start + 16384].strip()
+    validation = body.startswith("execution error at (")
+    # The entire payload after this header is controlled by required/fail.
+    # Do not use it even to classify network, syntax or dependency failures.
+    reason = "template_error" if validation else renderer_failure_reason(body)
+    location = re.match(
+        r"(?:(?:execution|parse) error at \(|template: )?"
+        r"([A-Za-z0-9_./+-]{1,250}):([1-9][0-9]{0,7})(?::[0-9]{1,8})?(?:\)?: |[\r\n]|$)", body)
+    template_location = None
+    if location:
+        path = PurePosixPath(location[1])
+        if not path.is_absolute() and ".." not in path.parts and "templates" in path.parts:
+            template_location = (path.as_posix(), int(location[2]))
+            if reason == "render_failed":
+                reason = "template_error"
+    message = _HELM_REASONS.get(reason, _HELM_REASONS["render_failed"])
+    paths = []
+    if validation and template_location:
+        first_line = body[location.end():].lstrip().split("\n", 1)[0].strip()
+        if first_line in _HELM_VALIDATIONS:
+            message = first_line
+    elif not validation:
+        lower = body.lower()
+        message = next((text for marker, text in _HELM_DETAILS.items() if marker in lower), message)
+        # Match the operand printed by the Go template engine, never a value
+        # path supplied in an arbitrary line of text.
+        operand = re.match(r"nil pointer evaluating (\.Values\.[\w.-]{1,160})", body)
+        if template_location:
+            operand = re.match(r'\s*executing "[^"\r\n]{1,250}" at <(\$?\.Values\.[\w.-]{1,160})>:'
+                               r'\s*nil pointer evaluating', body[location.end():])
+        if operand:
+            paths = missing_value_paths(operand[1])
+    return RendererError(message, reason=reason, value_paths=paths,
+                         template_location=template_location, helm_message=message)
+
+
+def helm_error_text(diagnostic):
+    """Format a diagnostic whose location and paths were verified against the chart."""
+    message = diagnostic.get("message")
+    if not isinstance(message, str) or message not in HELM_MESSAGES:
+        message = _HELM_REASONS.get(diagnostic.get("reason"), _HELM_REASONS["render_failed"])
+    if diagnostic.get("template") and diagnostic.get("line"):
+        message = f'{diagnostic["template"]}:{diagnostic["line"]}: {message}'
+    paths = diagnostic.get("value_paths", ())
+    if paths:
+        message += f" (values: {', '.join(paths[:5])})"
+    return message[:1200]
+
+
+def _helm_source_failure(error, chart):
+    """Confirm direct-render provenance in the staged chart, without following links."""
+    from .helm_assessment_rules import VALUE, validation_rules
+    from .helm_assessment_sources import MAX_TEXT, public_path
+
+    name, line = error.template_location
+    parts = PurePosixPath(name).parts
+    if parts[0] != "templates":
+        parts = parts[1:]  # Helm prefixes the path with the root chart name.
+    if not parts or parts[0] not in {"templates", "charts"} or ".." in parts:
+        return error
+    path = chart
+    try:
+        for part in parts:
+            path = path / part
+            if path.is_symlink():
+                return error
+        if not path.is_file() or path.stat().st_size > MAX_TEXT:
+            return error
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return error
+    lines = text.split("\n")
+    if line < 1 or line > len(lines):
+        return error
+    reason, message = error.reason, error.helm_message
+    paths = set(error.value_paths).intersection(VALUE.findall(lines[line - 1]))
+    for number, kind, operands in validation_rules(text):
+        if number != line:
+            continue
+        paths.update(operands)
+        if kind == "required" and message == _HELM_REASONS["template_error"]:
+            reason, message = "required_values", _HELM_REASONS["required_values"]
+    verified = sorted(paths)
+    detail = helm_error_text(dict(message=message, template=public_path("/".join(parts)),
+                                  line=line, value_paths=verified))
+    return RendererError(detail, reason=reason, value_paths=verified,
+                         template_location=error.template_location, helm_message=message)
 
 
 TOOLS = {
@@ -310,17 +437,12 @@ def _execute(tool, command, privileges, timeout, max_output, check_cancelled):
                     scanner_failure_message(reason), infrastructure=infrastructure, reason=reason,
                     scanner_diagnostic=ScannerDiagnostic(tool, process.returncode, diagnostic),
                 )
-            location = re.search(r"(?:execution error at \(|template: )([A-Za-z0-9_./-]{1,250}):(\d{1,8}):\d+", diagnostic)
-            template_location = None
-            if tool == "helm" and location:
-                path = PurePosixPath(location[1])
-                if not path.is_absolute() and ".." not in path.parts and "templates" in path.parts:
-                    template_location = (path.as_posix(), int(location[2]))
+            if tool == "helm" and not infrastructure:
+                raise _helm_failure(diagnostic)
             raise RendererError("Worker isolation is unavailable; check the host AppArmor and seccomp profiles"
                                 if infrastructure else "Offline tool failed; review the supplied inputs",
                                 value_paths=() if infrastructure else missing_value_paths(diagnostic),
                                 infrastructure=infrastructure,
-                                template_location=template_location,
                                 reason=None if infrastructure else renderer_failure_reason(diagnostic))
         try:
             stdout = outputs["stdout"].read().decode("utf-8", errors="strict")
@@ -443,7 +565,14 @@ def helm_template(chart_root, *, source_root=None, release="cats", namespace="de
             args += ["--kube-version", str(kube_version)]
         for version in api_versions:
             args += ["--api-versions", str(version)]
-        return isolated_runner("helm", args, staging, timeout=timeout, max_output=max_output, check_cancelled=check_cancelled)
+        try:
+            return isolated_runner("helm", args, staging, timeout=timeout, max_output=max_output, check_cancelled=check_cancelled)
+        except RendererError as exc:
+            if exc.helm_message and exc.template_location:
+                failure = _helm_source_failure(exc, staging / "chart")
+                if failure is not exc:
+                    raise failure from exc
+            raise
 
 
 def _helm_options(args, cwd, include_crds):
@@ -582,6 +711,10 @@ def main(argv=None):
                                        restrict_source=True, private_values=private, ignored_root_members=ignored)
             record = dict(result["assessment"], chart=options.chart_name, chart_identity=result["assessment"]["chart"],
                           chart_instance_id=options.chart_instance)
+            if record["diagnostics"]:
+                # A failed render can still contribute static image evidence.
+                # Keep that successful assessment and report the last failed attempt.
+                record["render_error"] = helm_error_text(record["diagnostics"][-1])
             from .helm_assessment_rules import SENSITIVE, public_boolean_setting
             selected = _helm_options(args, Path.cwd(), False)
             assignments = (*selected["set_values"], *selected["set_typed"])

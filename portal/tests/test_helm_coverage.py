@@ -121,9 +121,11 @@ def test_public_projection_only_carries_diagnostics_and_override_paths():
     private = "private-input-canary"
     row = receipt(stdout=private, stderr=private, chart_identity={"name": "app", "value": private},
                   diagnostics=[dict(reason="required_values", template="templates/pod.yaml", line=4,
-                                    value_paths=["existingSecret"], raw_error=private)],
+                                    value_paths=["existingSecret"], raw_error=private, message=private),
+                               dict(reason="required_values", message="A Cluster name is required!")],
                   overrides={"layers": [dict(source="values_file", paths=["existingSecret"], value=private)]})
     public, = public_assessments({"helm_assessments": [row]})
     assert private not in json.dumps(public)
     assert public["diagnostics"][0]["line"] == 4
+    assert public["diagnostics"][1]["message"] == "A Cluster name is required!"
     assert public["layers"] == [{"source": "values_file", "paths": ["existingSecret"]}]

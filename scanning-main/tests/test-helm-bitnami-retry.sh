@@ -8,6 +8,10 @@ source "$SCRIPT_DIRECTORY/helm-render-helpers.sh"
 CALLS="$TEMPORARY_DIRECTORY/calls"
 python3() {
   printf '%s\n' "$*" >> "$CALLS"
+  if [ "${MODE:-normal}" = static ]; then
+    printf '{"status":"static","render_error":"templates/example.yaml:2: Helm requires a missing value."}' > "$3"
+    return 0
+  fi
   if [ "${MODE:-normal}" = normal ]; then
     printf 'apiVersion: v1\nkind: Pod\n'
     return 0
@@ -20,6 +24,9 @@ helm_render "$TEMPORARY_DIRECTORY/good.yaml" chart chart helm template chart cha
 [ "$(wc -l < "$CALLS")" -eq 1 ]
 grep -Fq -- '--chart-name chart --chart-instance chart helm template chart chart --set-string global.security.allowInsecureImages=true' "$CALLS"
 grep -Fq 'kind: Pod' "$TEMPORARY_DIRECTORY/good.yaml"
+MODE=static helm_render "$TEMPORARY_DIRECTORY/static.yaml" chart chart helm template chart chart
+[ ! -s "$TEMPORARY_DIRECTORY/static.yaml" ]
+[ "$HELM_RENDER_LAST_ERROR" = 'templates/example.yaml:2: Helm requires a missing value.' ]
 : > "$CALLS"
 if MODE=failure helm_render "$TEMPORARY_DIRECTORY/bad.yaml" chart chart helm template chart chart; then
   echo 'Expected failure' >&2
