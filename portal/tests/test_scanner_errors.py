@@ -143,8 +143,50 @@ def test_helm_required_value_classification_is_preserved(native_failure):
     assert error.reason == "required_values"
     assert error.value_paths == ["database.password"]
     assert not error.infrastructure
-    assert str(error) == "Offline tool failed; review the supplied inputs"
+    assert "nil pointer" in str(error)
+    assert str(error) == error.helm_message
     assert SECRET not in repr(vars(error))
+
+
+@pytest.mark.parametrize("message", [
+    "A Cluster name is required!",
+    "At least one collector should be enabled",
+    "No destinations found that can accept metrics from the Kubernetes Cluster metrics feature.",
+    "The kube-state-metrics configuration requires a connection to kube-state-metrics",
+    "The metrics collector is enabled, but there are no enabled features that will use it.",
+])
+def test_helm_allowlisted_validation_retains_only_the_diagnosis(native_failure, message):
+    error = native_failure("helm", f"warning: {SECRET}\nError: execution error at "
+                          f"(k8s-monitoring/templates/validations.yaml:12:7): {message}\n\n{SECRET}")
+    assert error.helm_message == message
+    assert error.template_location == ("k8s-monitoring/templates/validations.yaml", 12)
+    assert SECRET not in str(error) + repr(vars(error))
+
+
+@pytest.mark.parametrize("diagnostic,expected", [
+    ("Error: parse error at (chart/templates/pod.yaml:17): unexpected EOF", "unexpected EOF"),
+    ("Error: YAML parse error on chart/templates/pod.yaml: error converting YAML to JSON", "invalid YAML"),
+    ("Error: values don't meet the specifications of the schema(s)", "values.schema.json"),
+    ("Error: found in Chart.yaml, but missing in charts/ directory", "dependencies are missing"),
+    ("Error: chart requires kubeVersion: >=1.28.0", "Kubernetes version"),
+    ("Error: execution error at (../../templates/pod.yaml:2:3): A Cluster name is required!", "template execution"),
+    ("Error: unrecognized diagnostic", "Helm could not render"),
+])
+def test_helm_diagnostics_use_fixed_descriptions(native_failure, diagnostic, expected):
+    error = native_failure("helm", f"{diagnostic} {SECRET}")
+    assert expected in str(error)
+    assert error.helm_message in rendering.HELM_MESSAGES
+    assert SECRET not in str(error) + repr(vars(error))
+    if ".." in diagnostic:
+        assert error.template_location is None
+
+
+def test_helm_isolation_still_overrides_template_errors(native_failure):
+    error = native_failure("helm", f"bwrap: {SECRET}\nError: execution error at (demo/templates/pod.yaml:2:1): "
+                          "A Cluster name is required!")
+    assert error.infrastructure and "isolation" in str(error)
+    assert error.helm_message is error.template_location is None
+    assert SECRET not in str(error) + repr(vars(error))
 
 
 @pytest.mark.parametrize("options,expected", [

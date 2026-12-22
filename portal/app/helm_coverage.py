@@ -1,5 +1,7 @@
 """Authoritative coverage checks shared by ingestion, review, and release."""
 
+from .rendering import HELM_MESSAGES
+
 
 def exact_render(row):
     return (isinstance(row, dict) and row.get("status") == "exact"
@@ -76,6 +78,8 @@ def public_assessments(overview):
         for entry in diagnostics if isinstance(diagnostics, list) else []:
             if isinstance(entry, dict):
                 location = {k: entry[k] for k in ("reason", "template") if isinstance(entry.get(k), str)}
+                if isinstance(entry.get("message"), str) and entry["message"] in HELM_MESSAGES:
+                    location["message"] = entry["message"]
                 if isinstance(entry.get("line"), int):
                     location["line"] = entry["line"]
                 if isinstance(entry.get("value_paths"), list):

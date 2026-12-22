@@ -20,7 +20,10 @@ MAX_FILES = 8192
 MAX_BYTES = 64 * 1024 * 1024
 MAX_TEXT = 2 * 1024 * 1024
 MAX_ROWS = 1024
+MAX_HELPER = 32 * 1024
+MAX_IMAGE_HELPER = 4096
 SAFE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,127}")
+HELPER_TOKEN = re.compile(r"{{-?\s*/\*|\*/\s*-?}}|" + ACTION.pattern)
 
 
 
@@ -74,6 +77,7 @@ class Sources:
         self.literal_images = set()
         self.dependencies = []
         self.charts = []
+        self._helpers = None
         self.digest = ""
         digest = hashlib.sha256()
         root = Path(root)
@@ -264,6 +268,11 @@ class Sources:
                 except UnicodeError:
                     self.warnings.add("unreadable_template")
 
+    def template_helpers(self):
+        if self._helpers is None:
+            self._helpers = template_helpers(self.files)
+        return self._helpers
+
     def secret_documents(self):
         for name, data in self.files.items():
             if "templates" not in PurePosixPath(name).parts or b"Secret" not in data:
@@ -288,7 +297,9 @@ class Sources:
                             self.warnings.add("unreadable_secret_source")
 
     def static_images(self):
+        helpers = self.template_helpers()
         for chart in self.charts:
+            resolved = {}
             values = chart["values"]
             origin = public_path(chart["prefix"] + "values.yaml")
             annotations = chart["meta"].get("annotations") or {}
@@ -332,7 +343,7 @@ class Sources:
                     continue
                 for expr in container_expressions(text):
                     if "{{" in expr:
-                        expr = ACTION.sub(lambda token: simple_image_action(token[1], values, chart["meta"]), expr)
+                        expr = ACTION.sub(lambda token: _image_action(token[1], chart, helpers, resolved), expr)
                         if not valid_image_reference(expr):
                             self.warnings.add("unresolved_template_image")
                     self.add_image(expr, "template", public_path(name))
@@ -394,6 +405,138 @@ def _literal_image_fields(node):
                 yield value
             else:
                 yield from _literal_image_fields(value)
+
+
+def template_helpers(files):
+    """Index complete named template bodies. Helm names are global, so reject collisions."""
+    helpers = {}
+    for path, data in files.items():
+        if "templates" not in PurePosixPath(path).parts or not (b"define" in data or b"block" in data):
+            continue
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeError:
+            return {}
+        comment, name = False, None
+        for token in HELPER_TOKEN.finditer(text):
+            if token[1] is None:
+                comment = token[0].startswith("{{")
+                continue
+            if comment:
+                # A subsequent action scan must not treat commented code as evidence.
+                name = None
+                continue
+            code = token[1].strip("- \t\r\n")
+            if re.match(r"(?:define|block)\s+", code):
+                # A block can replace an included helper. Reserve its name without evaluating it.
+                definition = re.match(r'(define|block)\s+(["`])([\w.-]{1,128})\2', code)
+                if not definition or len(helpers) >= MAX_FILES:
+                    return {}
+                key = definition[3]
+                unique = definition[1] == "define" and definition.end() == len(code) and key not in helpers
+                name = key if unique else None
+                helpers[key] = None
+                start, depth, trim = token.end(), 0, token[1].endswith("-")
+            elif name and re.match(r"(?:if|with|range)\s+", code):
+                depth += 1
+            elif name and code == "end":
+                if depth:
+                    depth -= 1
+                    continue
+                if token.start() - start <= MAX_HELPER:
+                    body = text[start:token.start()]
+                    if trim:
+                        body = body.lstrip()
+                    helpers[name] = (path, body.rstrip() if token[1].startswith("-") else body)
+                name = None
+    return helpers
+
+
+def _image_action(action, chart, helpers, resolved):
+    values, meta = chart["values"], chart["meta"]
+    include = re.fullmatch(r'include\s+"([\w.-]{1,128})"\s+\.', action.strip("- \t\r\n"))
+    if not include:
+        return simple_image_action(action, values, meta)
+    helper = helpers.get(include[1])
+    if not helper or not helper[0].startswith(chart["prefix"] + "templates/") or len(helper[1]) > MAX_IMAGE_HELPER:
+        return "?"
+    if include[1] not in resolved:
+        resolved[include[1]] = _helper_image_part(helper[1], values, meta)
+    return resolved[include[1]]
+
+
+def _image_helper_actions(body, field):
+    """Follow simple image-field guards only, retaining the chosen formatting actions."""
+    active, branches, output = True, [], []
+    pos, trim = 0, False
+    for token in ACTION.finditer(body):
+        gap = body[pos:token.start()]
+        if gap and (gap.strip() or not (trim or token[1].startswith("-"))):
+            return []
+        pos, trim = token.end(), token[1].endswith("-")
+        code = token[1].strip("- \t\r\n")
+        if code == "end":
+            if not branches:
+                return []
+            active, _ = branches.pop()
+            continue
+        if code.startswith("if "):
+            branches.append((active, active))
+        elif code == "else" or code.startswith("else if "):
+            if not branches or branches[-1][1] is None:
+                return []
+        elif code.startswith(("range ", "with ", "define ", "block ")):
+            return []
+        else:
+            if active:
+                output.append(code)
+            continue
+        parent, remaining = branches[-1]
+        guard = re.fullmatch(r"(?:else )?if \.Values\.(image\.(?:digest|sha|tag)|global\.imageRegistry)", code)
+        if guard and field(guard[1]) != "?":
+            active = remaining and bool(field(guard[1]))
+        elif code == 'if not (hasPrefix "sha256:" $digest)':
+            active = remaining and not field("image.digest").startswith("sha256:")
+        elif code == "else":
+            active = remaining
+        else:
+            return []
+        branches[-1] = (parent, None if code == "else" else remaining and not active)
+    tail = body[pos:]
+    return [] if branches or tail.strip() or (tail and not trim) else output
+
+
+def _helper_image_part(body, values, meta):
+    """Resolve only known formatting operations on declared image fields and chart metadata."""
+    def field(path):
+        value = lookup(values, path)
+        if value is MISSING or value is None:
+            return ""
+        return value if isinstance(value, str) and len(value) <= 512 else "?"
+
+    output = _image_helper_actions(body, field)
+    version, tag = label(meta.get("appVersion")), field("image.tag")
+    if output == ["(((.Values.global).image).registry) | default ((.Values.global).imageRegistry) "
+                  "| default .Values.image.registry"]:
+        return field("global.image.registry") or field("global.imageRegistry") or field("image.registry") or "?"
+    if output == ['printf ":%s" .Chart.AppVersion']:
+        return ":" + version if version else "?"
+    if output == ['printf ":%s" .Values.image.tag']:
+        return ":" + tag if tag else "?"
+    if output in (["$digest := .Values.image.digest", 'printf "@%s" $digest'],
+                  ["$digest := .Values.image.digest", '$digest = printf "sha256:%s" $digest', 'printf "@%s" $digest']):
+        return "@" + ("sha256:" if len(output) == 3 else "") + field("image.digest")
+    if len(output) != 1:
+        return "?"
+    image = re.fullmatch(
+        r'printf "%s/%s:%s(@%s)?" \.Values\.(global\.imageRegistry|image\.registry) \.Values\.image\.repository '
+        r'\(default (\(printf "v%s" \.Chart\.AppVersion\)|\.Chart\.AppVersion) \.Values\.image\.tag\)'
+        r'(?: \.Values\.(image\.(?:sha|digest)))?', output[0])
+    if not image or bool(image[1]) != bool(image[4]) or not (tag or version):
+        return "?"
+    tag = tag or ("v" if image[3].startswith("(") else "") + version
+    digest = "@" + field(image[4]) if image[4] else ""
+    return field(image[2]) + "/" + field("image.repository") + ":" + tag + digest
 
 
 def simple_image_action(action, values, meta):

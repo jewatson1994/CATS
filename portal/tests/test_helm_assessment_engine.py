@@ -15,7 +15,7 @@ import yaml
 
 from app.helm_assessment import assess_helm
 from app.helm_assessment_rules import MISSING, placeholder
-from app.rendering import RendererError, missing_value_paths, renderer_failure_reason
+from app.rendering import RendererError, _helm_failure
 
 
 AGENT = Path(__file__).resolve().parents[2] / "runtime-agent/helm/cats-runtime"
@@ -47,10 +47,7 @@ def native_helm(path, scratch, files=()):
             args.extend(["-f", str(file)])
         result = subprocess.run(args, capture_output=True, text=True, timeout=15)
         if result.returncode:
-            location = re.search(r"[( ]([\w./-]+/templates/[\w./-]+):(\d+)", result.stderr)
-            raise RendererError("Offline rendering failed", reason=renderer_failure_reason(result.stderr),
-                                value_paths=missing_value_paths(result.stderr),
-                                template_location=(location[1], int(location[2])) if location else None)
+            raise _helm_failure(result.stderr)
         return {"stdout": result.stdout, "version": "fixture-helm"}
     return render
 
@@ -71,6 +68,90 @@ def test_actual_runtime_chart_uses_safe_url_and_existing_secret(tmp_path):
     assert not any(d and d.get("kind") == "Secret" for d in yaml.safe_load_all(output["stdout"]))
     assert "assessment.invalid" not in json.dumps(report)
     assert (AGENT / "values.yaml").read_bytes() == original
+
+
+def test_native_nested_validation_does_not_change_an_unrelated_gate(tmp_path):
+    path = chart(tmp_path / "chart", '{{ include "demo.check" . }}\n' + POD, {"cluster": {"name": ""}})
+    (path / "templates/_helpers.tpl").write_text(
+        '{{ define "demo.check" }}{{ include "demo.cluster" . }}{{ end }}\n'
+        '{{ define "demo.cluster" }}{{ if not .Values.cluster.name }}{{ fail "private body" }}{{ end }}{{ end }}\n'
+        '{{ define "demo.other" }}{{ required "unrelated" .Values.ignore }}{{ end }}')
+    row = assess_helm(path, native_helm(path, tmp_path))["assessment"]
+    assert row["status"] == "assessment" and row["attempts"] == 2 and not row["complete"]
+    assert row["synthetic_paths"] == ["cluster.name"]
+    assert row["diagnostics"][0]["value_paths"] == ["cluster.name"]
+    assert "private body" not in json.dumps(row)
+
+
+@pytest.mark.parametrize("body", [
+    '{{ include "demo.validate" . }}',
+    '{{ required "one" .Values.first }}{{ required "two" .Values.second }}',
+    '{{ if .Values.enabled }}{{ fail "invalid" }}{{ end }}',
+    '{{ include "demo.other" .Values.sub }}',
+])
+def test_ambiguous_or_changed_scope_helper_stays_static(tmp_path, body):
+    path = chart(tmp_path, '{{ include "demo.validate" . }}\n' + POD)
+    (path / "templates/_helpers.tpl").write_text(
+        '{{ define "demo.validate" }}' + body + '{{ end }}\n'
+        '{{ define "demo.other" }}{{ required "ignored" .Values.foo }}{{ end }}')
+    def fail(_):
+        raise _helm_failure("Error: execution error at (demo/templates/pod.yaml:1:2): private body")
+    row = assess_helm(path, fail)["assessment"]
+    assert row["status"] == "static" and row["attempts"] == 1 and not row["synthetic_paths"]
+
+
+@pytest.mark.parametrize("block", ["range .Values.items", "with .Values.child"])
+def test_validation_inside_changed_scope_does_not_supply_root_values(tmp_path, block):
+    path = chart(tmp_path, "{{ " + block + ' }}\n{{ include "demo.validate" . }}\n{{ end }}\n' + POD)
+    (path / "templates/_helpers.tpl").write_text(
+        '{{ define "demo.validate" }}{{ required "missing" .Values.foo }}{{ end }}')
+    def fail(_):
+        raise _helm_failure("Error: execution error at (demo/templates/pod.yaml:2:2): missing")
+    row = assess_helm(path, fail)["assessment"]
+    assert row["status"] == "static" and row["attempts"] == 1 and not row["synthetic_paths"]
+
+
+def monitoring_fixture(tmp_path, version="4.5.4"):
+    path = chart(tmp_path, values={
+        "cluster": {"name": "", "nameFrom": ""}, "collectors": {}, "clusterMetrics": {"enabled": False},
+        "destinations": {}, "telemetryServices": {"kube-state-metrics": {"deploy": False}},
+    })
+    (path / "Chart.yaml").write_text(yaml.safe_dump(dict(
+        apiVersion="v2", name="k8s-monitoring", version=version,
+        dependencies=[dict(name="feature-cluster-metrics", alias="clusterMetrics"),
+                      dict(name="telemetry-services", alias="telemetryServices")])))
+    (path / "templates/validations.yaml").write_text('{{ include "validations" . }}\n')
+    return path
+
+
+def test_monitoring_validation_is_scoped_and_preserves_selected_values(tmp_path):
+    path = monitoring_fixture(tmp_path)
+    messages = [
+        "A Cluster name is required!",
+        "At least one collector should be enabled",
+        "The metrics collector is enabled, but there are no enabled features that will use it.",
+        "No destinations found that can accept metrics from the Kubernetes Cluster metrics feature.",
+        "The kube-state-metrics configuration requires a connection to kube-state-metrics",
+    ]
+    def simulate(overlay):
+        if len(overlay) == len(messages):
+            assert overlay["destinations"]["metrics"]["url"].startswith("https://assessment.invalid/")
+            assert overlay["telemetryServices"]["kube-state-metrics"]["deploy"] is True
+            return POD
+        raise _helm_failure("Error: execution error at (k8s-monitoring/templates/validations.yaml:1:7): "
+                            + messages[len(overlay)])
+    row = assess_helm(path, simulate)["assessment"]
+    assert row["coverage"] == "partial" and row["status"] == "assessment"
+    assert [item["message"] for item in row["diagnostics"]] == messages
+    assert len(row["synthetic_paths"]) == 6 and "assessment.invalid" not in json.dumps(row)
+    for key in ("cluster.name=", "clusterMetrics.enabled=false", "telemetryServices.kube-state-metrics.deploy=false",
+                "destinations.chosen.type=logs", "collectors.logs.enabled=false"):
+        blocked = assess_helm(path, simulate, set_typed=[key])["assessment"]
+        assert blocked["status"] == "static" and key.split("=")[0] not in blocked["synthetic_paths"]
+    other = monitoring_fixture(tmp_path / "different", version="3.0.0")
+    assert not assess_helm(other, simulate)["assessment"]["synthetic_paths"]
+    exact = assess_helm(path, lambda overlay: POD)["assessment"]
+    assert exact["status"] == "exact" and not exact["synthetic_paths"]
 
 
 def test_sensitive_schema_enumeration_never_supplies_a_chart_credential(tmp_path):

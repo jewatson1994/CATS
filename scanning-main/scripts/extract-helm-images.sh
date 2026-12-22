@@ -225,7 +225,7 @@ render_chart() {
     return
   fi
   if [ ! -s "$rendered" ]; then
-    record_skip "$chart_name" "helm template produced no manifests during image extraction"
+    record_skip "$chart_name" "${HELM_RENDER_LAST_ERROR:-helm template produced no manifests during image extraction}"
     return
   fi
   # The prepare artifact carries references and provenance for this render.

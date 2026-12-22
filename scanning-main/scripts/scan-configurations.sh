@@ -532,7 +532,7 @@ process_chart_entry() {
   local entry_json="$1" path reference name chart_name declared_by declared_enabled
   local chart_workspace chart_source_identity normalized_identity chart_instance_id chart_identity_digest
   local release namespace dependency_mode include_crds framework values_file values_error set_value
-  local rendered safe
+  local rendered safe reason
   local -a helm_command
 
   path="$(jq -r '.path // empty' <<< "$entry_json")"
@@ -657,8 +657,9 @@ process_chart_entry() {
     return
   fi
   if [ ! -s "$rendered" ]; then
-    update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "helm template" "helm template produced no Kubernetes manifests"
-    record_chart_failure "$name" "helm template produced no Kubernetes manifests"
+    reason="${HELM_RENDER_LAST_ERROR:-helm template produced no Kubernetes manifests}"
+    update_chart_graph_status "$chart_instance_id" "$path" "Render Failed" "helm template" "$reason"
+    record_chart_failure "$name" "$reason"
     return
   fi
   if jq -e '.status == "exact" and .private_operator_values != true and .sensitive_render != true' "${rendered%.yaml}.assessment.json" >/dev/null; then
@@ -678,7 +679,9 @@ process_chart_entry() {
     update_chart_graph_status "$chart_instance_id" "$path" "Rendered" "helm template" "" "$rendered"
   else
     HELM_PARTIAL=true
-    update_chart_graph_status "$chart_instance_id" "$path" "Partially Rendered" "helm assessment" "Chart assessment coverage is partial"
+    reason="Chart assessment coverage is partial"
+    [ -z "$HELM_RENDER_LAST_ERROR" ] || reason="Rendered with temporary values after Helm reported $HELM_RENDER_LAST_ERROR"
+    update_chart_graph_status "$chart_instance_id" "$path" "Partially Rendered" "helm assessment" "$reason"
   fi
 
   if run_trivy_config helm "${name} (${release})" "$rendered" "$namespace" "$framework"; then

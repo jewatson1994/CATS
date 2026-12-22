@@ -1167,7 +1167,14 @@ def run_discovery(source_path, options=None, runner=None, progress=None, artifac
                         diagnostic['message'] = 'The worker cannot start its isolated rendering tools. Check the worker health and host AppArmor/seccomp configuration, then rediscover. Changing chart values will not fix this failure.'
                     elif str(exc) in ('Offline action exceeded time limit', 'Offline action exceeded output limit'):
                         diagnostic['message'] = str(exc) + '. Increase the configured budget or reduce the render scope.'
-                    diagnostic['value_paths'] = [clean(value) for value in exc.value_paths]
+                    if (active_tool == 'helm' and exc.helm_message and assessment
+                            and assessment.get('diagnostics') and not exc.infrastructure):
+                        from .rendering import helm_error_text
+                        attempted = assessment['diagnostics'][-1]
+                        diagnostic['message'] = clean(helm_error_text(attempted))
+                        diagnostic['value_paths'] = [clean(value) for value in attempted.get('value_paths', [])]
+                    else:
+                        diagnostic['value_paths'] = [clean(value) for value in exc.value_paths]
 
         applied_catalog_inputs = set()
         private_catalog_roots = set()

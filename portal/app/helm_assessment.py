@@ -17,10 +17,10 @@ from .deployment_bundle import workload_images
 from .helm_assessment_sources import SENSITIVE, Sources, public_path, selected_values
 from .helm_assessment_rules import (
     ACTION, InputError, MAX_FIELDS, MISSING, PATH, VALUE, active_schema, documents, lookup, merge, placeholder,
-    property_schema, put, schema_rules, validation_rules,
+    helper_validation, property_schema, put, schema_rules, validation_rules,
 )
 from .oci_transport import valid_image_reference
-from .rendering import RendererError
+from .rendering import HELM_MESSAGES, RendererError
 
 
 MAX_ATTEMPTS = 6
@@ -175,10 +175,54 @@ def _protected(selected, path):
     return False
 
 
+def _monitoring_defaults(root, diagnostic, selected, synthetic, applied):
+    """Supply one coherent metrics configuration only for recognized v4 validation gates.
+
+    These helpers build messages and iterate maps dynamically. Their individual
+    required fields cannot be inferred from a Go template operand or JSON schema.
+    Never replace a chosen feature, collector, destination, or existing service.
+    """
+    if (root.get("name") != "k8s-monitoring" or not root["version"].startswith("4.")
+            or diagnostic.get("template") != "templates/validations.yaml"
+            or not all(any(d.get("name") == name and d.get("alias") == alias for d in root["declared"])
+                       for name, alias in (("feature-cluster-metrics", "clusterMetrics"),
+                                           ("telemetry-services", "telemetryServices")))):
+        return False
+    message = diagnostic.get("message")
+    values = root["values"]
+    if message == "A Cluster name is required!":
+        paths = {"cluster.name": "cats-assessment"}
+        available = lookup(values, "cluster.name") == "" and not lookup(values, "cluster.nameFrom")
+    elif message == "At least one collector should be enabled":
+        paths = {"collectors.metrics.presets": ["singleton"]}
+        available = values.get("collectors") == {} and "collectors" not in selected
+    elif message == "The metrics collector is enabled, but there are no enabled features that will use it.":
+        paths = {"clusterMetrics.enabled": True}
+        available = "collectors.metrics.presets" in applied and lookup(values, "clusterMetrics.enabled") is False
+    elif message == "No destinations found that can accept metrics from the Kubernetes Cluster metrics feature.":
+        paths = {"destinations.metrics.type": "prometheus",
+                 "destinations.metrics.url": "https://assessment.invalid/api/v1/write"}
+        available = values.get("destinations") == {} and "destinations" not in selected
+    elif message == "The kube-state-metrics configuration requires a connection to kube-state-metrics":
+        paths = {"telemetryServices.kube-state-metrics.deploy": True}
+        available = lookup(values, "telemetryServices.kube-state-metrics.deploy") is False
+    else:
+        return False
+    diagnostic["value_paths"] = sorted(paths)
+    if (not available or len(applied) + len(paths) > MAX_FIELDS
+            or any(_protected(selected, path) or path in applied for path in paths)):
+        return False
+    for path, value in paths.items():
+        put(synthetic, path, value)
+        applied[path] = "monitoring_validation"
+    return True
+
+
 def _failure_rules(rules, exc, sources, diagnostic):
     hints = set(exc.value_paths)
     location = getattr(exc, "template_location", None)
     matched = None
+    line = ""
     if location:
         for chart in sources.charts:
             for name, text in sources.templates(chart):
@@ -187,10 +231,24 @@ def _failure_rules(rules, exc, sources, diagnostic):
                         str(location[0]).endswith("/charts/" + chart["name"] + "/" + relative)):
                     if 1 <= location[1] <= text.count("\n") + 1:
                         matched = name, location[1]
+                        owner = chart
+                        lines = text.split("\n", location[1])
+                        line = lines[location[1] - 1]
+                        before = "\n".join(lines[:location[1] - 1])
                         diagnostic.update(template=public_path(name), line=location[1])
                     break
     targeted = [r for r in rules if (r[1], r[2]) == matched]
-    if not targeted:
+    if matched and not targeted:
+        operands = sorted(hints.intersection(VALUE.findall(line)))
+        if operands:
+            diagnostic["value_paths"] = [owner["value_prefix"] + key for key in operands[:MAX_FIELDS]]
+            targeted = [r for r in rules if r[0] is owner and any(p in operands for p in r[4])]
+        action = ACTION.fullmatch(line.strip())
+        if action and not targeted and exc.reason in {"required_values", "template_error"}:
+            gate = helper_validation(action[1].strip("- \t\r\n"), sources.template_helpers(), owner["prefix"], before)
+            if gate:
+                targeted = [(owner, *matched, gate[1], gate[2])]
+    if not matched:
         targeted = [r for r in rules if any(p in hints or (r[0]["value_prefix"] + p) in hints for p in r[4])]
     schema_only = [r for r in rules if r[3] == "schema"]
     if not targeted and exc.reason == "invalid_values_or_yaml":
@@ -347,7 +405,7 @@ def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), c
         return result
     def safe_image(ref):
         # A literal PodSpec in the original chart independently publishes this reference.
-        # Credentials, Secret data and synthetic inputs always remain protected.
+        # Credentials and Secret data always remain protected.
         return not _contains_private(ref, protected_tokens) and (
             ref in sources.literal_images or not _contains_private(ref, operator_tokens))
 
@@ -360,12 +418,16 @@ def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), c
         try:
             _check_overlay(synthetic)
             output = render(synthetic)
-            _private_tokens(synthetic, protected_tokens, private=True)
+            # Synthetic fields can affect rendered references only. Filtering
+            # static chart sources by them would hide real repositories whose
+            # names happen to include a setting such as "prometheus".
+            synthetic_tokens = set()
+            _private_tokens(synthetic, synthetic_tokens, private=True)
             stdout, refs = _rendered(output, protected_tokens, sources.warnings, empty_catalog=empty_catalog and not applied,
                                      observe_secrets=observe_secrets)
             if refs and "complex_set_override" in warnings:
                 raise InputError("unverified_image_override")
-            if refs and (operator_tokens or protected_tokens):
+            if refs and (operator_tokens or protected_tokens or synthetic_tokens):
                 # Helm permits arbitrary transformations of private fields.
                 # Require independent evidence of the final identity, even
                 # for valid OCI names with no literal match to a secret.
@@ -373,7 +435,7 @@ def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), c
                 sources.static_images()
                 public = {ref for ref, _, _ in sources.images if safe_image(ref)}
                 for ref in refs:
-                    if not safe_image(ref):
+                    if not safe_image(ref) or _contains_private(ref, synthetic_tokens):
                         raise InputError("sensitive_image_reference_withheld")
                     if ref not in public and not (ref.endswith(":latest") and ref[:-7] in public):
                         raise InputError("unverified_private_image")
@@ -387,12 +449,16 @@ def assess_helm(chart_root, render, *, values=(), set_values=(), set_typed=(), c
             reason = exc.reason if exc.reason in RETRYABLE | {"missing_resource", "artifact_retrieval_failed"} else "render_failed"
             warnings.add(reason)
             diagnostic = {"reason": reason, "attempt": assessment["attempts"]}
+            if exc.helm_message in HELM_MESSAGES:
+                diagnostic["message"] = exc.helm_message
             assessment["diagnostics"].append(diagnostic)
             if rules is None:
                 rules = _validation_plan(sources)
             candidates = _failure_rules(rules, exc, sources, diagnostic)
             if reason not in RETRYABLE or "complex_set_override" in warnings or assessment["attempts"] >= MAX_ATTEMPTS:
                 break
+            if not candidates and _monitoring_defaults(root, diagnostic, selected, synthetic, applied):
+                continue
             if not _add_synthetic(candidates, selected, synthetic, applied):
                 break
         except InputError as exc:

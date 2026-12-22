@@ -19,3 +19,15 @@ it('opens incomplete chart coverage and identifies static evidence and missing S
   expect(screen.getByText(/Chart values/)).toBeVisible();
   expect(screen.getByText(/Missing SBOM evidence for internal.example\/agent:1/)).toBeVisible();
 });
+
+it('shows the Helm validation that led to temporary values', () => {
+  render(<HelmAssessments rows={[{
+    chart: 'k8s-monitoring', status: 'assessment', coverage: 'partial',
+    diagnostics: [{reason: 'required_values', message: 'A Cluster name is required!',
+      template: 'templates/validations.yaml', line: 2, value_paths: ['cluster.name']}],
+  }]}/>);
+  expect(screen.getByText(/Rendered with temporary values/)).toBeVisible();
+  expect(screen.getByText(/A Cluster name is required!/)).toBeVisible();
+  expect(screen.getByText('templates/validations.yaml:2')).toBeVisible();
+  expect(screen.getByText('cluster.name')).toBeVisible();
+});

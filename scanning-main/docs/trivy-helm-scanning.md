@@ -66,6 +66,29 @@ the `values_files`/`valuesFiles` key in `charts.yml`. `HELM_SCAN_ENABLED`
 controls the separate Trivy configuration finding scan; it is not required for
 chart image references to enter SBOM scanning.
 
+### Charts that require values
+
+CATS tries the supplied configuration first. When Helm identifies missing
+fields, CATS can follow simple validation helpers and retry with temporary
+settings. For Grafana `k8s-monitoring` 4.5.4, the packaged defaults alone
+trigger a series of checks. CATS supplies a temporary cluster name, a metrics
+collector, cluster metrics, a Prometheus destination under `.invalid`, and
+kube-state-metrics as those checks require them. Rendering stays offline.
+No resources are deployed and explicit settings take precedence.
+
+**Partially Rendered** means the scan can include evidence from an example
+configuration. The chart assessment lists the temporary fields, images from
+rendered workloads, and additional candidates from chart sources. Supply the
+intended deployment values and rescan for complete coverage before approval.
+When rendering fails, check the chart row or `skipped_charts.txt` for the
+template, line and affected values. CATS shows recognized Helm messages and
+uses safe descriptions for arbitrary chart text that could contain secrets.
+
+To repeat the offline test inside the scanner container, mount the official
+chart archive and run `bash scanning-main/tests/test-helm-monitoring.sh /path/to/k8s-monitoring-4.5.4.tgz`
+from the mounted repository root. The test verifies the archive checksum
+and runs image extraction and Helm configuration scanning without overrides.
+
 ### Recursive Helm chart graph
 
 The scanner performs a bounded graph walk over the complete uploaded artifact.

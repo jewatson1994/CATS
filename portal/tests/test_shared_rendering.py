@@ -1,4 +1,7 @@
+import json
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
@@ -44,6 +47,68 @@ def test_chart_values_never_automatically_overridden(tmp_path, monkeypatch):
         rendering.helm_template(tmp_path)
     assert len(calls) == 1
     assert not any("allowInsecureImages" in value for value in calls[0])
+
+
+@pytest.mark.parametrize("diagnostic", [
+    'Error: template: demo/templates/pod.yaml:2:10: executing "demo/templates/pod.yaml" '
+    'at <.Values.db.host>: nil pointer evaluating interface {}.host',
+    'Error: demo/templates/pod.yaml:2:10\n  executing "demo/templates/pod.yaml" at <.Values.db.host>:\n'
+    '    nil pointer evaluating interface {}.host',
+])
+def test_helm_direct_render_reports_verified_nil_pointer(tmp_path, monkeypatch, diagnostic):
+    (tmp_path / "Chart.yaml").write_text("apiVersion: v2\nname: demo\nversion: 1.0.0\n")
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates/pod.yaml").write_text("kind: Pod\nname: {{ .Values.db.host }}")
+
+    def fail(*args, **kwargs):
+        raise rendering._helm_failure(diagnostic)
+
+    monkeypatch.setattr(rendering, "isolated_runner", fail)
+    with pytest.raises(rendering.RendererError) as caught:
+        rendering.helm_template(tmp_path)
+    assert "templates/pod.yaml:2:" in str(caught.value)
+    assert "nil pointer" in str(caught.value) and "db.host" in str(caught.value)
+
+
+@pytest.mark.parametrize("template,settings,expected", [
+    ('{{ required "A Cluster name is required!" .Values.cluster.name }}', ["--set-string", "cluster.name="],
+     "A Cluster name is required! (values: cluster.name)"),
+    ('{{ required "Please set the hostname" .Values.db.host }}', ["--set-string", "db.host="],
+     "A required Helm value is missing. Supply it in a values file. (values: db.host)"),
+    ('{{ fail (printf "failed to fetch .Values.%s from https://user:%s@private.invalid" .Values.key .Values.key) }}',
+     ["--set-string", "key=SecretCanary"], "Helm template execution failed"),
+    ('{{ if true }}', [], "unexpected EOF"),
+])
+def test_helm_direct_and_static_cli_preserve_safe_native_diagnostics(tmp_path, monkeypatch, capsys,
+                                                                   template, settings, expected):
+    helm = shutil.which("helm")
+    if not helm:
+        pytest.skip("Helm binary unavailable for native fixture test")
+    chart = tmp_path / "chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "Chart.yaml").write_text("apiVersion: v2\nname: demo\nversion: 1.0.0\n")
+    (chart / "templates/pod.yaml").write_text(template)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CATS_HELM_OPERATOR_VALUES_DIR", raising=False)
+
+    def native(tool, args, cwd, **kwargs):
+        result = subprocess.run([helm, *args], cwd=cwd, capture_output=True, text=True, timeout=15)
+        assert result.returncode
+        if "fail (" in template:
+            assert "SecretCanary" in result.stderr
+        raise rendering._helm_failure(result.stderr)
+
+    monkeypatch.setattr(rendering, "isolated_runner", native)
+    args = ["helm", "template", "demo", "chart", *settings]
+    assert rendering.main(args) == 1
+    direct = capsys.readouterr()
+    assert not direct.out and direct.err.startswith("templates/pod.yaml:1:")
+    assert expected in direct.err
+    assert rendering.main(["--assessment-output", "record.json", *args]) == 0
+    record = json.loads(Path("record.json").read_bytes())
+    assert record["status"] == "static" and record["render_error"] == direct.err.strip()
+    assert "SecretCanary" not in json.dumps(record) + direct.err
+    assert "private.invalid" not in json.dumps(record) + direct.err
 
 
 @pytest.mark.parametrize("budget", [0, 1234, 128 * 1024 * 1024])
