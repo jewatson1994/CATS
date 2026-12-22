@@ -44,9 +44,14 @@ jq -e --arg source "$package/k8s-monitoring" '
     and (.render_error | contains("templates/validations.yaml:1: The kube-state-metrics configuration requires a connection")))
 ' .cats-helm-graph.json >/dev/null || { echo 'Missing partial chart graph status' >&2; exit 1; }
 
-# Both phases must produce the same assisted render. Static references may add
-# to the inventory, but cannot stand in for an image in the rendered workloads.
-for root in helm-image-rendered helm-rendered; do
+# Exercise the Python module entry point separately from the scanner wrapper.
+mkdir direct-render
+PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}" python3 -m app.rendering \
+  --assessment-output direct-render/chart.assessment.json helm template cats "$package/k8s-monitoring" >/dev/null
+
+# All three paths must produce the same assisted render. Static references may
+# add to the inventory, but cannot stand in for a rendered workload image.
+for root in helm-image-rendered helm-rendered direct-render; do
   jq -se --rawfile inventory helm-images.txt --argjson inputs "$(yq -o=json '.images' images.yml)" '
     ["cluster.name", "collectors.metrics.presets", "clusterMetrics.enabled",
      "destinations.metrics.type", "destinations.metrics.url",
@@ -71,7 +76,7 @@ for root in helm-image-rendered helm-rendered; do
     exit 1
   }
 done
-if [ -n "$(find helm-image-rendered helm-rendered trivy-results/raw -type f ! -name '*.assessment.json' -print -quit)" ]; then
+if [ -n "$(find helm-image-rendered helm-rendered direct-render trivy-results/raw -type f ! -name '*.assessment.json' -print -quit)" ]; then
   echo 'Private render or raw scanner output retained' >&2
   exit 1
 fi

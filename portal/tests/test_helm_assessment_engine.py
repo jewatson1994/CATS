@@ -6,8 +6,10 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -68,6 +70,30 @@ def test_actual_runtime_chart_uses_safe_url_and_existing_secret(tmp_path):
     assert not any(d and d.get("kind") == "Secret" for d in yaml.safe_load_all(output["stdout"]))
     assert "assessment.invalid" not in json.dumps(report)
     assert (AGENT / "values.yaml").read_bytes() == original
+
+
+@pytest.mark.filterwarnings("ignore:.*app.rendering.*found in sys.modules:RuntimeWarning")
+def test_python_module_retries_missing_helm_value(tmp_path, monkeypatch, capsys):
+    chart(tmp_path / "chart", '{{ required "A Cluster name is required!" .Values.cluster.name }}\n' + POD,
+          {"cluster": {"name": ""}})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CATS_HELM_OPERATOR_VALUES_DIR", raising=False)
+
+    def render(tool, args, cwd, **kwargs):
+        if "--values" not in args:
+            raise _helm_failure("Error: execution error at (demo/templates/pod.yaml:1:2): A Cluster name is required!")
+        return {"stdout": POD}
+
+    monkeypatch.setattr("app.rendering.isolated_runner", render)
+    monkeypatch.setattr(sys, "argv", ["app.rendering", "--assessment-output", "record.json",
+                                     "helm", "template", "demo", "chart"])
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_module("app.rendering", run_name="__main__", alter_sys=True)
+    assert exit_status.value.code == 0
+    assert capsys.readouterr().out == POD
+    record = json.loads(Path("record.json").read_bytes())
+    assert record["status"] == "assessment" and record["attempts"] == 2
+    assert record["synthetic_paths"] == ["cluster.name"]
 
 
 def test_native_nested_validation_does_not_change_an_unrelated_gate(tmp_path):

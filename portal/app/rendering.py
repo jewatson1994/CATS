@@ -27,6 +27,14 @@ from .scanner_errors import (ScannerDiagnostic, scanner_failure_message, scanner
                              scanner_os_error_reason, scanner_stage)
 
 
+if __name__ == "__main__":
+    # Run -m through the package module before defining a second RendererError
+    # under __main__. Helm assessment catches the one from app.rendering.
+    from .rendering import main as cli_main
+
+    raise SystemExit(cli_main())
+
+
 class RendererError(RuntimeError):
     def __init__(self, message, *, value_paths=(), infrastructure=False, reason=None, scanner_diagnostic=None,
                  template_location=None, helm_message=None):
@@ -747,7 +755,3 @@ def main(argv=None):
         sys.stderr.write(str(exc) if isinstance(exc, RendererError) else "Offline action input is unavailable")
         sys.stderr.write("\n")
         return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
