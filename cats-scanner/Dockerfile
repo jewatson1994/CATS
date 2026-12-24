@@ -22,7 +22,7 @@ RUN for cert in /usr/local/share/ca-certificates/*.crt; do \
 ENV CGO_ENABLED=0 GOMAXPROCS=4 GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org
 
 FROM go-builder AS dockle-builder
-COPY cats-scanner/dockle/go.mod cats-scanner/dockle/go.sum ./
+COPY cats-scanner/dockle/go.mod cats-scanner/dockle/go.sum cats-scanner/dockle/deps.go ./
 ARG DOCKLE_VERSION
 ARG DOCKLE_SHA256=8bfc9183d1d3d67800edb45bea4bb63ddf1d28bec5f89944075a07007d79caad
 RUN --mount=type=bind,source=cats-scanner/tool-archives,target=/archives \
@@ -36,10 +36,18 @@ RUN --mount=type=bind,source=cats-scanner/tool-archives,target=/archives \
       tar -xzf "$archive" -C /out dockle; \
     else \
       grep -Fw "github.com/goodwithtech/dockle v$DOCKLE_VERSION" go.mod; \
-      go build -mod=readonly -trimpath \
+      sha256sum go.mod go.sum > /tmp/locks; \
+      go mod vendor; sha256sum -c /tmp/locks; go mod verify; \
+      cd vendor/github.com/goodwithtech; \
+      grep -Fq '"github.com/containers/image/v5/transports/alltransports"' dockle/pkg/run.go; \
+      grep -Fq '"github.com/containers/image/v5/types"' deckoder/extractor/image/image.go; \
+      sed -i 's|"github.com/containers/image/v5/|"go.podman.io/image/v5/|g' \
+        dockle/pkg/run.go deckoder/extractor/image/*.go; \
+      cd /src; \
+      go build -mod=vendor -trimpath \
         -ldflags="-s -w -X github.com/goodwithtech/dockle/pkg.version=$DOCKLE_VERSION" \
         -o /out/dockle github.com/goodwithtech/dockle/cmd/dockle; \
-      go mod verify; \
+      if go version -m /out/dockle | grep -E 'github.com/docker/docker[[:space:]]'; then exit 1; fi; \
     fi; \
     /out/dockle --version
 
@@ -174,11 +182,33 @@ RUN --mount=type=cache,id=cats-go-mod,target=/go/pkg/mod \
     go build -mod=readonly -trimpath -tags "osusergo netgo static_build seccomp grpcnotrace" \
       -ldflags="-s -w -X github.com/moby/buildkit/version.Version=$buildkit" \
       -o /out/buildkitd github.com/moby/buildkit/cmd/buildkitd; \
-    go build -mod=readonly -trimpath \
+    sha256sum go.mod go.sum > /tmp/locks; \
+    go mod vendor; sha256sum -c /tmp/locks; go mod verify; \
+    src=vendor/github.com/docker/buildx/store/util.go; \
+    grep -Fq '"github.com/docker/docker/pkg/namesgenerator"' "$src"; \
+    grep -Fq 'name = namesgenerator.GetRandomName(i)' "$src"; \
+    grep -Fq 'for i := range 6 {' "$src"; \
+    sed -i -e 's|github.com/docker/docker/pkg/namesgenerator|github.com/moby/buildkit/identity|' \
+           -e 's|for i := range 6 {|for range 6 {|' \
+           -e 's|name = namesgenerator.GetRandomName(i)|name = "builder-" + identity.NewID()|' "$src"; \
+    go build -mod=vendor -trimpath \
       -ldflags="-s -w -X github.com/docker/buildx/version.Version=$buildx" \
       -o /out/docker-buildx github.com/docker/buildx/cmd/buildx; \
-    go mod verify; \
+    if go version -m /out/docker-buildx | grep -E 'github.com/docker/docker[[:space:]]'; then exit 1; fi; \
     /out/docker --version; /out/buildkitd --version; /out/docker-buildx version
+
+# BuildKit's OCI worker needs runc with seccomp. The distro binary embeds
+# an independent Go dependency graph that apk upgrade cannot update.
+FROM go-builder AS runc-builder
+RUN apk add --no-cache gcc musl-dev pkgconf libseccomp-dev
+COPY cats-scanner/runc/go.mod cats-scanner/runc/go.sum ./
+RUN --mount=type=cache,id=cats-go-mod,target=/go/pkg/mod \
+    --mount=type=cache,id=cats-go-build,target=/root/.cache/go-build,sharing=locked \
+    set -eu; \
+    CGO_ENABLED=1 go build -mod=readonly -trimpath -buildmode=pie \
+      -tags "seccomp urfave_cli_no_template godbus_no_tcp" -ldflags="-s -w" \
+      -o /out/runc github.com/opencontainers/runc; \
+    go mod verify; /out/runc --version
 
 FROM ${BASE_IMAGE} AS validation-loadbalancer
 # The validation bundle is acquired only while building the image.
@@ -232,7 +262,7 @@ RUN apk upgrade --no-cache && apk add --no-cache \
       ca-certificates \
       coreutils \
       curl \
-      runc \
+      libseccomp \
       git \
       grep \
       gzip \
@@ -361,6 +391,7 @@ ENV TRIVY_SKIP_CHECK_UPDATE=true \
     HELM_DATA_HOME=/opt/catscan/helm/data
 
 COPY --from=moby-builder /out/docker /out/buildkitd /usr/bin/
+COPY --from=runc-builder /out/runc /usr/bin/
 COPY --from=moby-builder /out/docker-buildx /usr/libexec/docker/cli-plugins/docker-buildx
 COPY --from=utilities /out/yq /out/mlr /usr/bin/
 COPY --from=skopeo-builder /out/skopeo /usr/bin/skopeo

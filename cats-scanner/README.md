@@ -35,6 +35,18 @@ database. After a dependency change, verify the kind version and compare Dockle'
 JSON output on the same offline image archive. The compiler and module cache
 stay in the builder stage.
 
+The standalone BuildKit worker uses [runc](runc/go.mod) built with seccomp
+support. Renovate tracks its Go dependencies. The offline self-test verifies
+that the installed runtime advertises the seccomp error action.
+
+Two temporary changes to verified vendored sources keep the legacy Docker
+engine module out of the linked tools. Dockle and deckoder use the maintained
+`go.podman.io/image/v5` transport. Buildx uses BuildKit's ID generator to
+produce default builder names like `builder-<id>`. Explicit names and collision
+retries are unchanged. The upstream graphs still list the old module. Each
+build checks both the expected source and the linked binary. Review and remove
+each change when its upstream project migrates.
+
 Automatic updates stay on the current major version. kubectl stays on its current
 minor version to preserve compatibility with the bundled kind node. Use
 `--tool <name> --allow-major` for a deliberate compatibility upgrade. Review

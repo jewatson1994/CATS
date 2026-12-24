@@ -10,6 +10,8 @@ catscan-validate-offline-release
 command -v dockle >/dev/null
 command -v kind >/dev/null
 command -v kubectl >/dev/null
+runc features | jq -e '.linux.seccomp | .enabled and (.actions | index("SCMP_ACT_ERRNO") != null)' >/dev/null
+echo "runc seccomp support: PASS"
 echo "Dockle binary present: $(dockle --version 2>/dev/null | head -n 1)"
 helm lint "$SMOKE_CHART" >/dev/null
 helm template catscan-smoke "$SMOKE_CHART" \
