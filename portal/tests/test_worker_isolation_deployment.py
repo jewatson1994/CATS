@@ -150,7 +150,7 @@ def test_standalone_scanner_builds_shared_actions_from_root_context():
     for tool in ("SYFT", "GRYPE", "COMPOSE"):
         assert re.search(rf"^ARG {tool}_VERSION=\d+\.\d+\.\d+$", dockerfile, re.M)
         assert re.search(rf"^ARG {tool}_SHA256=[a-f0-9]{{64}}$", dockerfile, re.M)
-    assert 'echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum -c -' in dockerfile
+    assert 'echo "$COMPOSE_SHA256  $binary" | sha256sum -c -' in dockerfile
     ignore = (ROOT / "cats-scanner/Dockerfile.dockerignore").read_text().splitlines()
     assert "**" in ignore
     assert "!portal/app/rendering.py" in ignore

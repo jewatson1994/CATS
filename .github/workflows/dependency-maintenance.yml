@@ -91,6 +91,18 @@ jobs:
             cats-scanner/dockle/go.sum
             cats-scanner/utilities/go.mod
             cats-scanner/utilities/go.sum
+            cats-scanner/clients/kubectl/go.mod
+            cats-scanner/clients/kubectl/go.sum
+            cats-scanner/clients/helm/go.mod
+            cats-scanner/clients/helm/go.sum
+            cats-scanner/clients/compose/go.mod
+            cats-scanner/clients/compose/go.sum
+            cats-scanner/security-tools/grype/go.mod
+            cats-scanner/security-tools/grype/go.sum
+            cats-scanner/security-tools/syft/go.mod
+            cats-scanner/security-tools/syft/go.sum
+            cats-scanner/security-tools/trivy/go.mod
+            cats-scanner/security-tools/trivy/go.sum
             cats-image/Dockerfile.all-in-one
             cats-image/cosign/go.mod
             cats-image/cosign/go.sum

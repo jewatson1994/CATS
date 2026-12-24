@@ -11,7 +11,7 @@
 | App installed and configured | The App opens or refreshes PRs. They require manual merge until the rules below are active. |
 | App and required checks configured | GitHub can squash-merge patch and minor PRs after compatibility CI and all other branch requirements pass. |
 
-Major upgrades always require review, including security fixes that cross a major version. Renovate leaves digest-only changes and other update types for manual merge. It tracks Skopeo and indirect Go dependencies. Image maintainers control the Go directive and the CLI updater controls the Dockle, Cosign and kind release pins.
+Major upgrades always require review, including security fixes that cross a major version. Renovate leaves digest-only changes and other update types for manual merge. It tracks Skopeo and indirect Go dependencies. Image maintainers control the Go directive. For tools with both source builds and offline archives, the CLI updater keeps the Go module version and checksums aligned with the archive.
 
 ## Enable pull requests
 

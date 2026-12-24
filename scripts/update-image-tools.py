@@ -18,6 +18,12 @@ PORTAL = "portal/Dockerfile"
 REPLICA = "portal/Dockerfile.replica"
 COMPOSE = "cats-scanner/compose.yaml"
 SOURCE_BUILDS = {
+    "syft": ("cats-scanner/security-tools/syft", "github.com/anchore/syft"),
+    "grype": ("cats-scanner/security-tools/grype", "github.com/anchore/grype"),
+    "trivy": ("cats-scanner/security-tools/trivy", "github.com/aquasecurity/trivy"),
+    "helm": ("cats-scanner/clients/helm", "helm.sh/helm/v4"),
+    "kubectl": ("cats-scanner/clients/kubectl", "k8s.io/kubernetes"),
+    "compose": ("cats-scanner/clients/compose", "github.com/docker/compose/v5"),
     "dockle": ("cats-scanner/dockle", "github.com/goodwithtech/dockle"),
     "kind": ("cats-scanner/utilities", "sigs.k8s.io/kind"),
     "cosign": ("cats-image/cosign", "github.com/sigstore/cosign/v2"),
@@ -155,23 +161,38 @@ def read_pins(tool, files):
 
 def update_source(tool, files, current, version):
     """Pin the module and its manifest together using the public Go checksum database."""
-    directory, module = SOURCE_BUILDS[tool]
+    directory, primary = SOURCE_BUILDS[tool]
     path = f"{directory}/go.sum"
 
-    def record(text, tag, suffix):
+    def record(module, text, tag, suffix):
         prefix = f"{module} v{tag}{suffix} h1:"
         matches = re.findall(rf"^{re.escape(prefix)}[A-Za-z0-9+/]{{43}}=$", text, re.M)
         if len(matches) != 1:
             raise ValueError(f"Expected exactly one source checksum for {module} v{tag}{suffix}")
         return matches[0]
 
-    upstream = fetch(f"https://sum.golang.org/lookup/{module}@v{version}")
-    for suffix in ("", "/go.mod"):
-        old = record(files[path], current, suffix)
-        new = record(upstream, version, suffix)
-        if current == version and old != new:
-            raise ValueError(f"{tool} {version}: source checksum changed without a version change")
-        files[path] = files[path].replace(old, new)
+    modules = [(primary, current, version)]
+    if tool == "kubectl":
+        # Kubernetes publishes its staging modules at v0.<minor>.<patch>.
+        manifest = f"{directory}/go.mod"
+        prior = "0." + current.split(".", 1)[1]
+        target = "0." + version.split(".", 1)[1]
+        for name in ("api", "apimachinery", "cli-runtime", "client-go", "component-base",
+                     "component-helpers", "kubectl", "metrics", "streaming"):
+            module = f"k8s.io/{name}"
+            pattern = rf"^([ \t]*{re.escape(module)} )v{re.escape(prior)}$"
+            files[manifest], count = re.subn(pattern, rf"\g<1>v{target}", files[manifest], flags=re.M)
+            if count != 1:
+                raise ValueError(f"{module} must track kubectl at v{prior}")
+            modules.append((module, prior, target))
+    for module, prior, target in modules:
+        upstream = fetch(f"https://sum.golang.org/lookup/{module}@v{target}")
+        for suffix in ("", "/go.mod"):
+            old = record(module, files[path], prior, suffix)
+            new = record(module, upstream, target, suffix)
+            if prior == target and old != new:
+                raise ValueError(f"{tool} {version}: source checksum changed without a version change")
+            files[path] = files[path].replace(old, new)
 
 
 def update(root, tools, check=False, allow_major=False):
@@ -185,11 +206,11 @@ def update(root, tools, check=False, allow_major=False):
         new = {"VERSION": version, "SHA256": checksum(tool, release, "amd64")}
         if tool == "cosign":
             new["SHA256_ARM64"] = checksum(tool, release, "arm64")
+        if version == current and pins != new:
+            raise ValueError(f"{tool} {current}: checksum changed without a version change")
         if tool in SOURCE_BUILDS:
             update_source(tool, files, current, version)
         if version == current:
-            if pins != new:
-                raise ValueError(f"{tool} {current}: checksum changed without a version change")
             print(f"{tool} {current} verified")
             continue
         print(f"{tool} {current} -> {version}")

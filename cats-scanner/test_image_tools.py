@@ -24,6 +24,11 @@ def files(root, tool):
     return {path: (root / path).read_text(encoding="utf-8") for path in pins.locations(tool)}
 
 
+def new_source(tool, version):
+    _, module = pins.SOURCE_BUILDS[tool]
+    return "\n".join(f"{module} v{version}{suffix} h1:{'A' * 43}=" for suffix in ("", "/go.mod"))
+
+
 @pytest.mark.parametrize("tool", pins.TOOLS)
 def test_checked_in_pins_are_consistent(tool):
     assert pins.read_pins(tool, files(ROOT, tool))["VERSION"]
@@ -48,8 +53,7 @@ def test_refreshes_cosign_patches_and_both_architectures(checkout, monkeypatch):
 
     def fetch(url):
         if url.startswith("https://sum.golang.org/"):
-            _, module = pins.SOURCE_BUILDS["cosign"]
-            return "\n".join(f"{module} v{updated}{suffix} h1:{'A' * 43}=" for suffix in ("", "/go.mod"))
+            return new_source("cosign", updated)
         return json.dumps(latest if url.endswith("/latest") else releases)
 
     monkeypatch.setattr(pins, "fetch", fetch)
@@ -64,7 +68,8 @@ def test_refreshes_compose_build_defaults_and_validates_exact_filename(checkout,
     digest = "f" * 64
     filename = f"trivy_{new}_Linux-64bit.tar.gz"
     data = release(new, **{filename: digest, filename + ".sig": "a" * 64})
-    monkeypatch.setattr(pins, "fetch", lambda url: json.dumps(data))
+    monkeypatch.setattr(pins, "fetch", lambda url: new_source("trivy", new)
+                        if url.startswith("https://sum.golang.org/") else json.dumps(data))
     pins.update(checkout, ["trivy"], allow_major=True)
     assert pins.read_pins("trivy", files(checkout, "trivy")) == {"VERSION": new, "SHA256": digest}
 
@@ -110,7 +115,8 @@ def test_rejects_changed_source_without_version_change(tool, monkeypatch):
 def test_later_failure_never_writes_earlier_updates(checkout, monkeypatch):
     before = files(checkout, "grype")
     results = iter([release("99.0.0", **{"grype_99.0.0_linux_amd64.tar.gz": "f" * 64}), release("99.0.0")])
-    monkeypatch.setattr(pins, "fetch", lambda url: json.dumps(next(results)))
+    monkeypatch.setattr(pins, "fetch", lambda url: new_source("grype", "99.0.0")
+                        if url.startswith("https://sum.golang.org/") else json.dumps(next(results)))
     with pytest.raises(ValueError):
         pins.update(checkout, ["grype", "compose"], allow_major=True)
     assert files(checkout, "grype") == before
@@ -120,7 +126,9 @@ def test_verify_checks_only_current_version_even_when_newer_exists(checkout, mon
     before = files(checkout, "helm")
     current = pins.read_pins("helm", before)
     version = current["VERSION"]
+    directory, module = pins.SOURCE_BUILDS["helm"]
     sources = {
+        f"https://sum.golang.org/lookup/{module}@v{version}": before[f"{directory}/go.sum"],
         f"https://api.github.com/repos/helm/helm/releases/tags/v{version}": json.dumps(release(version)),
         f"https://get.helm.sh/helm-v{version}-linux-amd64.tar.gz.sha256sum":
             f"{current['SHA256']}  helm-v{version}-linux-amd64.tar.gz\n",
@@ -128,6 +136,23 @@ def test_verify_checks_only_current_version_even_when_newer_exists(checkout, mon
     monkeypatch.setattr(pins, "fetch", sources.__getitem__)
     pins.update(checkout, ["helm"], check=True)
     assert files(checkout, "helm") == before
+
+
+def test_kubectl_keeps_staging_modules_and_checksums_together(monkeypatch):
+    data = files(ROOT, "kubectl")
+    current = pins.read_pins("kubectl", data)["VERSION"]
+    directory, _ = pins.SOURCE_BUILDS["kubectl"]
+
+    def lookup(url):
+        module, tag = url.split("/lookup/")[1].split("@")
+        return "\n".join(f"{module} {tag}{suffix} h1:{'B' * 43}=" for suffix in ("", "/go.mod"))
+
+    monkeypatch.setattr(pins, "fetch", lookup)
+    pins.update_source("kubectl", data, current, "1.99.7")
+    assert data[f"{directory}/go.mod"].count(" v0.99.7\n") == 9
+    assert data[f"{directory}/go.sum"].count(" v0.99.7") == 18
+    with pytest.raises(ValueError, match="must track kubectl"):
+        pins.update_source("kubectl", data, current, "1.99.8")
 
 
 def test_kubectl_stays_on_tested_minor_and_never_downgrades(monkeypatch):

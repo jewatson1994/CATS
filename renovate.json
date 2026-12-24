@@ -71,6 +71,39 @@
       "enabled": false
     },
     {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/clients/kubectl/go.mod"],
+      "matchDepNames": [
+        "k8s.io/kubernetes", "k8s.io/api", "k8s.io/apimachinery", "k8s.io/cli-runtime", "k8s.io/client-go",
+        "k8s.io/component-base", "k8s.io/component-helpers", "k8s.io/kubectl", "k8s.io/metrics", "k8s.io/streaming"
+      ],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/clients/helm/go.mod", "cats-scanner/clients/compose/go.mod"],
+      "matchDepNames": ["helm.sh/helm/v4", "github.com/docker/compose/v5"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/security-tools/grype/go.mod"],
+      "matchDepNames": ["github.com/anchore/grype"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/security-tools/syft/go.mod"],
+      "matchDepNames": ["github.com/anchore/syft"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/security-tools/trivy/go.mod"],
+      "matchDepNames": ["github.com/aquasecurity/trivy"],
+      "enabled": false
+    },
+    {
       "matchUpdateTypes": ["patch", "minor"],
       "automerge": true
     },

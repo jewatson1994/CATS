@@ -74,7 +74,7 @@ RUN test -s /opt/cats/validation/loadbalancer/bundle.json \
     && test -s /opt/cats/validation/ingress/kube-webhook-certgen.tar \
     || { echo "Rebuild catscan-base with the bundled MetalLB and ingress-nginx capabilities before building CATS." >&2; exit 1; }
 
-RUN apk upgrade --no-cache && apk add --no-cache bubblewrap containers-common docker-cli python3 py3-yaml postgresql-libs && skopeo --version
+RUN apk upgrade --no-cache && apk add --no-cache bubblewrap containers-common python3 py3-yaml postgresql-libs && skopeo --version && docker --version
 
 # Portal signing is self-contained at runtime, including disconnected sites.
 RUN apk add --no-cache curl ca-certificates

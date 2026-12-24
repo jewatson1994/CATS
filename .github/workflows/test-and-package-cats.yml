@@ -165,10 +165,14 @@ jobs:
             --build-arg GRYPE_DB_REFRESH="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --build-arg TRIVY_DB_REFRESH="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             -f cats-scanner/Dockerfile -t catscan-base:ci .
+          # Free the large Go caches on this single-use hosted runner.
+          docker builder prune --all --force
           docker build --no-cache --build-arg CATSCAN_BASE_IMAGE=catscan-base:ci --build-arg CATS_VERSION="$GITHUB_SHA" \
             -f cats-image/Dockerfile.all-in-one -t "$IMAGE:$GITHUB_SHA" .
           docker buildx build --pull --no-cache --platform linux/arm64 --load --provenance=false --build-arg CATS_VERSION="$GITHUB_SHA" \
             -f cats-image/Dockerfile.runtime-arm64 -t cats-ci:arm64 .
+          docker buildx prune --all --force
+          df -h /
       - name: Verify packaged policy and Trivy database offline
         run: |
           set -euo pipefail

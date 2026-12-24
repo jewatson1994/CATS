@@ -120,6 +120,12 @@ def test_custom_managers_find_matching_pins():
         ("cats-scanner/dockle", "github.com/goodwithtech/dockle"),
         ("cats-image/cosign", "github.com/sigstore/cosign/v2"),
         ("cats-scanner/utilities", "sigs.k8s.io/kind"),
+        ("cats-scanner/clients/kubectl", "k8s.io/kubernetes"),
+        ("cats-scanner/clients/helm", "helm.sh/helm/v4"),
+        ("cats-scanner/clients/compose", "github.com/docker/compose/v5"),
+        ("cats-scanner/security-tools/grype", "github.com/anchore/grype"),
+        ("cats-scanner/security-tools/syft", "github.com/anchore/syft"),
+        ("cats-scanner/security-tools/trivy", "github.com/aquasecurity/trivy"),
     ],
 )
 def test_renovate_does_not_duplicate_tool_updates(directory, module):
@@ -133,3 +139,16 @@ def test_renovate_does_not_duplicate_tool_updates(directory, module):
     )
     for name in ("go.mod", "go.sum"):
         assert f"{directory}/{name}" in WORKFLOW
+
+
+def test_kubectl_staging_modules_stay_with_the_cli_release():
+    path = "cats-scanner/clients/kubectl/go.mod"
+    modules = re.findall(r"^\s+(k8s\.io/\S+) v\S+$", (ROOT / path).read_text(), re.M)
+    exclusions = {
+        name
+        for rule in CONFIG["packageRules"]
+        if rule.get("enabled") is False and rule.get("matchFileNames") == [path]
+        for name in rule["matchDepNames"]
+    }
+    assert "k8s.io/kubectl" in modules
+    assert set(modules) == exclusions
