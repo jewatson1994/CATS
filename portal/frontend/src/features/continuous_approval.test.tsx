@@ -179,7 +179,7 @@ it('shows a busy table before the empty alert view is ready', async () => {
   expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true');
   expect(screen.queryByText(/No approved releases/)).toBeNull();
   expect(await screen.findByText(/No approved releases/)).toBeVisible();
-  expect(screen.getByRole('button', {name: /Approval alerts 0/})).toBeVisible();
+  expect(screen.getByRole('button', {name: /^Approval alerts ?0$/})).toBeVisible();
   expect(screen.getByRole('table')).not.toHaveAttribute('aria-busy');
 });
 
@@ -197,7 +197,7 @@ it('shows active warnings and expiring releases in the central alert view and fi
   change(screen.getByLabelText('Approval filter'), 'time');
   expect(screen.queryByRole('link', {name: 'Ledger'})).toBeNull();
   expect(screen.getByRole('link', {name: 'Journal'})).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', {name: /Continuous 1/}));
+  fireEvent.click(screen.getByRole('button', {name: /^Continuous ?1$/}));
   expect(screen.getByRole('link', {name: 'Ledger'})).toBeVisible();
   expect(screen.queryByRole('link', {name: 'Payments'})).toBeNull();
 });

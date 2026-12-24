@@ -64,8 +64,8 @@ it('shows severity and posture for the selected scan first and distinguishes zer
   expect(within(posture).getByText('SBOM coverage (images)').nextElementSibling).toHaveTextContent('1 / 2');
   expect(within(posture).getByText('KEV / watchlist').nextElementSibling).toHaveTextContent('0 / Not recorded');
   expect(within(posture).getByText('Validation failures').nextElementSibling).toHaveTextContent(/^0$/);
-  expect(within(metrics).getByRole('link', {name: 'Artifacts Not recorded'})).toBeInTheDocument();
-  expect(within(metrics).getByRole('link', {name: 'Policy findings 0'})).toBeInTheDocument();
+  expect(within(metrics).getByRole('link', {name: /^Artifacts ?Not recorded$/})).toBeInTheDocument();
+  expect(within(metrics).getByRole('link', {name: /^Policy findings ?0$/})).toBeInTheDocument();
 });
 
 it('deep-links all four metrics to their evidence tables for the selected imported scan', () => {

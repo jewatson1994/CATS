@@ -4,17 +4,17 @@
 FROM --platform=$BUILDPLATFORM node:24.19.0-alpine AS frontend
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
-RUN npm install --global pnpm@11.19.0 && pnpm install --frozen-lockfile
+RUN npm install --global pnpm@11.29.1 && pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
 FROM python:3.12-slim
 # The same checksum-pinned verifier as full CATS; signatures are checked offline.
-ARG COSIGN_VERSION=2.6.1
+ARG COSIGN_VERSION=2.6.6
 ARG TARGETARCH
-ARG COSIGN_SHA256_AMD64=064954c5d8c7e3b28188eee5b1727b31c411550bc5fefd41aa672d3c761d103a
-ARG COSIGN_SHA256_ARM64=56a16480bdd56ec789abaa65924402f6b92c0041f06885995853c05567b76f34
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+ARG COSIGN_SHA256_AMD64=5fa3aa8eb78b8bdb29f129ee080a7581b411fa2240e270174f8b0ce18ef78905
+ARG COSIGN_SHA256_ARM64=542d347f063b024a68bdf6f84927f5093b9684c843021a04b0ecdf2fef9e39d7
+RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends curl ca-certificates \
     && case "${TARGETARCH}" in \
          amd64) COSIGN_SHA256="${COSIGN_SHA256_AMD64}" ;; \
          arm64) COSIGN_SHA256="${COSIGN_SHA256_ARM64}" ;; \

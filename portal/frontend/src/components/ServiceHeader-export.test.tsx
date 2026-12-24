@@ -9,7 +9,7 @@ const data = {view: {service: {id: 7, service_key: 'demo', name: 'Demo'}},
 it('offers one ZIP for All and keeps the individual downloads', () => {
   render(<ServiceHeader data={data}/>);
   fireEvent.click(screen.getByText('Export'));
-  expect(screen.getByRole('link', {name: /All Individual exports/})).toHaveAttribute('href', '/services/demo/exports/all.zip');
+  expect(screen.getByRole('link', {name: /All ?Individual exports/})).toHaveAttribute('href', '/services/demo/exports/all.zip');
   for (const [label, path] of [['PPSM', 'ppsm.xlsx'], ['POA&M', 'poam.xlsx'], ['Asset List', 'asset_list.xlsx'],
     ['Diagrams', 'diagrams.zip'], ['Mitigations', 'mitigations.xlsx'], ['Findings', 'findings.xlsx'],
     ['SBOM components', 'sbom.json'], ['Raw Scans', 'raw-scanner-outputs.zip'], ['SBOMs', 'sboms.zip']]) {

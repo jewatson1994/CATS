@@ -1,0 +1,120 @@
+name: Daily dependency maintenance
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency: dependency-maintenance
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [packages, tools]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: dependency-maintenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refresh same-major CLI pins and publisher checksums
+        if: matrix.target == 'tools'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I scripts/update-image-tools.py
+          git diff --check
+          git diff --stat >> "$GITHUB_STEP_SUMMARY"
+      # A dedicated App can edit workflows and its PR events trigger compatibility CI.
+      - name: Obtain a short-lived installation token for this repository
+        id: bot
+        if: vars.RENOVATE_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RENOVATE_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_PRIVATE_KEY }}
+      - name: Check the required status on main
+        if: steps.bot.outputs.token != ''
+        id: policy
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: python3 -I .github/scripts/dependency-policy.py
+      - name: Explain read-only mode
+        if: steps.bot.outputs.token == ''
+        run: |
+          echo "::warning::Read-only discovery. Configure the dependency-maintenance environment to enable PRs."
+          echo "Read-only discovery. See docs/dependency-maintenance.md to enable PRs." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check Docker, Python, frontend, Go and GitHub Actions dependencies
+        if: matrix.target == 'packages'
+        env:
+          RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:45.50.3@sha256:9aeb165cca4ab159bf66dcb195513139affc761a6c64966c2657ba16e3a48880
+          RENOVATE_TOKEN: ${{ steps.bot.outputs.token || github.token }}
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          READ_ONLY: ${{ steps.bot.outputs.token == '' }}
+          AUTOMERGE: ${{ steps.policy.outputs.automerge }}
+        run: |
+          if [[ "$READ_ONLY" == true ]]; then
+            export RENOVATE_DRY_RUN=full
+            export RENOVATE_USERNAME='github-actions[bot]'
+            export RENOVATE_GIT_AUTHOR='github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
+          fi
+          if [[ "$AUTOMERGE" != true ]]; then
+            export RENOVATE_FORCE='{"automerge":false}'
+          fi
+          docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+            -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES -e RENOVATE_DRY_RUN \
+            -e RENOVATE_USERNAME -e RENOVATE_GIT_AUTHOR -e RENOVATE_FORCE \
+            -e RENOVATE_ONBOARDING=false -e RENOVATE_REQUIRE_CONFIG=required \
+            -e RENOVATE_ALLOW_SCRIPTS=false -e RENOVATE_ALLOWED_COMMANDS='[]' \
+            "$RENOVATE_IMAGE"
+      - name: Open or refresh the tool update PR
+        if: matrix.target == 'tools' && steps.bot.outputs.token != ''
+        id: tools
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.bot.outputs.token }}
+          base: main
+          branch: dependencies/image-tools
+          delete-branch: true
+          add-paths: |
+            cats-scanner/Dockerfile
+            cats-scanner/compose.yaml
+            cats-scanner/dockle/go.mod
+            cats-scanner/dockle/go.sum
+            cats-scanner/utilities/go.mod
+            cats-scanner/utilities/go.sum
+            cats-scanner/clients/kubectl/go.mod
+            cats-scanner/clients/kubectl/go.sum
+            cats-scanner/clients/helm/go.mod
+            cats-scanner/clients/helm/go.sum
+            cats-scanner/clients/compose/go.mod
+            cats-scanner/clients/compose/go.sum
+            cats-scanner/security-tools/grype/go.mod
+            cats-scanner/security-tools/grype/go.sum
+            cats-scanner/security-tools/syft/go.mod
+            cats-scanner/security-tools/syft/go.sum
+            cats-scanner/security-tools/trivy/go.mod
+            cats-scanner/security-tools/trivy/go.sum
+            cats-image/Dockerfile.all-in-one
+            cats-image/cosign/go.mod
+            cats-image/cosign/go.sum
+            portal/Dockerfile
+            portal/Dockerfile.replica
+          title: Refresh bundled CATS tools and checksums
+          commit-message: Refresh bundled CATS tools and checksums
+          body: Daily same-major CLI updates from upstream releases. Compatibility CI must pass before merge.
+      - name: Request protected auto-merge for the generated tool commit
+        if: steps.policy.outputs.automerge == 'true' && (steps.tools.outputs.pull-request-operation == 'created' || steps.tools.outputs.pull-request-operation == 'updated')
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          PR: ${{ steps.tools.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.tools.outputs.pull-request-head-sha }}
+        run: gh pr merge "$PR" --auto --squash --match-head-commit "$HEAD_SHA"

@@ -27,15 +27,23 @@ def test_managed_ca_verifies_registry_token_service_and_subprocess(tmp_path, mon
 
     def certificate(name, issuer=None, ca=False):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        issuer_key = issuer[1] if issuer else key
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
         builder = (x509.CertificateBuilder().subject_name(subject)
                    .issuer_name(issuer[0].subject if issuer else subject)
                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
                    .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
-                   .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
-        if not ca:
+                   .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+                   .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+                   .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), critical=False))
+        if ca:
+            builder = builder.add_extension(x509.KeyUsage(
+                digital_signature=False, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=True, encipher_only=False, decipher_only=False), critical=True)
+        else:
             builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')]), critical=False)
-        return builder.sign(issuer[1] if issuer else key, hashes.SHA256()), key
+        return builder.sign(issuer_key, hashes.SHA256()), key
 
     root = certificate('managed root', ca=True)
     intermediate = certificate('managed intermediate', root, ca=True)

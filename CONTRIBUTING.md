@@ -47,7 +47,7 @@ Use the virtual environment's Python and the same `PYTHONPATH` settings above. S
 
 ## Frontend environment
 
-The Dockerfiles pin Node **24.19.0** and pnpm **11.19.0**; the package manifest pins the package manager and frontend dependencies. With those tools available:
+The Dockerfiles pin Node **24.19.0** and pnpm **11.29.1**; the package manifest pins the package manager and frontend dependencies. With those tools available:
 
 ```sh
 cd portal/frontend
