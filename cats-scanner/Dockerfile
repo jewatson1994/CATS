@@ -393,6 +393,8 @@ ENV TRIVY_SKIP_CHECK_UPDATE=true \
 COPY --from=moby-builder /out/docker /out/buildkitd /usr/bin/
 COPY --from=runc-builder /out/runc /usr/bin/
 COPY --from=moby-builder /out/docker-buildx /usr/libexec/docker/cli-plugins/docker-buildx
+RUN ln -s /usr/local/bin/docker-compose /usr/libexec/docker/cli-plugins/docker-compose && \
+    test "$(docker compose version --short)" = "$(docker-compose version --short)"
 COPY --from=utilities /out/yq /out/mlr /usr/bin/
 COPY --from=skopeo-builder /out/skopeo /usr/bin/skopeo
 RUN buildkitd --version && runc --version && docker --version && docker buildx version && skopeo --version && kind version && yq --version && mlr --version

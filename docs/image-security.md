@@ -6,6 +6,10 @@
 - The daily audit pulls the published index, scans both architectures without starting either image, and fails on release blockers. It does not rebuild or publish images. See [dependency maintenance](dependency-maintenance.md) for daily update proposals and the repository settings needed to enable automatic PRs.
 - At 8 pm New York time on Sunday, or on a manual dispatch from `main`, the release job refreshes and signs intelligence, including VEX, KEV and EPSS. Clean builds refresh the base images, operating system packages and offline scanner databases. The job exercises the actual image before it can promote the tested digest. A push to `main` runs application checks only.
 
+## Registry certificates
+
+The packaged Python runtime checks registry certificates with strict TLS verification. Before upgrading, verify that internal CAs issue certificates with the correct subject alternative names, authority key identifiers and a complete issuer chain. CA certificates should include subject key identifiers, critical CA basic constraints and key usage permitting certificate signing. Reissue incomplete certificates and add the issuer to CATS trust settings. Each build checks a local registry and token service, including rejection of an untrusted issuer and a wrong hostname.
+
 ## Release policy
 
 The full AMD64 distribution and the ARM64 runtime agent must both pass. The audit uses independent, checksum-verified scanner binaries and one database snapshot for both images in a comparison. It checks the manifest and configuration digests, requires populated inventories and rejects missing evidence, invalid KEV data, scanner databases over 48 hours old or a KEV feed over 30 days old.

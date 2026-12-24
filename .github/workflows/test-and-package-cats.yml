@@ -184,6 +184,16 @@ jobs:
             | docker run -i "${options[@]}" --entrypoint sha256sum "$IMAGE:$GITHUB_SHA" -c -
           docker run "${options[@]}" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
             --entrypoint catscan-trivy-db "$IMAGE:$GITHUB_SHA" check --fresh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify registry TLS with the packaged Python runtime
+        run: |
+          # Mount the pure Python test runner separately to keep it out of the image.
+          python -m pip install --only-binary=:all: --no-compile --target "$RUNNER_TEMP/image-tests" \
+            "$(grep '^pytest==' portal/requirements-dev.txt)"
+          docker run --rm --network none --user 10002:10002 --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 -e HOME=/tmp -e PYTHONPATH=/test-libs:/app \
+            -v "$PWD/portal/tests:/tests:ro" -v "$RUNNER_TEMP/image-tests:/test-libs:ro" \
+            --entrypoint /opt/cats-venv/bin/python "$IMAGE:$GITHUB_SHA" \
+            -m pytest -p no:cacheprovider -q /tests/test_publication_tls.py
       - name: Verify tools, backup and replica services
         run: |
           docker run --rm --network none --entrypoint catscan-self-test "$IMAGE:$GITHUB_SHA"
