@@ -244,8 +244,8 @@ RUN apk upgrade --no-cache && apk add --no-cache \
       tar \
       unzip \
       util-linux \
-      wget \
-      zstd
+      zstd \
+    && command -v wget
 
 # Place one PEM-encoded enterprise CA bundle (or individual public *.crt
 # files) in certs/. A bundle may contain both roots and the intermediate.

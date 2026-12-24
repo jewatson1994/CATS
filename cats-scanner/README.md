@@ -9,7 +9,7 @@ reviewable toolchain:
 - Dockle for container-image hardening checks
 - Helm, kubectl and Docker Compose for rendering
 - kind for deployment validation and Copa for patch jobs
-- Docker CLI, `jq`, `yq`, Bash, curl, wget, git, Miller, zstd, and supporting tools
+- Docker CLI, `jq`, `yq`, Bash, curl, BusyBox wget, git, Miller, zstd, and supporting tools
 
 The image contains no service data or credentials.
 

@@ -57,7 +57,8 @@ jobs:
           python -m pytest -q scanning-main/tests/test_image_archive_lifecycle.py \
             scanning-main/tests/test_helm_render_settings.py scanning-main/tests/test_sbom_components.py \
             scanning-main/tests/test_cats_cli_contract.py scanning-main/tests/test-helm-graph.py
-          python -m pytest --noconftest -q portal/tests/test_runtime_collector.py cats-scanner/test_trivy_db.py
+          python -m pytest --noconftest -q portal/tests/test_runtime_collector.py cats-scanner/test_trivy_db.py \
+            portal/tests/test_worker_isolation_deployment.py
           python runtime-agent/tests/test_chart.py
       - name: Test offline intelligence builder and publication safeguards
         working-directory: portal

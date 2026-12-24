@@ -18,9 +18,13 @@ The Docker build verifies each archive against the SHA-256 value pinned in the
 Dockerfile. Do not replace an archive without updating its version and reviewed
 checksum together.
 
-Leave the Dockle and kind files out for connected builds. Supplying one bypasses
-that tool's source build and uses the published binary with its original dependencies.
-To retain the Go and dependency updates offline, transfer the built image.
+For connected builds, leave the CLI archives out. The default build compiles
+Syft, Grype, Trivy, Dockle, Helm, kind, kubectl and Compose with locked Go
+dependencies. Supplying an archive uses that tool's published binary and its
+original dependencies. Copa uses a checksum-verified upstream binary in both
+modes. The archive directory alone cannot make the build air-gapped. A build
+also needs access to its base images, package repositories and Go modules.
+To retain the dependency updates offline, transfer the built image.
 
 Built-in MetalLB 0.16.1 also accepts these offline build inputs:
 
