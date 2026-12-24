@@ -254,7 +254,7 @@ it('creates a named environment with explicit services and a CSRF header', async
     headers: {'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf-token'},
     body: JSON.stringify({name: 'Edge Docker 02', kind: 'docker', service_scope: 'selected', service_ids: [8]}),
   }));
-  expect(screen.getByRole('button', {name: 'Edge Docker 02 Docker'})).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByRole('button', {name: /^Edge Docker 02 ?Docker$/})).toHaveAttribute('aria-pressed', 'true');
   vi.mocked(requestJson).mockResolvedValueOnce({linking_key: 'new-environment-key', expires_at: new Date(Date.now() + 600000).toISOString(), environment_id: 2});
   fireEvent.click(screen.getByRole('button', {name: 'Link agent'}));
   expect(await screen.findByLabelText('Linking key')).toHaveValue('new-environment-key');

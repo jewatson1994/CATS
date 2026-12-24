@@ -1,18 +1,26 @@
 # Optional pinned tool archives
 
-For a disconnected CATScan build, place these official release archives here:
+For a disconnected CATScan build, use the version from the corresponding
+`ARG <TOOL>_VERSION` in the [Dockerfile](../Dockerfile) in place of `<version>`.
+Save the official release files here with these names.
 
-- `syft_1.31.0_linux_amd64.tar.gz`
-- `grype_0.98.0_linux_amd64.tar.gz`
-- `trivy_0.69.3_Linux-64bit.tar.gz`
-- `dockle_0.4.15_Linux-64bit.tar.gz`
-- `helm-v4.2.3-linux-amd64.tar.gz`
-- `kind-v0.33.0-linux-amd64`
-- `kubectl-v1.37.0-linux-amd64`
+- `syft_<version>_linux_amd64.tar.gz`
+- `grype_<version>_linux_amd64.tar.gz`
+- `trivy_<version>_Linux-64bit.tar.gz`
+- `dockle_<version>_Linux-64bit.tar.gz`
+- `helm-v<version>-linux-amd64.tar.gz`
+- `kind-v<version>-linux-amd64` from `kind-linux-amd64`
+- `kubectl-v<version>-linux-amd64` from `kubectl`
+- `copa_<version>_linux_amd64.tar.gz`
+- `docker-compose-v<version>-linux-x86_64` from `docker-compose-linux-x86_64`
 
 The Docker build verifies each archive against the SHA-256 value pinned in the
 Dockerfile. Do not replace an archive without updating its version and reviewed
 checksum together.
+
+Leave the Dockle and kind files out for connected builds. Supplying one bypasses
+that tool's source build and uses the published binary with its original dependencies.
+To retain the Go and dependency updates offline, transfer the built image.
 
 Built-in MetalLB 0.16.1 also accepts these offline build inputs:
 

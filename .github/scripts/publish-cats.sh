@@ -20,6 +20,20 @@ publish_tested_image() {
     "docker://localhost:5000/cats-tool@$CATS_IMAGE_DIGEST" "docker://$IMAGE:$1"
 }
 
+# Upload the approved immutable index and sign it before moving any public release alias.
+# Fresh data can produce multiple builds from one Git commit.
+approved="$RUNNER_TEMP/image-reports"
+[[ $(< "$approved/after/digest") == "$CATS_IMAGE_DIGEST" ]]
+jq -e --arg digest "$CATS_IMAGE_DIGEST" '.blocked == 0 and .image.digest == $digest' "$approved/report.json" >/dev/null
+tag="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+publish_tested_image "$tag"
+[[ "$(lookup "$IMAGE:$tag")" == "$CATS_IMAGE_DIGEST" ]]
+cosign="$RUNNER_TEMP/image-audit-bin/cosign"
+"$cosign" sign --yes "$IMAGE@$CATS_IMAGE_DIGEST"
+"$cosign" verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/test-and-package-cats.yml@refs/heads/main" \
+  "$IMAGE@$CATS_IMAGE_DIGEST" >/dev/null
+
 # Every serialized main build refreshes intelligence, including same-commit rebuilds.
 # Keep the first successfully published commit image available for pinned installs.
 commit_digest=$(lookup "$IMAGE:$GITHUB_SHA")

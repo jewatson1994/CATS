@@ -22,7 +22,7 @@ Signatures are stored alongside the image in the destination OCI registry. The c
 
 Results expose signature status, the signed digest, key fingerprint, verification time, and Cosign version. Audit history records key configuration changes and signing requests/outcomes without key contents or passwords. Temporary key files are restricted to the worker and deleted after signing, including handled failures. Secret credentials are passed to the isolated worker in memory/environment, never its durable job configuration or results.
 
-The supported release image (`cats-image/Dockerfile.all-in-one`) and standalone portal image bundle checksum-pinned Cosign 2.6.1. Both portal and worker must be upgraded; do not deploy a new portal against an old worker. No pipeline signing scripts are enabled by this change.
+The [release image](../cats-image/Dockerfile.all-in-one) and standalone portal image use the same Cosign 2.x release. The unified image builds it with locked Go dependencies. The standalone portal uses the checksum-verified upstream binary. Upgrade the portal and worker together. Moving to Cosign 3 requires testing its [changed signature bundle defaults](https://github.com/sigstore/cosign/releases/tag/v3.0.1) with the disconnected signing and verification workflows.
 
 For independent verification using the downloaded public key and the digest shown in results:
 
@@ -30,6 +30,6 @@ For independent verification using the downloaded public key and the digest show
 cosign verify --key cosign.pub --insecure-ignore-tlog=true --offline registry.example/team/image@sha256:DIGEST
 ```
 
-The transparency-log option matches the private-registry signing policy. See the [Cosign signing flags](https://github.com/sigstore/cosign/blob/v2.6.1/doc/cosign_sign.md) and [verification flags](https://github.com/sigstore/cosign/blob/v2.6.1/doc/cosign_verify.md).
+The transparency-log option matches the private-registry signing policy. See the [Cosign signing flags](https://github.com/sigstore/cosign/blob/v2.6.6/doc/cosign_sign.md) and [verification flags](https://github.com/sigstore/cosign/blob/v2.6.6/doc/cosign_verify.md).
 
 Regression tests: run `python -m pytest tests --import-mode=importlib` from `portal` with `PYTHONPATH=tests`. Optionally set `CATS_TEST_COSIGN` to a trusted local Cosign executable to exercise real encrypted-key validation and wrong-password rejection. Worker registry operations are mocked in the regression suite; a real patch/push smoke test requires Docker and a destination registry.

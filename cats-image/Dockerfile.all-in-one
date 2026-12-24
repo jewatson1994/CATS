@@ -4,13 +4,43 @@
 # Supply the environment-specific CatScan image at build time. The local
 # default avoids embedding any registry hostname in the image definition.
 ARG CATSCAN_BASE_IMAGE=catscan-base:local
-FROM docker/compose-bin:v2.39.4 AS discovery-compose
 FROM node:24.19.0-alpine AS frontend
 WORKDIR /build/frontend
 COPY portal/frontend/package.json portal/frontend/pnpm-lock.yaml portal/frontend/pnpm-workspace.yaml ./
-RUN npm install --global pnpm@11.19.0 && pnpm install --frozen-lockfile
+RUN npm install --global pnpm@11.29.1 && pnpm install --frozen-lockfile
 COPY portal/frontend/ ./
 RUN pnpm build
+
+# Keep the Cosign 2 CLI and offline signature format with a patched Go toolchain.
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS cosign-builder
+WORKDIR /src
+COPY cats-scanner/certs /usr/local/share/ca-certificates
+RUN for cert in /usr/local/share/ca-certificates/*.crt; do \
+      if [ -f "$cert" ]; then cat "$cert" >> /etc/ssl/certs/ca-certificates.crt; fi; \
+    done
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org
+COPY cats-image/cosign/go.mod cats-image/cosign/go.sum ./
+ARG COSIGN_VERSION=2.6.6
+# The independent CI audit downloads and verifies the upstream Linux amd64 binary.
+ARG COSIGN_SHA256=5fa3aa8eb78b8bdb29f129ee080a7581b411fa2240e270174f8b0ce18ef78905
+RUN --mount=type=cache,id=cats-cosign-mod,target=/go/pkg/mod \
+    --mount=type=cache,id=cats-cosign-build,target=/root/.cache/go-build \
+    grep -Fw "github.com/sigstore/cosign/v2 v$COSIGN_VERSION" go.mod \
+    && go build -mod=readonly -trimpath \
+        -ldflags="-s -w -X sigs.k8s.io/release-utils/version.gitVersion=v$COSIGN_VERSION" \
+        -o /out/cosign github.com/sigstore/cosign/v2/cmd/cosign \
+    && go mod verify \
+    && /out/cosign version --json
+
+# Use the target interpreter and libc, but leave the package installer in the builder.
+FROM ${CATSCAN_BASE_IMAGE} AS python-dependencies
+USER root
+COPY portal/requirements.txt /tmp/cats-portal-requirements.txt
+RUN apk upgrade --no-cache && apk add --no-cache python3 py3-pip \
+    && python3 -m venv --without-pip /opt/cats-venv \
+    && sed -i 's/^psycopg\[binary\]==/psycopg==/' /tmp/cats-portal-requirements.txt \
+    && python3 -m pip --python /opt/cats-venv install --no-cache-dir -r /tmp/cats-portal-requirements.txt \
+    && python3 -m pip --python /opt/cats-venv check
 
 FROM ${CATSCAN_BASE_IMAGE}
 
@@ -24,14 +54,12 @@ ENV CATS_VERSION="${CATS_VERSION}"
 # locally cached bases may contain the scanning tools but not Copa, so install
 # the pinned patcher here when it is absent.  This keeps the final image
 # self-contained without replacing a Copa already supplied by the base image.
-ARG COPA_VERSION=0.14.1
-ARG COPA_SHA256=a780f62c054f60cd1aecbbf4a4b2665a816aa852534e6b0b9592cf96a327fdc9
-ARG COSIGN_VERSION=2.6.1
-ARG COSIGN_SHA256=064954c5d8c7e3b28188eee5b1727b31c411550bc5fefd41aa672d3c761d103a
+ARG COPA_VERSION=0.16.0
+ARG COPA_SHA256=49fcebeaf5456b7aaaf9f9d2d03d89601e87138107d6567dd1e7b19ad81fa196
 # These must match cats-scanner/Dockerfile. The final build rejects stale bases.
-ARG HELM_VERSION=4.2.3
-ARG KUBECTL_VERSION=1.37.0
-ARG COMPOSE_VERSION=2.39.4
+ARG HELM_VERSION=4.3.3
+ARG KUBECTL_VERSION=1.38.0
+ARG COMPOSE_VERSION=5.8.1
 
 USER root
 WORKDIR /app
@@ -46,20 +74,14 @@ RUN test -s /opt/cats/validation/loadbalancer/bundle.json \
     && test -s /opt/cats/validation/ingress/kube-webhook-certgen.tar \
     || { echo "Rebuild catscan-base with the bundled MetalLB and ingress-nginx capabilities before building CATS." >&2; exit 1; }
 
-RUN apk add --no-cache bubblewrap skopeo docker-cli python3 py3-yaml py3-pip py3-virtualenv postgresql-libs \
-    && python3 -m venv /opt/cats-venv
+RUN apk upgrade --no-cache && apk add --no-cache bubblewrap containers-common docker-cli python3 py3-yaml postgresql-libs && skopeo --version
 
 # Portal signing is self-contained at runtime, including disconnected sites.
-RUN apk add --no-cache curl ca-certificates \
-    && curl --fail --location --retry 3 "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64" -o /tmp/cosign \
-    && echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c - \
-    && install -m 0755 /tmp/cosign /usr/local/bin/cosign \
-    && rm /tmp/cosign
+RUN apk add --no-cache curl ca-certificates
+COPY --from=cosign-builder --chmod=0755 /out/cosign /usr/local/bin/cosign
 
-COPY portal/requirements.txt /tmp/cats-portal-requirements.txt
-RUN sed -i 's/^psycopg\[binary\]==/psycopg==/' /tmp/cats-portal-requirements.txt \
-    && /opt/cats-venv/bin/pip install --no-cache-dir -r /tmp/cats-portal-requirements.txt \
-    && rm -f /tmp/cats-portal-requirements.txt
+COPY --from=python-dependencies /opt/cats-venv /opt/cats-venv
+RUN /opt/cats-venv/bin/python -c 'import fastapi, psycopg, sqlalchemy, cryptography, uvicorn'
 
 # All backup and isolated restore dependencies are installed at image build time.
 COPY deploy/backup/install-runtime.sh /tmp/install-backup-runtime.sh
@@ -155,7 +177,6 @@ RUN addgroup -g 10001 cats-scan \
     && chown 0:0 /var/lib/cats-scan
 # Discovery shares the release image; Compose supplies its restricted identity.
 # Do not create/chown its home: /tmp must remain shared root-owned 1777 storage.
-COPY --from=discovery-compose /docker-compose /usr/local/bin/docker-compose
 RUN addgroup -g 10003 discovery \
     && adduser -D -H -u 10003 -G discovery -h /tmp discovery \
     && mkdir -p /data/discovery-uploads /data/discovery-render-cache /opt/discovery \

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": ["dockerfile", "docker-compose", "pip_requirements", "npm", "gomod", "github-actions", "custom.regex"],
+  "pip_requirements": {
+    "managerFilePatterns": ["/^scripts/requirements-intelligence-build\\.txt$/"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Keep pnpm bootstraps in Docker builds and CI aligned with packageManager",
+      "managerFilePatterns": ["/(^|/)Dockerfile(\\.[^/]+)?$/", "/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["npm install --global pnpm@(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "pnpm",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the pinned Renovate image used by the maintenance workflow",
+      "managerFilePatterns": ["/^\\.github/workflows/dependency-maintenance\\.yml$/"],
+      "matchStrings": ["RENOVATE_IMAGE: (?<depName>ghcr.io/renovatebot/renovate):(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Keep the Compose build argument aligned with the scanner base",
+      "managerFilePatterns": ["/^cats-scanner/compose\\.yaml$/"],
+      "matchStrings": ["BASE_IMAGE: \\$\\{CATSCAN_BASE_IMAGE:-(?<depName>alpine):(?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\\}"],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ],
+  "automerge": false,
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "platformAutomerge": true,
+  "rebaseWhen": "behind-base-branch",
+  "separateMajorMinor": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "vulnerabilityFixStrategy": "lowest"
+  },
+  "packageRules": [
+    {
+      "matchPackageNames": ["cats", "catscan", "catscan-base", "docker/compose-bin"],
+      "matchDatasources": ["docker"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["pnpm"],
+      "groupName": "pnpm"
+    },
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["alpine"],
+      "groupName": "Alpine Linux"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["indirect"],
+      "enabled": true
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepNames": ["go"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["cats-scanner/dockle/go.mod", "cats-image/cosign/go.mod", "cats-scanner/utilities/go.mod"],
+      "matchDepNames": ["github.com/goodwithtech/dockle", "github.com/sigstore/cosign/v2", "sigs.k8s.io/kind"],
+      "enabled": false
+    },
+    {
+      "matchUpdateTypes": ["patch", "minor"],
+      "automerge": true
+    },
+    {
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    }
+  ]
+}

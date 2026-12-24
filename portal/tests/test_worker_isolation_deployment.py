@@ -1,5 +1,6 @@
 """Security contract shared by the shipped worker deployment topologies."""
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -146,8 +147,10 @@ def test_standalone_scanner_builds_shared_actions_from_root_context():
     assert "COPY scanning-main/scripts /opt/cats/scanning/scripts" in dockerfile
     assert "ENV PYTHONPATH=/app CATS_SCANNING_ROOT=/opt/cats/scanning" in dockerfile
     assert "verify-worker-tools.py" in dockerfile
-    assert "ARG SYFT_VERSION=1.31.0" in dockerfile
-    assert "ARG GRYPE_VERSION=0.98.0" in dockerfile
+    for tool in ("SYFT", "GRYPE", "COMPOSE"):
+        assert re.search(rf"^ARG {tool}_VERSION=\d+\.\d+\.\d+$", dockerfile, re.M)
+        assert re.search(rf"^ARG {tool}_SHA256=[a-f0-9]{{64}}$", dockerfile, re.M)
+    assert 'echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum -c -' in dockerfile
     ignore = (ROOT / "cats-scanner/Dockerfile.dockerignore").read_text().splitlines()
     assert "**" in ignore
     assert "!portal/app/rendering.py" in ignore

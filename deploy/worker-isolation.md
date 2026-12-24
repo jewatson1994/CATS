@@ -16,8 +16,9 @@ it does not bind the broker's `/proc` into the action or disable system-path
 protections. This correction is part of the unified image, so older images need
 the updated runner as well as the AppArmor profile corrections below.
 
-The unified image carries Bubblewrap, static Helm 4.2.3, kubectl 1.37.0 and Compose
-2.39.4 plus static Syft 1.31.0, Grype 0.98.0, Trivy 0.69.3 and Dockle 0.4.15.
+The unified image carries Bubblewrap and static Helm, kubectl, Compose,
+Syft, Grype, Trivy and Dockle. The [scanner Dockerfile](../cats-scanner/Dockerfile)
+pins each CLI release and its SHA-256 checksum.
 Syft and Grype use checksum-pinned upstream archives because the Alpine package
 binaries require a dynamic loader. The build verifies the actual executable
 format and versions and records `/opt/discovery/tool-versions.json`. Rebuild the

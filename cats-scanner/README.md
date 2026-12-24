@@ -4,36 +4,41 @@ CATScan is the reusable tool image for the CATS scanning pipeline. It keeps
 scanner installation out of application pipelines and provides a consistent,
 reviewable toolchain:
 
-- Syft 1.31.0 for SBOM generation (checksum-pinned static upstream binary)
-- Grype 0.98.0 for offline vulnerability scanning (checksum-pinned static upstream binary)
-- Trivy `0.69.3` for offline vulnerability, configuration and rendered Kubernetes manifest scanning
-- Dockle `0.4.15` for container-image hardening checks
-- Helm `4.2.3` for linting, dependency handling, and deterministic rendering
+- Syft for SBOM generation and Grype for offline vulnerability scanning
+- Trivy for offline vulnerability, configuration and rendered Kubernetes manifest scanning
+- Dockle for container-image hardening checks
+- Helm, kubectl and Docker Compose for rendering
+- kind for deployment validation and Copa for patch jobs
 - Docker CLI, `jq`, `yq`, Bash, curl, wget, git, Miller, zstd, and supporting tools
 
-The image does not contain service data, credentials, or Copa. Copa remains in
-the existing patching job and is not changed by this scanner-image update.
+The image contains no service data or credentials.
 
 ## Integrity and version policy
 
-Syft, Grype, Trivy, Dockle, and Helm are installed from version-specific release archives.
-Their reviewed SHA-256 values are pinned in the Dockerfile and CI
-configuration. A build fails before installing a binary if its archive does
-not match.
+The [Dockerfile](Dockerfile) pins the versions and SHA-256 checksums of the
+amd64 release files. The build verifies downloaded and preloaded files before installation.
+The [unified image](../cats-image/Dockerfile.all-in-one) also pins Cosign.
 
-Current amd64 pins:
+From the repository root, run `python scripts/update-image-tools.py --check`
+to compare the current pins with upstream release metadata. Run
+`python scripts/update-image-tools.py` to refresh versions and checksums together.
+Use `--tool trivy` to limit a refresh to a single tool. The script checks the
+exact release asset digest published on GitHub or the publisher's checksum file
+for Helm, kubectl and Dockle. A changed checksum for an unchanged version
+requires manual investigation.
 
-| Tool | Version | SHA-256 |
-| --- | --- | --- |
-| Syft | `1.31.0` | `aa60fbe2a32453e7dea991c9c5c616ae1fff0c51e910419ae53bc6555bfd2ce2` |
-| Grype | `0.98.0` | `2c8769050993a117a20859a7ced8c748f5eb827de31d88c82e1f8c175f6bfe0f` |
-| Trivy | `0.69.3` | `1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75` |
-| Dockle | `0.4.15` | `8bfc9183d1d3d67800edb45bea4bb63ddf1d28bec5f89944075a07007d79caad` |
-| Helm | `4.2.3` | `e9b88b4ee95b18c706839c28d3a0220e5bc470e9cd9262410c90793c45ff8b7c` |
+Connected builds compile Dockle and kind from tagged sources using a digest-pinned Go
+image. The [Dockle](dockle/go.mod) and [utility](utilities/go.mod) manifests and
+their adjacent Go checksum files lock the upstream sources and dependencies.
+The updater checks both modules and their manifests against the Go checksum
+database. After a dependency change, verify the kind version and compare Dockle's
+JSON output on the same offline image archive. The compiler and module cache
+stay in the builder stage.
 
-Update a version and checksum together after reviewing the corresponding
-official release. The build deliberately rejects non-amd64 targets until a
-second architecture and its checksum are explicitly approved.
+Automatic updates stay on the current major version. kubectl stays on its current
+minor version to preserve compatibility with the bundled kind node. Use
+`--tool <name> --allow-major` for a deliberate compatibility upgrade. Review
+the release notes and test the rebuilt images before merging an update.
 
 ## Build and test locally
 
@@ -58,24 +63,15 @@ docker compose -f cats-scanner/compose.yaml run --rm catscan catscan-version
 
 ## Disconnected image builds
 
-If the Docker builder cannot reach GitHub or `get.helm.sh`, download the
-official archives on an approved connected system and place them under
-`tool-archives/` before building:
+If the Docker builder cannot reach the publishers, download the pinned files
+on an approved connected system and follow the
+[offline archive naming instructions](tool-archives/README.md).
 
-```text
-tool-archives/
-  syft_1.31.0_linux_amd64.tar.gz
-  grype_0.98.0_linux_amd64.tar.gz
-  trivy_0.69.3_Linux-64bit.tar.gz
-  dockle_0.4.15_Linux-64bit.tar.gz
-  helm-v4.2.3-linux-amd64.tar.gz
-  kind-v0.33.0-linux-amd64
-  kubectl-v1.37.0-linux-amd64
-```
-
-The same pinned checksum verification runs for local archives. The Docker build
-still requires access to the configured Alpine package repositories unless the
-base image already contains or internally mirrors those packages.
+Local archives receive the same checksum checks. Supplying a Dockle or kind file
+selects its upstream binary, including its original Go toolchain and dependency
+versions. The build still needs the base and builder images, Alpine packages,
+and Go modules for tools such as yq, Miller and Skopeo. For fully disconnected
+operation, build on a connected system and transfer the complete scanner image.
 
 ## Built-in offline LoadBalancer bundle
 
@@ -131,7 +127,7 @@ catscan-trivy-config --format json --output trivy-config.json ./manifests
 ```
 
 `catscan-trivy-config` disables checks updates, version checks, telemetry, and
-progress output. Trivy `0.69.3` embeds a release-time checks bundle, so
+progress output. Trivy embeds a release-time checks bundle, so
 configuration scanning works with no external database or registry access.
 
 The runtime cache path is:

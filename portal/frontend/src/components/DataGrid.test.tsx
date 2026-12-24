@@ -114,13 +114,14 @@ describe('DataGrid', () => {
 
   it('auto-fits a column to its header and displayed content on double-click', () => {
     grid();
+    for (const cell of screen.getAllByRole('cell')) cell.style.padding = '0';
     // jsdom has no layout: report intrinsic widths for the measured elements.
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       const width = this.classList.contains('dg-head-label') ? 60 : this.classList.contains('dg-cell') ? (this.textContent || '').length * 30 : 0;
       return {width, height: 20, top: 0, left: 0, right: width, bottom: 20, x: 0, y: 0, toJSON: () => ({})} as DOMRect;
     });
     fireEvent.doubleClick(screen.getByRole('separator', {name: 'Resize Name column'}));
-    // widest cell "charlie" = 7 × 30 = 210, + 2 + 10 headroom (jsdom computes no padding).
+    // Widest cell "charlie" = 7 × 30 = 210, + 2 + 10 headroom.
     expect(colWidth(0)).toBe('222px');
     expect(screen.getByRole('status')).toHaveTextContent('Name column fitted to 222 pixels');
     fireEvent.keyDown(screen.getByRole('separator', {name: 'Resize Severity column'}), {key: 'Enter'});

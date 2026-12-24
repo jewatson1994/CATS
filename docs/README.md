@@ -4,6 +4,8 @@ Start with the [project README](../README.md) for an overview. The guides below 
 
 ## Install and operate
 
+- [Image security and release checks](image-security.md) explains how to read the scan results and verify a signed release.
+
 - [Deploy CATS with Helm](../deploy/helm/cats/README.md) covers full and replica installations on Kubernetes, worker node preparation, credentials and persistent storage.
 - [Guided main and replica setup](guided-setup.md): small installer bundles, local images, TLS, registry setup, and offline ingress.
 - [Deployment templates](../templates/README.md): HTTPS main/replica, local development, external-ingress replica, and validator configuration.
@@ -47,6 +49,7 @@ Start with the [project README](../README.md) for an overview. The guides below 
 
 ## Develop and investigate
 
+- [Dependency maintenance](dependency-maintenance.md) covers daily checks, bot configuration and protected merging.
 - [Contributing](../CONTRIBUTING.md): repository layout, environment setup, tests, and review practices.
 - [React frontend](react-frontend.md): page architecture, local assets, and acceptance checks.
 - [Scanner/CLI](../scanning-main/README.md), [scanner image](../cats-scanner/README.md), and [unified image](../cats-image/README.md): tool and image responsibilities.

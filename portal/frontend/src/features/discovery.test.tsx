@@ -229,7 +229,7 @@ it('shows a product chart identity with its source path and identifies unresolve
   expect(await screen.findByRole('button', {name: 'Tune billing-db'})).toHaveTextContent('1 issue');
   expect(screen.getByText('Missing chart archive.')).toBeVisible();
   fireEvent.click(screen.getByText(/Review discovered inventory and select deployment roots/));
-  expect(screen.getByRole('checkbox', {name: 'payments 2.1.0 deploy/chart helm'})).toBeVisible();
+  expect(screen.getByRole('checkbox', {name: /^payments 2\.1\.0 ?deploy\/chart ?helm$/})).toBeVisible();
   fireEvent.click(screen.getByText('Components and source evidence'));
   const wiki = screen.getByText('dokuwiki', {selector: 'strong'}).closest('li');
   expect(wiki).toHaveTextContent('rendered');
@@ -253,7 +253,7 @@ it('requires selected roots and partial acknowledgement, confirms without scanni
 
   fireEvent.change(screen.getByLabelText('Service'), {target: {value: '2'}});
 
-  fireEvent.click(screen.getByRole('checkbox', {name: 'deploy/chart helm'}));
+  fireEvent.click(screen.getByRole('checkbox', {name: /^deploy\/chart ?helm$/}));
 
   expect(screen.getByRole('button', {name: 'Confirm inventory'})).toBeDisabled();
 
@@ -330,7 +330,7 @@ it('offers service staging only with group authority and sends one owner through
 
   fireEvent.change(screen.getByLabelText(/New service key/), {target: {value: 'new-service'}});
 
-  fireEvent.click(screen.getByRole('checkbox', {name: 'deploy/chart helm'}));
+  fireEvent.click(screen.getByRole('checkbox', {name: /^deploy\/chart ?helm$/}));
 
   fireEvent.click(screen.getByRole('checkbox', {name: /I acknowledge/}));
 
